@@ -18,6 +18,7 @@ const SKILL_PATH = fileURLToPath(new URL("../../skills/codemode/SKILL.md", impor
 const REFERENCE_PATH = fileURLToPath(new URL("../../skills/codemode/references/capture-decoding.md", import.meta.url));
 const ADVANCED_REFERENCE_PATH = fileURLToPath(new URL("../../skills/codemode/references/capture-decoding-advanced.md", import.meta.url));
 const REDUCERS_PATH = fileURLToPath(new URL("../../skills/codemode/references/capture-reducers.md", import.meta.url));
+const ANALYSIS_REFERENCE_PATH = fileURLToPath(new URL("../../skills/codemode/references/capture-analysis.md", import.meta.url));
 const STATE_PATH = fileURLToPath(new URL("../../skills/codemode/references/store-state.md", import.meta.url));
 const CONSUMER_SEARCH_PATH = fileURLToPath(new URL("../../skills/codemode/references/consumer-search.md", import.meta.url));
 const stateGuide = await readFile(STATE_PATH, "utf8");
@@ -231,10 +232,12 @@ test("codemode capture guide uses observed JSON Pointers and never reruns the so
   const reference = await readFile(REFERENCE_PATH, "utf8");
   const advancedReference = await readFile(ADVANCED_REFERENCE_PATH, "utf8");
   const reducers = await readFile(REDUCERS_PATH, "utf8");
+  const analysisReference = await readFile(ANALYSIS_REFERENCE_PATH, "utf8");
   const consumerGuide = await readFile(CONSUMER_SEARCH_PATH, "utf8");
   assert.match(skill, /^---\nname: codemode\ndescription: .+\n---/);
   assert.match(skill, /references\/capture-decoding\.md/);
   assert.match(skill, /references\/capture-reducers\.md/);
+  assert.match(skill, /references\/capture-analysis\.md/);
   assert.match(skill, /host-approved `artifact_read` route/);
   assert.match(skill, /advanced decoder/);
   assert.match(skill, /references\/store-state\.md/);
@@ -296,6 +299,23 @@ test("codemode capture guide uses observed JSON Pointers and never reruns the so
   assert.match(reducers, /capture-decoding-advanced\.md/);
   assert.doesNotMatch(reducers, /existing capture-decoding script/);
   assert.match(reducers, /producer_complete` only from an explicit observed producer contract field/);
+  assert.match(reducers, /numeric\s+Unix seconds/);
+  assert.match(reducers, /function checkTemporalMatrix\(/);
+  assert.match(reducers, /32-KiB limit/);
+  assert.match(analysisReference, /native tool result in\s+`details`/);
+  assert.match(analysisReference, /isObject\(details\.process\) \? details\.process : details/);
+  assert.match(analysisReference, /ALL_TOOLS\.some\(\(\{ name \}\) => name === "capture_read"\)/);
+  assert.match(analysisReference, /load\("saved-query-format"\)/);
+  assert.doesNotMatch(analysisReference, /pslogs|psmetrics|PlanetScale/i);
+  assert.match(analysisReference, /tools\.capture_read\(\{ saved_capture: saved, format \}\)/);
+  assert.match(analysisReference, /jsonl_records_complete/);
+  assert.match(analysisReference, /stdout_capture/);
+  assert.match(analysisReference, /marker\.length/);
+  assert.match(analysisReference, /outer-record and nested-\s*argument errors/);
+  assert.match(analysisReference, /returned\s+records with zero successfully loaded arguments/);
+  assert.match(analysisReference, /capture\.state/);
+  assert.match(analysisReference, /30\.870103s/);
+  assert.match(analysisReference, /active\s+scope changes/);
   assert.match(consumerGuide, /root document is Kubernetes `v1\/List`/);
   assert.match(consumerGuide, /Item `kind` and `apiVersion` may be present, but are not required/);
   assert.match(consumerGuide, /rows_pointer: "\/items"/);
@@ -354,6 +374,8 @@ test("short skill recipe checkpoints and reads a capture through the callable he
   assert.equal(checkpoint.stdout_text, undefined);
   assert.equal(checkpoint.details.artifact.id, fixture.id);
   assert.equal(checkpoint.details.exit_code, 0);
+  assert.deepEqual(checkpoint.details.request, envelope.details.request,
+    "the native request path stays unchanged in the small checkpoint");
 
   const result = await harness.run(decodeScript);
   const decoded = returnedValue(result);
@@ -375,6 +397,176 @@ test("short skill recipe checkpoints and reads a capture through the callable he
   assert.equal(failedCheckpoint.stdout_text, fixture.documentBytes);
   assert.equal(failedCheckpoint.failure_display, failedEnvelope.preview);
   assert.equal(failedCheckpoint.preview, undefined);
+});
+
+test("codemode capture-analysis examples separate process, record, argument, and stream outcomes", async (t) => {
+  const reference = await readFile(ANALYSIS_REFERENCE_PATH, "utf8");
+  const [statusScript, parserScript, , timestampScript] = [...reference.matchAll(/```js\n([\s\S]*?)\n```/g)].map((match) => match[1]);
+  const harness = await makeHarness(t, []);
+  const emptyStreams = await harness.run(`store("saved-query-envelope", { is_error: false, stdout_text: "", details: {
+    ok: false, request: { argv: ["query", "fixture"] }, error: { code: "PROCESS_FAILED" },
+    process: { exit_code: 2, signal: null, timed_out: false, stop_reason: null,
+      stdout: { capture: "complete" }, stderr: { captured_raw_bytes: 9 } },
+  } });\n${statusScript}`);
+  assert.deepEqual(emptyStreams.details.calls, []);
+  assert.deepEqual(returnedValue(emptyStreams), {
+    stage: "streams", process_failed: true, stdout_capture: "complete", stdout_bytes: null,
+    stderr_present: true, decode_attempted: false,
+  });
+  const missingInline = await harness.run(`store("saved-query-envelope", { is_error: false, details: {
+    ok: true, process: { exit_code: 0, stdout: { capture: "complete", captured_raw_bytes: 9 }, stderr: { captured_raw_bytes: 0 } },
+  } });\n${statusScript}`);
+  assert.deepEqual(missingInline.details.calls, []);
+  assert.equal(returnedValue(missingInline).stage, "stdout_unavailable",
+    "nonempty capture metadata without inline text or a granted artifact is not mistaken for an empty capture");
+
+  const artifactFixture = {
+    id: "123e4567-e89b-42d3-a456-426614174153", capture: "complete",
+    documentBytes: JSON.stringify(documentFields({ rows: [{ time: "2025-01-02T03:04:05Z", value: 7 }] })),
+  };
+  const artifactHarness = await makeHarness(t, [artifactFixture]);
+  const artifactStored = await artifactHarness.run(storedEnvelopeScript(makeEnvelope({
+    id: artifactFixture.id, capture: artifactFixture.capture, documentBytes: artifactFixture.documentBytes,
+    detailsOk: false, isError: true, exitCode: 2,
+  })));
+  assert.deepEqual(artifactStored.details.calls, []);
+  await artifactHarness.run(`store("saved-query-format", "json");`);
+  const artifactDecoded = await artifactHarness.run(statusScript);
+  assert.deepEqual(artifactDecoded.details.calls.map(({ name }) => name), ["capture_read"]);
+  const artifactSummary = returnedValue(artifactDecoded);
+  assert.equal(artifactSummary.stage, "decoded");
+  assert.equal(artifactSummary.format, "json", "JSON sources request the JSON decoder explicitly");
+  assert.equal(artifactSummary.process_failed, true);
+  assert.equal(artifactSummary.status.process, "failed");
+  assert.equal(artifactSummary.status.decode, "ok");
+  assert.equal(artifactSummary.row_count, 1, "artifact-backed stdout uses the callable decoder without a source rerun");
+
+  const jsonlRecords = [
+    { timestamp: "2025-01-02T03:04:01Z", labels: { namespace: "payments", pod: "api-0" }, line: "started" },
+    { timestamp: "2025-01-02T03:04:02Z", labels: { namespace: "payments", pod: "api-1" }, line: "ready" },
+    { timestamp: "2025-01-02T03:04:03Z", labels: { namespace: "payments", pod: "api-2" }, line: "request complete" },
+  ];
+  const jsonlFixture = {
+    id: "123e4567-e89b-42d3-a456-426614174154", capture: "complete",
+    documentBytes: `${jsonlRecords.map((record) => JSON.stringify(record)).join("\n")}\n`,
+  };
+  const jsonlHarness = await makeHarness(t, [jsonlFixture]);
+  const jsonlStored = await jsonlHarness.run(storedEnvelopeScript(makeEnvelope({
+    id: jsonlFixture.id, capture: jsonlFixture.capture, documentBytes: jsonlFixture.documentBytes,
+  })));
+  assert.deepEqual(jsonlStored.details.calls, []);
+  const missingFormat = await jsonlHarness.run(statusScript);
+  assert.deepEqual(missingFormat.details.calls, [], "a missing format fails closed without guessing from bytes");
+  assert.equal(returnedValue(missingFormat).stage, "format");
+  await jsonlHarness.run(`store("saved-query-format", "jsonl");`);
+  const jsonlDecoded = await jsonlHarness.run(statusScript);
+  assert.deepEqual(jsonlDecoded.details.calls.map(({ name }) => name), ["capture_read"]);
+  const jsonlSummary = returnedValue(jsonlDecoded);
+  assert.equal(jsonlSummary.format, "jsonl");
+  assert.equal(jsonlSummary.status.decode, "ok");
+  assert.equal(jsonlSummary.row_count, 3);
+  assert.equal(jsonlSummary.jsonl_records_complete, true,
+    "the complete multi-record JSONL artifact is decoded as line-delimited JSON");
+  assert.equal(jsonlSummary.source_capture, "complete");
+  const unknownFormat = await jsonlHarness.run(`store("saved-query-format", "unknown");\n${statusScript}`);
+  assert.deepEqual(unknownFormat.details.calls, [], "unknown formats fail closed without guessing from bytes");
+  assert.equal(returnedValue(unknownFormat).stage, "format");
+
+  const marker = "🧭 records: ";
+  const first = JSON.stringify({ id: 1, arguments: JSON.stringify({ query: "first😀" }) });
+  const malformedOuter = "{invalid outer record";
+  const truncatedArgument = JSON.stringify({ id: 2, arguments: '{"query":' });
+  const last = JSON.stringify({ id: 3, arguments: JSON.stringify({ query: "last" }) });
+  const source = `tool output ${marker}${[first, malformedOuter, truncatedArgument, last].join("\r\n")}\r\n`;
+  const split = source.indexOf("first😀") + 3;
+  const parseResult = await harness.run(`${parserScript}\nconst marker = ${JSON.stringify(marker)};
+    const parsed = parseObservedRecordChunks([${JSON.stringify(source.slice(0, split))}, ${JSON.stringify(source.slice(split))}], {
+      marker, argument_key: "arguments", returned_records: 3,
+    });
+    const noArgumentsLoaded = parseObservedRecordChunks([${JSON.stringify(`${marker}${truncatedArgument}`)}], {
+      marker, argument_key: "arguments", returned_records: 1,
+    });
+    const emptyWithStderr = parseObservedRecordChunks([""], {
+      marker, argument_key: "arguments", returned_records: 2, stderr_text: "saved stderr",
+    });
+    return { parsed, noArgumentsLoaded, emptyWithStderr, prefixChars: ${JSON.stringify(`tool output ${marker}`)}.length };`);
+  assert.deepEqual(parseResult.details.calls, []);
+  const parsed = returnedValue(parseResult);
+  assert.equal(parsed.parsed.decode_attempted, true);
+  assert.equal(parsed.parsed.body_char_offset, parsed.prefixChars);
+  assert.equal(parsed.parsed.outer_records, 3);
+  assert.equal(parsed.parsed.outer_errors, 1);
+  assert.equal(parsed.parsed.argument_errors, 1);
+  assert.equal(parsed.parsed.returned_records, 3);
+  assert.equal(parsed.parsed.loaded_records, 2);
+  assert.equal(parsed.parsed.returned_but_none_loaded, false);
+  assert.equal(parsed.parsed.argument_error_offsets[0].byte_offset - parsed.parsed.argument_error_offsets[0].char_offset, 4,
+    "UTF-8 offsets account for astral characters in the marker and preceding record");
+  assert.equal(parsed.parsed.selected[0].id, 1);
+  assert.equal(parsed.parsed.selected[0].args.query, "first😀");
+  assert.equal(parsed.parsed.selected[1].args.query, "last");
+  assert.equal(parsed.noArgumentsLoaded.returned_but_none_loaded, true);
+  assert.equal(parsed.noArgumentsLoaded.outer_errors, 0);
+  assert.equal(parsed.noArgumentsLoaded.argument_errors, 1);
+  assert.equal(parsed.emptyWithStderr.decode_attempted, false);
+  assert.equal(parsed.emptyWithStderr.stderr_present, true);
+  assert.equal(parsed.emptyWithStderr.returned_but_none_loaded, true);
+
+  const timestampHelpers = timestampScript.slice(0, timestampScript.indexOf("const interval = checkTimestampInterval("));
+  const intervals = await harness.run(`${timestampHelpers}
+    return {
+      exact: checkTimestampInterval("2026-10-20T19:00:00.123456Z", "2026-10-20T19:00:30.993559Z",
+        { numeric_unit: null, max_delta_seconds: 60, expected_seconds: 30.870103, tolerance_seconds: 0.000001 }),
+      mixed_types: checkTimestampInterval(0, "1970-01-01T00:00:01Z",
+        { numeric_unit: "seconds", max_delta_seconds: 60, expected_seconds: 1, tolerance_seconds: 0.001 }),
+      missing_unit: checkTimestampInterval(1, 2,
+        { numeric_unit: null, max_delta_seconds: 60, expected_seconds: 1, tolerance_seconds: 0.001 }),
+      implausible: checkTimestampInterval("2026-10-20T19:00:30.993559Z", "2026-10-20T19:00:00.123456Z",
+        { numeric_unit: null, max_delta_seconds: 60, expected_seconds: 1, tolerance_seconds: 0.001 }),
+    };`);
+  assert.deepEqual(intervals.details.calls, []);
+  const values = returnedValue(intervals);
+  assert.deepEqual(values.exact, { ok: true, seconds: 30.870103, unit: "seconds", plausible: true, expected: true });
+  assert.equal(values.mixed_types.error, "timestamp types differ");
+  assert.match(values.missing_unit.error, /needs seconds, milliseconds, or microseconds/);
+  assert.equal(values.implausible.plausible, false);
+  assert.equal(values.implausible.expected, false);
+});
+
+test("codemode capture-analysis keeps source truncation and projection limits separate", async (t) => {
+  const reference = await readFile(ANALYSIS_REFERENCE_PATH, "utf8");
+  const coverageScript = [...reference.matchAll(/```js\n([\s\S]*?)\n```/g)].map((match) => match[1])[2];
+  const coverageHelper = coverageScript.slice(0, coverageScript.indexOf("\nconst decoded = await tools.capture_read("));
+  const fixture = {
+    id: "123e4567-e89b-42d3-a456-426614174152",
+    capture: "incomplete",
+    documentBytes: JSON.stringify(documentFields({
+      status: "partial", rowCount: 8, truncated: true,
+      rows: [{ timestamp: "2025-01-02T03:04:05Z", value: 1 }, { timestamp: "2025-01-02T03:04:06Z", value: 2 }],
+    })),
+  };
+  const harness = await makeHarness(t, [fixture]);
+  const stored = await harness.run(storedEnvelopeScript(makeEnvelope({
+    id: fixture.id, capture: fixture.capture, documentBytes: fixture.documentBytes,
+  })));
+  assert.deepEqual(stored.details.calls, []);
+  const result = await harness.run(`${coverageHelper}\nconst decoded = await tools.capture_read({
+    saved_capture: load("saved-query-envelope"),
+    project: { fields: { time: "/timestamp", value: "/value" }, limit: 1 },
+  });
+  if (!decoded.read_ok) return { read_ok: false, status: decoded.status, error: decoded.decode_error ?? null };
+  const coverage = captureCoverage(decoded);
+  store("saved-query-coverage", coverage);
+  return coverage;`);
+  assert.deepEqual(result.details.calls.map(({ name }) => name), ["capture_read"]);
+  const coverage = returnedValue(result);
+  assert.equal(coverage.read_ok, true);
+  assert.equal(coverage.source_capture, "incomplete");
+  assert.equal(coverage.producer_truncated, true);
+  assert.equal(coverage.projection_limit, "rows");
+  assert.equal(coverage.projection_scan_complete, false);
+  assert.equal(coverage.projection_fields_complete, true);
+  assert.deepEqual(await harness.run(`return load("saved-query-coverage");`).then(returnedValue), coverage);
 });
 
 test("advanced saved-capture template exposes full rows and exact text only after EOF", async (t) => {
@@ -1106,7 +1298,7 @@ test("codemode reconstructs exact structured byte payloads across numbers and UT
 test("codemode metric and JSONL reducers store bounded evidence for tool-free follow-up", async (t) => {
   const reference = await readFile(REDUCERS_PATH, "utf8");
   const blocks = [...reference.matchAll(/```js\n([\s\S]*?)\n```/g)].map((match) => match[1]);
-  assert.equal(blocks.length, 5);
+  assert.equal(blocks.length, 6);
   const helpers = blocks[0];
   assert.doesNotMatch(helpers, /\b(?:TextEncoder|Buffer)\b/);
   assert.match(reference, /load\("saved-query-evidence"\)/);
@@ -1300,7 +1492,7 @@ test("codemode reduces 172-pod histories, all 177 series, and duplicate observed
   const followUp = await harness.run(`const evidence = load("saved-temporal-matrix-evidence");
     const histories = evidence.series.filter((series) => series.metric === "container_memory_request_bytes");
     return { size: JSON.stringify(evidence).length, history_count: histories.length,
-      first: histories[0], last: histories.at(-1), event_count_complete: evidence.completeness.event_count,
+      first: histories[0], last: histories.find((series) => series.labels.pod === "workload-171"), event_count_complete: evidence.completeness.event_count,
       queries: evidence.captures.map((item) => item.query), provenance_count: evidence.captures.filter((item) => item.provenance).length };`);
   assert.deepEqual(followUp.details.calls, [], "saved temporal evidence supports a tool-free follow-up");
   const retained = returnedValue(followUp);
@@ -1343,6 +1535,296 @@ test("codemode reduces 172-pod histories, all 177 series, and duplicate observed
   assert.equal(empty.completeness.captures, true);
   assert.equal(empty.completeness.producer, true);
   assert.equal(empty.completeness.resource_families, true);
+});
+
+test("temporal matrix normalizes timestamps, keeps stable identities, and checks coverage from retained facts", async (t) => {
+  const reference = await readFile(REDUCERS_PATH, "utf8");
+  const helpers = [...reference.matchAll(/```js\n([\s\S]*?)\n```/g)][0][1];
+  const harness = await makeHarness(t, []);
+  const result = await harness.run(`${helpers}
+    const window = { from: "2026-10-20T19:00:00.123456Z", to: "2026-10-20T19:00:40.123456Z" };
+    const zTimes = ["2026-10-20T19:00:00.123456Z", "2026-10-20T19:00:10.123456Z",
+      "2026-10-20T19:00:30.123456Z", "2026-10-20T19:00:40.123456Z"];
+    const offsetTimes = ["2026-10-20T12:00:00.123456-07:00", "2026-10-20T12:00:10.123456-07:00",
+      "2026-10-20T12:00:30.123456-07:00", "2026-10-20T12:00:40.123456-07:00"];
+    const numericTimes = zTimes.map((time) => Date.parse(time.slice(0, 19) + "Z") / 1000 + 0.123456);
+    const labels = { pod: "pod-a", container: "app", resource: "requests", unit: "count",
+      operation: "read", replica: "replica-a" };
+    const history = (times) => times.map((time, index) => [time, ["10", "11", "2", "NaN"][index]]);
+    const requestSeries = (samples) => ({ metric: "request_total", labels, samples,
+      required_labels: ["pod", "container", "resource", "unit"] });
+    const peerSeries = { metric: "memory_used", labels: { pod: "pod-b", container: "app", resource: "memory", unit: "byte" },
+      required_labels: ["pod", "container", "resource", "unit"], samples: [[1, "1"], [2, "2"]] };
+    const event = (time, observed_at) => ({ time, observed_at, type: "state-change", identity: "event-1",
+      status: "observed", labels: { pod: "pod-a", container: "app" } });
+    const capture = (provenance, series, observed_events = [], captureWindow = window, timeUnit = "unix_seconds") => ({ source: "saved-metrics", query: "observed query", window: captureWindow,
+      time_unit: timeUnit, producer_complete: true,
+      capture: { state: "complete", saved_eof: true }, provenance, series, observed_events });
+    const evidence = reduceTemporalMatrix({ captures: [
+      capture({ artifact_id: "source-a", version: 1 }, [requestSeries(history(zTimes)), peerSeries], [event(zTimes[0], zTimes[2])]),
+      capture({ artifact_id: "source-b", version: 2 }, [peerSeries, requestSeries(history(offsetTimes).reverse())], [event(offsetTimes[0], offsetTimes[2])]),
+      capture({ artifact_id: "source-c", version: 3 }, [requestSeries(history(numericTimes)), peerSeries], [event(numericTimes[0], numericTimes[2])]),
+    ] });
+    const checks = checkTemporalMatrix(evidence, { required_families: [{
+      metric: "request_total", resource: "requests", unit: "count", kind: "counter",
+      timestamp_unit: "unix_seconds", expected_step_seconds: 10, grid_alignment: "requested_start",
+      required_types: [{ label: "operation", values: ["read", "write"] }],
+      peers: { label: "replica", values: ["replica-a", "replica-b"] },
+    }] });
+    store("saved-temporal-matrix-evidence", evidence);
+    store("saved-temporal-matrix-checks", checks);
+    store("saved-display-facts", { captured_scope: "scope-a", source: evidence.captures[0].source,
+      query: evidence.captures[0].query, window: evidence.captures[0].window,
+      provenance: evidence.captures.map((capture) => capture.provenance),
+      family: evidence.resource_families.find((item) => item.metric === "request_total"),
+      series: evidence.series.find((item) => item.metric === "request_total") });
+    const request = evidence.series.find((series) => series.metric === "request_total");
+    const invalid = reduceTemporalMatrix({ captures: [capture({ artifact_id: "bad-times" }, [{
+      metric: "invalid_time", labels: { pod: "pod-c", container: "app" }, samples: [["yesterday", 1], [2, Infinity]],
+    }])] });
+    const wrongUnit = reduceTemporalMatrix({ captures: [capture({ artifact_id: "wrong-unit" }, [
+      { metric: "request_total", labels, samples: [[1, "1"], [2, "2"]], required_labels: ["pod", "container", "resource", "unit"] },
+    ])] });
+    wrongUnit.captures[0].time_unit = "unix_milliseconds";
+    const unitChecks = checkTemporalMatrix(wrongUnit, { required_families: [{
+      metric: "request_total", resource: "requests", unit: "count", timestamp_unit: "unix_seconds",
+    }] });
+    const missingFamily = checkTemporalMatrix(evidence, { required_families: [{
+      metric: "required_family_missing", resource: "memory", unit: "byte",
+    }] });
+    const runEvidence = reduceTemporalMatrix({ captures: [capture({ artifact_id: "runs" }, [{
+      metric: "request_total", labels, required_labels: ["pod", "container", "resource", "unit"],
+      samples: [[0, "100"], [10, "100"], [20, "100"], [30, "2"], [40, "2"], [50, "2"]],
+    }], [], { from: 0, to: 50, step_seconds: 10 })] });
+    const runChecks = checkTemporalMatrix(runEvidence, { required_families: [{
+      metric: "request_total", resource: "requests", unit: "count", kind: "counter",
+      timestamp_unit: "unix_seconds", expected_step_seconds: 10, grid_alignment: "requested_start",
+    }] });
+    const millisecondEvidence = reduceTemporalMatrix({ captures: [capture({ artifact_id: "milliseconds" }, [{
+      metric: "request_total", labels, required_labels: ["pod", "container", "resource", "unit"],
+      samples: [[1000, "1"], [2000, "2"], [3000, "3"]],
+    }], [], { from: 1000, to: 3000, step_seconds: 1 }, "unix_milliseconds")] });
+    const millisecondChecks = checkTemporalMatrix(millisecondEvidence, { required_families: [{
+      metric: "request_total", resource: "requests", unit: "count",
+      timestamp_unit: "unix_milliseconds", expected_step_seconds: 1, grid_alignment: "requested_start",
+    }] });
+    const partialWindow = { from: "2026-10-20T19:00:00Z", to: "2026-10-20T20:00:00Z", step_seconds: 600 };
+    const edgeStart = Date.parse(partialWindow.from) / 1000;
+    const edgeSeries = (replica, lastMinute) => ({ metric: "request_total",
+      labels: { ...labels, replica }, required_labels: ["pod", "container", "resource", "unit"],
+      samples: Array.from({ length: lastMinute / 10 + 1 }, (_, index) => [edgeStart + index * 600, "1"]) });
+    const partialEvidence = reduceTemporalMatrix({ captures: [
+      capture({ artifact_id: "peer-a" }, [edgeSeries("replica-a", 60)], [], partialWindow),
+      capture({ artifact_id: "peer-b" }, [edgeSeries("replica-b", 30)], [], partialWindow),
+    ] });
+    const partialChecks = checkTemporalMatrix(partialEvidence, { required_families: [{
+      metric: "request_total", resource: "requests", unit: "count", timestamp_unit: "unix_seconds",
+      expected_step_seconds: 600, grid_alignment: { origin_seconds: 0, start: "floor" },
+      peers: { label: "replica", values: ["replica-a", "replica-b"] },
+    }] });
+    const alignedWindow = { from: "2026-10-20T17:12:57.217Z", to: "2026-10-20T17:14:57.217Z", step_seconds: 60 };
+    const alignedStart = Date.parse("2026-10-20T17:12:00Z") / 1000;
+    const alignedSeries = (replica, lastMinute) => ({ metric: "request_total",
+      labels: { ...labels, replica }, required_labels: ["pod", "container", "resource", "unit"],
+      samples: Array.from({ length: lastMinute / 60 + 1 }, (_, index) => [alignedStart + index * 60, "1"]) });
+    const alignedEvidence = reduceTemporalMatrix({ captures: [
+      capture({ artifact_id: "aligned-full" }, [alignedSeries("replica-a", 120)], [], alignedWindow),
+    ] });
+    const alignedRule = { metric: "request_total", resource: "requests", unit: "count", timestamp_unit: "unix_seconds",
+      expected_step_seconds: 60, grid_alignment: { origin_seconds: 0, start: "floor" } };
+    const alignedChecks = checkTemporalMatrix(alignedEvidence, { required_families: [alignedRule] });
+    const unverifiedGridChecks = checkTemporalMatrix(alignedEvidence, { required_families: [{
+      metric: alignedRule.metric, resource: alignedRule.resource, unit: alignedRule.unit,
+      timestamp_unit: alignedRule.timestamp_unit, expected_step_seconds: alignedRule.expected_step_seconds,
+    }] });
+    const alignedPartialEvidence = reduceTemporalMatrix({ captures: [
+      capture({ artifact_id: "aligned-peer-a" }, [alignedSeries("replica-a", 120)], [], alignedWindow),
+      capture({ artifact_id: "aligned-peer-b" }, [alignedSeries("replica-b", 60)], [], alignedWindow),
+    ] });
+    const alignedPartialChecks = checkTemporalMatrix(alignedPartialEvidence, { required_families: [{
+      ...alignedRule, peers: { label: "replica", values: ["replica-a", "replica-b"] },
+    }] });
+    const partialPeerBIndex = partialEvidence.series.findIndex((series) => series.labels.replica === "replica-b");
+    const alignedPeerBIndex = alignedPartialEvidence.series.findIndex((series) => series.labels.replica === "replica-b");
+    const longWindow = { from: 0, to: 60, step_seconds: 60 };
+    const longLabels = (family, peer) => ({ pod: "pod-" + family + "-" + peer, container: "app", resource: "requests",
+      unit: "count", peer: "replica-" + peer,
+      ...Object.fromEntries(Array.from({ length: 7 }, (_, index) => ["long_label_" + index, "x".repeat(200)])) });
+    const longSeries = Array.from({ length: 3 }, (_, family) => Array.from({ length: 16 }, (_, peer) => ({
+      metric: "request_total_" + family, labels: longLabels(family, peer),
+      required_labels: ["pod", "container", "resource", "unit"], samples: [[0, "1"], [60, "2"]],
+    }))).flat();
+    const longEvidence = reduceTemporalMatrix({ captures: [{ source: "long-label-source", query: "observed query",
+      window: longWindow, time_unit: "unix_seconds", producer_complete: true,
+      capture: { state: "complete", saved_eof: true }, provenance: null, series: longSeries, observed_events: [] }] });
+    const longRules = Array.from({ length: 3 }, (_, family) => ({
+      metric: "request_total_" + family, resource: "requests", unit: "count", timestamp_unit: "unix_seconds",
+      expected_step_seconds: 60, grid_alignment: "requested_start",
+    }));
+    const longChecks = checkTemporalMatrix(longEvidence, { required_families: longRules });
+    const longIncompleteChecks = checkTemporalMatrix(longEvidence, { required_families: longRules.map((rule) => ({
+      ...rule, grid_alignment: { origin_seconds: 20, start: "floor" },
+    })) });
+    const longCheckBytes = reducerByteLength(JSON.stringify(longChecks));
+    const longIncompleteDetailBytes = reducerByteLength(JSON.stringify(longIncompleteChecks.window_checks.incomplete_details));
+    store("saved-long-label-temporal-evidence", longEvidence);
+    const unsupportedUnit = (() => { try {
+      checkTemporalMatrix(evidence, { required_families: [{ metric: "request_total", timestamp_unit: "milliseconds" }] });
+      return false;
+    } catch (error) { return error.message; } })();
+    const sizeRejected = (() => { try {
+      checkTemporalMatrix(evidence, { required_families: Array.from({ length: 64 }, (_, family) => ({
+        metric: "missing-" + family,
+        required_types: Array.from({ length: 16 }, (_, type) => ({ label: "type" + type,
+          values: Array.from({ length: 16 }, (_, value) => "value" + value) })),
+      })) });
+      return false;
+    } catch (error) { return error.message; } })();
+    return { evidence: { series: evidence.series, families: evidence.resource_families,
+        duplicates: evidence.quality.duplicate_series, captures: evidence.captures,
+        event_duplicates: evidence.quality.duplicate_events, events: evidence.observed_events },
+      checks: checks.required_families[0], check_complete: checks.complete,
+      numeric_time: typeof request.temporal.points[0][0], request_capture_indexes: request.capture_indexes,
+      invalid_sample_count: invalid.quality.invalid_samples, invalid_complete: invalid.completeness.temporal_samples,
+      wrong_unit_complete: unitChecks.required_families[0].time_unit_complete,
+      wrong_units: unitChecks.required_families[0].time_units,
+      missing_family_present: missingFamily.required_families[0].present,
+      missing_family_complete: missingFamily.complete,
+      run_encoding: runEvidence.series[0].temporal.encoding,
+      run_reset_count: runChecks.required_families[0].counter.resets,
+      run_reset_complete: runChecks.required_families[0].counter.reset_scan_complete,
+      run_gap_complete: runChecks.required_families[0].gaps.scan_complete,
+      run_complete: runChecks.complete,
+      millisecond_complete: millisecondChecks.required_families[0].complete,
+      millisecond_analysis_unit: millisecondChecks.required_families[0].analysis_time_unit,
+      millisecond_gaps: millisecondChecks.required_families[0].gaps.missing_intervals,
+      partial_complete: partialChecks.required_families[0].complete,
+      partial_window_missing: partialChecks.required_families[0].gaps.window_missing_intervals,
+      partial_window_complete: partialChecks.required_families[0].gaps.window_scan_complete,
+      partial_window_summary: partialChecks.required_families[0].gaps.window_checks,
+      partial_peer_b_index: partialPeerBIndex,
+      partial_window_details: partialChecks.window_checks.incomplete_details,
+      aligned_complete: alignedChecks.required_families[0].complete,
+      aligned_window_summary: alignedChecks.required_families[0].gaps.window_checks,
+      aligned_requested_from: alignedEvidence.captures[0].window.from,
+      aligned_returned_from: alignedEvidence.series[0].temporal.points[0][0],
+      unverified_grid_complete: unverifiedGridChecks.required_families[0].complete,
+      unverified_grid_scan_complete: unverifiedGridChecks.required_families[0].gaps.window_scan_complete,
+      unverified_window_check: unverifiedGridChecks.window_checks.incomplete_details[0],
+      aligned_partial_complete: alignedPartialChecks.required_families[0].complete,
+      aligned_partial_window_missing: alignedPartialChecks.required_families[0].gaps.window_missing_intervals,
+      aligned_partial_window_summary: alignedPartialChecks.required_families[0].gaps.window_checks,
+      aligned_peer_b_index: alignedPeerBIndex,
+      aligned_partial_window_details: alignedPartialChecks.window_checks.incomplete_details,
+      long_complete: longChecks.complete, long_bytes: longCheckBytes, long_series_count: longEvidence.series.length,
+      long_window_checks: longChecks.window_checks, long_family_summaries: longChecks.required_families.map((check) => check.gaps.window_checks),
+      long_incomplete_complete: longIncompleteChecks.complete, long_incomplete_bytes: reducerByteLength(JSON.stringify(longIncompleteChecks)),
+      long_incomplete_windows: longIncompleteChecks.window_checks, long_incomplete_detail_bytes: longIncompleteDetailBytes,
+      unsupported_unit: unsupportedUnit, size_rejected: sizeRejected };`);
+  assert.deepEqual(result.details.calls, []);
+  const output = returnedValue(result);
+  assert.equal(output.numeric_time, "number");
+  assert.equal(output.evidence.series.length, 2);
+  assert.deepEqual(output.evidence.series.map(({ metric }) => metric), ["memory_used", "request_total"]);
+  assert.equal(output.evidence.duplicates, 4, "equivalent UTC, offset, and numeric timestamp keys deduplicate despite row reordering");
+  assert.equal(output.evidence.event_duplicates, 2);
+  assert.equal(output.evidence.events.length, 1);
+  assert.equal(typeof output.evidence.events[0].time, "number");
+  assert.equal(output.evidence.events[0].first_observed_at, output.evidence.events[0].last_observed_at);
+  assert.deepEqual(output.request_capture_indexes, [0, 1, 2]);
+  assert.equal(output.evidence.captures.length, 3);
+  assert.deepEqual(output.evidence.captures.map(({ provenance }) => provenance), [
+    { artifact_id: "source-a", version: 1 }, { artifact_id: "source-b", version: 2 }, { artifact_id: "source-c", version: 3 },
+  ], "provenance differences remain attached to their source captures");
+  assert.equal(output.evidence.series[1].temporal.points[0][0], Date.parse("2026-10-20T19:00:00Z") / 1000 + 0.123456);
+  assert.equal(output.check_complete, false);
+  assert.deepEqual(output.checks.types[0].missing, ["write"]);
+  assert.deepEqual(output.checks.types[0].peer_coverage[0].missing, ["replica-b"]);
+  assert.deepEqual(output.checks.types[0].peer_coverage[1].missing, ["replica-a", "replica-b"]);
+  assert.deepEqual(output.checks.peers.missing, ["replica-b"]);
+  assert.deepEqual(output.checks.samples, { finite: 3, non_finite: 1 });
+  assert.equal(output.checks.counter.resets, 1);
+  assert.equal(output.checks.gaps.missing_intervals, 1);
+  assert.equal(output.invalid_sample_count, 2);
+  assert.equal(output.invalid_complete, false);
+  assert.equal(output.wrong_unit_complete, false);
+  assert.deepEqual(output.wrong_units, ["unix_milliseconds"]);
+  assert.equal(output.missing_family_present, false);
+  assert.equal(output.missing_family_complete, false);
+  assert.equal(output.run_encoding, "runs");
+  assert.equal(output.run_reset_count, 1);
+  assert.equal(output.run_reset_complete, true);
+  assert.equal(output.run_gap_complete, true);
+  assert.equal(output.run_complete, true, "reported counter resets do not silently invalidate otherwise complete evidence");
+  assert.equal(output.millisecond_complete, true, "millisecond timestamps convert to seconds before cadence checks");
+  assert.equal(output.millisecond_analysis_unit, "unix_seconds");
+  assert.equal(output.millisecond_gaps, 0);
+  assert.equal(output.partial_complete, false, "the peer ending early fails the requested-window edge check");
+  assert.equal(output.partial_window_missing, 3, "replica-b misses three 10-minute evaluations through the inclusive window end");
+  assert.equal(output.partial_window_complete, true);
+  assert.deepEqual(output.partial_window_summary, {
+    checked_count: 2, complete_count: 1, incomplete_count: 1, missing_intervals: 3,
+  });
+  assert.ok(output.partial_window_details.some((detail) => detail.series_index === output.partial_peer_b_index
+    && detail.missing_end_intervals === 3 && detail.requested_window.from === Date.parse("2026-10-20T19:00:00Z") / 1000));
+  assert.equal(output.aligned_complete, true, "the verified epoch-floor grid accepts a first sample before the requested fractional start");
+  assert.equal(output.aligned_window_summary.complete_count, 1);
+  assert.equal(output.aligned_requested_from, "2026-10-20T17:12:57.217Z");
+  assert.equal(output.aligned_returned_from, Date.parse("2026-10-20T17:12:00Z") / 1000);
+  assert.equal(output.unverified_grid_complete, false);
+  assert.equal(output.unverified_grid_scan_complete, false, "no verified alignment does not infer window completeness");
+  assert.equal(output.unverified_window_check.reason, "verified_grid_alignment_missing");
+  assert.equal(output.unverified_window_check.requested_window.from, Date.parse("2026-10-20T17:12:57.217Z") / 1000);
+  assert.equal(output.aligned_partial_complete, false);
+  assert.equal(output.aligned_partial_window_missing, 1);
+  assert.ok(output.aligned_partial_window_details.some((detail) => detail.series_index === output.aligned_peer_b_index
+    && detail.returned_window.to === Date.parse("2026-10-20T17:13:00Z") / 1000
+    && detail.missing_end_intervals === 1));
+  assert.equal(output.long_complete, true, "three families with sixteen long-label series each remain checkable under the output cap");
+  assert.ok(output.long_bytes < 32 * 1024);
+  assert.equal(output.long_series_count, 48);
+  assert.deepEqual(output.long_window_checks, {
+    checked_count: 48, complete_count: 48, incomplete_count: 0, missing_intervals: 0,
+    details_omitted: 0, incomplete_details: [],
+  });
+  assert.deepEqual(output.long_family_summaries, Array.from({ length: 3 }, () => ({
+    checked_count: 16, complete_count: 16, incomplete_count: 0, missing_intervals: 0,
+  })));
+  assert.equal(output.long_incomplete_complete, false);
+  assert.ok(output.long_incomplete_bytes < 32 * 1024);
+  assert.deepEqual({ checked_count: output.long_incomplete_windows.checked_count,
+    complete_count: output.long_incomplete_windows.complete_count,
+    incomplete_count: output.long_incomplete_windows.incomplete_count,
+    details_omitted: output.long_incomplete_windows.details_omitted,
+    details: output.long_incomplete_windows.incomplete_details.length }, {
+    checked_count: 48, complete_count: 0, incomplete_count: 48, details_omitted: 32, details: 16,
+  });
+  assert.ok(output.long_incomplete_detail_bytes <= 8 * 1024);
+  assert.match(output.unsupported_unit, /supported timestamp unit/);
+  assert.match(output.size_rejected, /^TEMPORAL_MATRIX_CHECK_LIMIT:/);
+
+  const followUp = await harness.run(`const saved = load("saved-display-facts");
+    const checks = load("saved-temporal-matrix-checks");
+    return { active_scope: "scope-b", captured_scope: saved.captured_scope,
+      applicability: saved.captured_scope === "scope-b" ? "same-scope" : "display-only",
+      source: saved.source, query: saved.query, window: saved.window, provenance: saved.provenance,
+      family: saved.family, series_identity: [saved.series.source, saved.series.metric, saved.series.labels],
+      checked_families: checks.required_families.length };`);
+  assert.deepEqual(followUp.details.calls, [], "scope changes redisplay retained facts without a capture read");
+  assert.deepEqual(returnedValue(followUp), {
+    active_scope: "scope-b", captured_scope: "scope-a", applicability: "display-only", source: "saved-metrics",
+    query: "observed query", window: { from: "2026-10-20T19:00:00.123456Z", to: "2026-10-20T19:00:40.123456Z" },
+    provenance: [{ artifact_id: "source-a", version: 1 }, { artifact_id: "source-b", version: 2 }, { artifact_id: "source-c", version: 3 }],
+    family: { metric: "request_total", resource: "requests", unit: "count", series_count: 1 },
+    series_identity: ["saved-metrics", "request_total", { container: "app", operation: "read", pod: "pod-a", replica: "replica-a", resource: "requests", unit: "count" }],
+    checked_families: 1,
+  });
+  const longFollowUp = await harness.run(`const saved = load("saved-long-label-temporal-evidence");
+    const labels = saved.series[0].labels;
+    return { series_count: saved.series.length, label_count: Object.keys(labels).length,
+      long_values: Object.values(labels).filter((value) => value.length === 200).length };`);
+  assert.deepEqual(longFollowUp.details.calls, [], "retained matrix facts remain available without rereading the source");
+  assert.deepEqual(returnedValue(longFollowUp), { series_count: 48, label_count: 12, long_values: 7 });
 });
 
 test("codemode decodes a greater-than-1-MiB JSONL capture through the exact artifact grant", async (t) => {

@@ -291,6 +291,20 @@ const TEMPORAL_MATRIX_MAX_FAMILIES = 256;
 const TEMPORAL_MATRIX_EVENT_RESERVE_CHARS = 16 * 1024;
 const TEMPORAL_MATRIX_NUMBER = /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/;
 const TEMPORAL_MATRIX_NONFINITE = /^(?:NaN|[+-]?Inf)$/;
+const TEMPORAL_MATRIX_ISO_TIME = /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d{1,9}))?(Z|[+-]\d{2}:\d{2})$/;
+const temporalTimestamp = (value) => {
+  if (typeof value === "number") return Number.isFinite(value) ? value : null;
+  if (typeof value !== "string") return null;
+  const match = TEMPORAL_MATRIX_ISO_TIME.exec(value);
+  if (!match) return null;
+  if (match[3] !== "Z") {
+    const [hours, minutes] = match[3].slice(1).split(":").map(Number);
+    if (hours > 23 || minutes > 59) return null;
+  }
+  const wholeSeconds = Date.parse(`${match[1]}${match[3]}`) / 1000;
+  if (!Number.isFinite(wholeSeconds)) return null;
+  return wholeSeconds + Number(match[2] ? `0.${match[2]}` : 0);
+};
 
 function reduceTemporalMatrix(input) {
   if (!reducerIsObject(input) || !Array.isArray(input.captures) || input.captures.length < 1
@@ -301,12 +315,15 @@ function reduceTemporalMatrix(input) {
     if (!reducerIsObject(capture) || typeof capture.source !== "string" || capture.source.length === 0
         || reducerByteLength(capture.source) > 512 || (capture.query !== null && typeof capture.query !== "string")
         || !(capture.producer_complete === null || typeof capture.producer_complete === "boolean")
+        || !(capture.time_unit === undefined || capture.time_unit === null
+          || (typeof capture.time_unit === "string" && capture.time_unit.length > 0 && capture.time_unit.length <= 64))
         || !Array.isArray(capture.series) || !Array.isArray(capture.observed_events)) {
       throw new Error(`Capture ${index} must include source, query, producer_complete, series, and observed_events`);
     }
     return {
       source: capture.source,
       query: capture.query,
+      time_unit: capture.time_unit ?? null,
       window: capture.window ?? null,
       coverage: capture.coverage ?? null,
       process_status: capture.process_status ?? null,
@@ -518,12 +535,11 @@ function reduceTemporalMatrix(input) {
           break;
         }
         result.scan.samples_seen += 1;
-        const time = Array.isArray(point) ? point[0] : undefined;
+        const time = Array.isArray(point) ? temporalTimestamp(point[0]) : null;
         const rawValue = Array.isArray(point) ? point[1] : undefined;
-        const validTime = (typeof time === "string" && time.length > 0) || (typeof time === "number" && Number.isFinite(time));
         const validValue = (typeof rawValue === "number" && Number.isFinite(rawValue))
           || (typeof rawValue === "string" && (TEMPORAL_MATRIX_NUMBER.test(rawValue) || TEMPORAL_MATRIX_NONFINITE.test(rawValue)));
-        if (!Array.isArray(point) || point.length !== 2 || !validTime || !validValue) {
+        if (!Array.isArray(point) || point.length !== 2 || time === null || !validValue) {
           result.quality.invalid_samples += 1;
           result.completeness.series = false;
           result.completeness.temporal_samples = false;
@@ -532,9 +548,12 @@ function reduceTemporalMatrix(input) {
         }
         samples.push([time, rawValue]);
       }
+      samples.sort((left, right) => left[0] - right[0]
+        || (JSON.stringify(left[1]) < JSON.stringify(right[1]) ? -1 : JSON.stringify(left[1]) > JSON.stringify(right[1]) ? 1 : 0));
       if (!samplesComplete) result.completeness.series = false;
-      const seriesIdentity = JSON.stringify([source, captureMetadata.query, captureMetadata.window, item.metric, labels,
-        identity.required_labels, captureMetadata.query === null || captureMetadata.window === null ? captureIndex : null]);
+      const seriesIdentity = JSON.stringify([source, captureMetadata.query, captureMetadata.window, captureMetadata.time_unit,
+        item.metric, labels, identity.required_labels,
+        captureMetadata.query === null || captureMetadata.window === null ? captureIndex : null]);
       const signature = samplesComplete ? JSON.stringify(samples) : JSON.stringify([samples, captureIndex, result.scan.series_seen]);
       const prior = seriesByIdentity.get(seriesIdentity) ?? [];
       const duplicate = prior.find((entry) => entry.signature === signature);
@@ -581,11 +600,11 @@ function reduceTemporalMatrix(input) {
       const labels = item && item.labels === undefined ? {} : scalarLabels(item?.labels);
       const source = item?.source ?? captureMetadata.source;
       const identity = labels ? requiredIdentity(labels, item?.required_labels) : null;
-      const validTime = (typeof item?.time === "string" && item.time.length > 0)
-        || (typeof item?.time === "number" && Number.isFinite(item.time));
-      const validObservedAt = item?.observed_at === undefined || item.observed_at === null
-        || (typeof item.observed_at === "string" && item.observed_at.length > 0)
-        || (typeof item.observed_at === "number" && Number.isFinite(item.observed_at));
+      const time = temporalTimestamp(item?.time);
+      const observedAt = item?.observed_at === undefined || item.observed_at === null
+        ? null : temporalTimestamp(item.observed_at);
+      const validTime = time !== null;
+      const validObservedAt = item?.observed_at === undefined || item.observed_at === null || observedAt !== null;
       const status = item?.status ?? null;
       if (!reducerIsObject(item) || !labels || !identity || typeof source !== "string" || source.length === 0
           || reducerByteLength(source) > 512 || typeof item.type !== "string" || item.type.length === 0 || !validTime
@@ -601,11 +620,10 @@ function reduceTemporalMatrix(input) {
       if (eventGaps.length) {
         result.quality.event_identity_gaps += 1;
         result.completeness.observed_events = false;
-        const gapKey = JSON.stringify([source, item.type, status, labels, eventGaps]);
+        const gapKey = JSON.stringify([source, captureMetadata.time_unit, item.type, status, labels, eventGaps]);
         let gapEntry = eventIdentityGaps.get(gapKey);
-        const observedAt = item.observed_at ?? null;
         if (!gapEntry) {
-          const gap = { source, type: item.type, status, labels, identity_gaps: eventGaps,
+          const gap = { source, time_unit: captureMetadata.time_unit, type: item.type, status, labels, identity_gaps: eventGaps,
             observed_samples: 0, first_observed_at: null, last_observed_at: null };
           gapEntry = { record: gap, retained: false };
           eventIdentityGaps.set(gapKey, gapEntry);
@@ -619,29 +637,28 @@ function reduceTemporalMatrix(input) {
         const gap = gapEntry.record;
         gap.observed_samples += 1;
         if (observedAt !== null) {
-          if (gap.first_observed_at === null) gap.first_observed_at = observedAt;
-          gap.last_observed_at = observedAt;
+          if (gap.first_observed_at === null || observedAt < gap.first_observed_at) gap.first_observed_at = observedAt;
+          if (gap.last_observed_at === null || observedAt > gap.last_observed_at) gap.last_observed_at = observedAt;
         }
         continue;
       }
       const event = {
-        source, time: item.time, type: item.type, identity: item.identity, status, labels,
-        observations: 1, first_observed_at: item.observed_at ?? null, last_observed_at: item.observed_at ?? null,
+        source, time_unit: captureMetadata.time_unit, time, type: item.type, identity: item.identity, status, labels,
+        observations: 1, first_observed_at: observedAt, last_observed_at: observedAt,
         capture_indexes: [captureIndex],
       };
-      const eventKey = JSON.stringify([source, item.type, item.identity, labels]);
+      const eventKey = JSON.stringify([source, captureMetadata.time_unit, item.type, item.identity, labels]);
       const prior = eventsSeen.get(eventKey);
       if (prior) {
         result.quality.duplicate_events += 1;
         prior.record.observations += 1;
-        if (prior.record.time !== item.time || prior.record.status !== status) {
+        if (prior.record.time !== time || prior.record.status !== status) {
           result.quality.conflicting_events += 1;
           result.completeness.observed_events = false;
         }
-        const observedAt = item.observed_at ?? null;
         if (observedAt !== null) {
-          if (prior.record.first_observed_at === null) prior.record.first_observed_at = observedAt;
-          prior.record.last_observed_at = observedAt;
+          if (prior.record.first_observed_at === null || observedAt < prior.record.first_observed_at) prior.record.first_observed_at = observedAt;
+          if (prior.record.last_observed_at === null || observedAt > prior.record.last_observed_at) prior.record.last_observed_at = observedAt;
         }
         if (prior.retained && !prior.record.capture_indexes.includes(captureIndex)) {
           const indexes = [...prior.record.capture_indexes, captureIndex];
@@ -667,6 +684,22 @@ function reduceTemporalMatrix(input) {
     result.completeness.resource_families = false;
   }
   if (result.limits.scan === "events") result.completeness.observed_events = false;
+  for (const variants of seriesByIdentity.values()) {
+    [...variants].sort((left, right) => left.signature < right.signature ? -1 : left.signature > right.signature ? 1 : 0)
+      .forEach((entry, index) => { if (entry.record) entry.record.variant = index + 1; });
+  }
+  const compareJson = (left, right) => {
+    const a = JSON.stringify(left);
+    const b = JSON.stringify(right);
+    return a < b ? -1 : a > b ? 1 : 0;
+  };
+  result.series.sort((left, right) => compareJson([left.source, left.metric, left.labels, left.required_labels,
+    left.capture_indexes, left.variant, left.temporal.points], [right.source, right.metric, right.labels, right.required_labels,
+    right.capture_indexes, right.variant, right.temporal.points]));
+  result.observed_events.sort((left, right) => compareJson([left.source, left.time_unit, left.type, left.identity, left.labels],
+    [right.source, right.time_unit, right.type, right.identity, right.labels]));
+  result.event_identity_gaps.sort((left, right) => compareJson([left.source, left.time_unit, left.type, left.status, left.labels],
+    [right.source, right.time_unit, right.type, right.status, right.labels]));
   result.resource_families.sort((left, right) => {
     for (const key of ["metric", "resource", "unit"]) {
       const a = left[key] ?? "";
@@ -682,6 +715,395 @@ function reduceTemporalMatrix(input) {
     result.limits.output_chars = outputChars;
   }
   if (encodedLength(result) > TEMPORAL_MATRIX_MAX_CHARS) throw new Error("Temporal matrix evidence exceeds the 262144-character store limit");
+  return result;
+}
+
+const TEMPORAL_MATRIX_CHECK_MAX_FAMILIES = 64;
+const TEMPORAL_MATRIX_CHECK_MAX_PEERS = 128;
+const TEMPORAL_MATRIX_CHECK_MAX_CHARS = 32 * 1024;
+const TEMPORAL_MATRIX_CHECK_MAX_DETAILS = 16;
+const TEMPORAL_MATRIX_WINDOW_DETAIL_MAX_BYTES = 8 * 1024;
+const TEMPORAL_MATRIX_TIME_SCALES = { unix_seconds: 1, unix_milliseconds: 1e-3, unix_microseconds: 1e-6 };
+
+function checkTemporalMatrix(evidence, contract) {
+  if (!reducerIsObject(evidence) || evidence.schema !== "temporal-matrix-evidence/v1"
+      || !Array.isArray(evidence.series) || !Array.isArray(evidence.resource_families)
+      || !Array.isArray(evidence.captures) || !reducerIsObject(contract)
+      || !Array.isArray(contract.required_families) || contract.required_families.length < 1
+      || contract.required_families.length > TEMPORAL_MATRIX_CHECK_MAX_FAMILIES) {
+    throw new Error("Expected temporal matrix evidence and 1 to 64 required family checks");
+  }
+  const validText = (value, max = 128) => typeof value === "string" && value.length > 0 && value.length <= max;
+  const rules = contract.required_families.map((rule) => {
+    if (!reducerIsObject(rule) || !validText(rule.metric, 256)
+        || ["resource", "unit"].some((key) => Object.hasOwn(rule, key)
+          && !(rule[key] === null || validText(rule[key])))
+        || !(rule.kind === undefined || rule.kind === "counter" || rule.kind === "gauge")
+        || !(rule.timestamp_unit === undefined || Object.hasOwn(TEMPORAL_MATRIX_TIME_SCALES, rule.timestamp_unit))
+        || !(rule.expected_step_seconds === undefined
+          || (typeof rule.expected_step_seconds === "number" && Number.isFinite(rule.expected_step_seconds) && rule.expected_step_seconds > 0))
+        || (rule.expected_step_seconds !== undefined && rule.timestamp_unit === undefined)
+        || !(rule.grid_alignment === undefined || rule.grid_alignment === "requested_start"
+          || (reducerIsObject(rule.grid_alignment) && Object.keys(rule.grid_alignment).sort().join(",") === "origin_seconds,start"
+            && typeof rule.grid_alignment.origin_seconds === "number" && Number.isFinite(rule.grid_alignment.origin_seconds)
+            && rule.grid_alignment.start === "floor"))) {
+      throw new Error("A family check needs a supported timestamp unit and verified grid alignment");
+    }
+    const requiredTypes = rule.required_types ?? [];
+    if (!Array.isArray(requiredTypes) || requiredTypes.length > 16 || requiredTypes.some((type) =>
+      !reducerIsObject(type) || !validText(type.label) || !Array.isArray(type.values) || type.values.length < 1
+      || type.values.length > 16 || type.values.some((value) => !validText(value)))) {
+      throw new Error("Use at most 16 required label types with 1 to 16 values each");
+    }
+    let peers = null;
+    if (rule.peers !== undefined) {
+      if (!reducerIsObject(rule.peers) || !validText(rule.peers.label)
+          || !Array.isArray(rule.peers.values) || rule.peers.values.length < 1
+          || rule.peers.values.length > TEMPORAL_MATRIX_CHECK_MAX_PEERS
+          || rule.peers.values.some((value) => !validText(value))) {
+        throw new Error("A peer check needs a label and 1 to 128 expected values");
+      }
+      peers = { label: rule.peers.label, values: [...new Set(rule.peers.values)].sort() };
+    }
+    return { ...rule, required_types: requiredTypes, peers };
+  });
+  const captureComplete = evidence.completeness?.captures === true;
+  const producerComplete = evidence.completeness?.producer === true;
+  const matrixComplete = evidence.scan?.complete === true && evidence.completeness?.series === true
+    && evidence.completeness?.resource_families === true && evidence.completeness?.temporal_samples === true
+    && evidence.limits?.series_retained === true;
+  const sourceComplete = captureComplete && producerComplete && matrixComplete;
+  const seriesIndexByRef = new Map(evidence.series.map((series, index) => [series, index]));
+  const allWindowChecks = { checked_count: 0, complete_count: 0, incomplete_count: 0, missing_intervals: 0,
+    details_omitted: 0, incomplete_details: [], detail_bytes: 0 };
+  const recordWindowCheck = (familyIndex, seriesIndex, familySummary, info) => {
+    const missingStart = info.missing_start_intervals ?? 0;
+    const missingEnd = info.missing_end_intervals ?? 0;
+    const missing = missingStart + missingEnd;
+    const complete = info.scan_complete === true && missing === 0;
+    familySummary.checked_count += 1;
+    familySummary[complete ? "complete_count" : "incomplete_count"] += 1;
+    familySummary.missing_intervals += missing;
+    allWindowChecks.checked_count += 1;
+    allWindowChecks[complete ? "complete_count" : "incomplete_count"] += 1;
+    allWindowChecks.missing_intervals += missing;
+    if (complete) return;
+    const detail = { family_index: familyIndex, series_index: seriesIndex,
+      requested_window: info.requested_window ?? null, returned_window: info.returned_window ?? null,
+      evaluation_grid: info.evaluation_grid ?? null, missing_start_intervals: missingStart,
+      missing_end_intervals: missingEnd, reason: info.reason ?? null };
+    const detailBytes = reducerByteLength(JSON.stringify(detail));
+    if (allWindowChecks.incomplete_details.length < TEMPORAL_MATRIX_CHECK_MAX_DETAILS
+        && allWindowChecks.detail_bytes + detailBytes <= TEMPORAL_MATRIX_WINDOW_DETAIL_MAX_BYTES) {
+      allWindowChecks.incomplete_details.push(detail);
+      allWindowChecks.detail_bytes += detailBytes;
+    } else allWindowChecks.details_omitted += 1;
+  };
+  const checks = rules.map((rule, familyIndex) => {
+    const matches = evidence.series.filter((series) => series.metric === rule.metric
+      && (!Object.hasOwn(rule, "resource") || (series.labels.resource ?? null) === rule.resource)
+      && (!Object.hasOwn(rule, "unit") || (series.labels.unit ?? null) === rule.unit));
+    const family = { metric: rule.metric,
+      ...(Object.hasOwn(rule, "resource") ? { resource: rule.resource } : {}),
+      ...(Object.hasOwn(rule, "unit") ? { unit: rule.unit } : {}) };
+    const timeUnits = [...new Set(matches.flatMap((series) => series.capture_indexes
+      .map((index) => evidence.captures[index]?.time_unit ?? null)))];
+    const timeUnitComplete = rule.timestamp_unit === undefined || (timeUnits.length > 0
+      && timeUnits.every((unit) => unit === rule.timestamp_unit));
+    const timestampScale = timeUnitComplete && rule.timestamp_unit !== undefined
+      ? TEMPORAL_MATRIX_TIME_SCALES[rule.timestamp_unit] : null;
+    const missingTypes = [];
+    const missingTypePeers = [];
+    const types = rule.required_types.map(({ label, values }) => {
+      const required = [...new Set(values)].sort();
+      const observed = [...new Set(matches.map((series) => series.labels[label]).filter((value) => typeof value === "string"))].sort();
+      const missing = required.filter((value) => !observed.includes(value));
+      missingTypes.push(...missing.map((value) => ({ label, value })));
+      const peerCoverage = rule.peers ? required.map((value) => {
+        const observedPeersForType = [...new Set(matches.filter((series) => series.labels[label] === value)
+          .map((series) => series.labels[rule.peers.label]).filter((peer) => typeof peer === "string"))].sort();
+        const missingPeersForType = rule.peers.values.filter((peer) => !observedPeersForType.includes(peer));
+        if (missingPeersForType.length) missingTypePeers.push({ label, value, missing_peers: missingPeersForType });
+        return { value, observed: observedPeersForType, missing: missingPeersForType };
+      }) : null;
+      return { label, required, observed, missing, peer_coverage: peerCoverage };
+    });
+    const observedPeers = rule.peers
+      ? [...new Set(matches.map((series) => series.labels[rule.peers.label]).filter((value) => typeof value === "string"))].sort()
+      : [];
+    const missingPeers = rule.peers ? rule.peers.values.filter((value) => !observedPeers.includes(value)) : [];
+    let finiteSamples = 0;
+    let nonFiniteSamples = 0;
+    let resetCount = 0;
+    let gapCount = 0;
+    let windowGapCount = 0;
+    const windowCheckSummary = { checked_count: 0, complete_count: 0, incomplete_count: 0, missing_intervals: 0 };
+    let resetScanComplete = true;
+    let gapScanComplete = rule.expected_step_seconds === undefined || timeUnitComplete;
+    let windowScanComplete = rule.expected_step_seconds === undefined
+      || (timeUnitComplete && rule.grid_alignment !== undefined);
+    const resets = [];
+    const gaps = [];
+    const step = rule.expected_step_seconds;
+    const tolerance = step === undefined ? 0 : Math.max(1e-6, step * 1e-6);
+    for (const series of matches) {
+      let seriesGapScanComplete = step === undefined || timeUnitComplete;
+      const temporal = series.temporal;
+      const points = temporal?.points;
+      const seriesIndex = seriesIndexByRef.get(series);
+      if (!temporal || !Array.isArray(points)) {
+        resetScanComplete = false;
+        if (step !== undefined) {
+          seriesGapScanComplete = false;
+          gapScanComplete = false;
+          windowScanComplete = false;
+          recordWindowCheck(familyIndex, seriesIndex, windowCheckSummary, { scan_complete: false, reason: "temporal_evidence_missing" });
+        }
+        continue;
+      }
+      const rows = [];
+      if (temporal.encoding === "samples") {
+        for (const point of points) {
+          const value = Number(point[1]);
+          const finite = Number.isFinite(value);
+          if (finite) finiteSamples += 1;
+          else nonFiniteSamples += 1;
+          const time = timestampScale === null ? point[0] : point[0] * timestampScale;
+          rows.push({ start: time, end: time, count: 1, value, finite });
+        }
+      } else if (temporal.encoding === "runs") {
+        for (const point of points) {
+          const value = Number(point[2]);
+          const count = point[3];
+          const finite = Number.isFinite(value);
+          if (finite) finiteSamples += count;
+          else nonFiniteSamples += count;
+          const start = timestampScale === null ? point[0] : point[0] * timestampScale;
+          const end = timestampScale === null ? point[1] : point[1] * timestampScale;
+          rows.push({ start, end, count, value, finite });
+        }
+      } else if (temporal.encoding === "time_buckets") {
+        for (const point of points) {
+          const observed = point[0];
+          const invalid = point[9];
+          nonFiniteSamples += invalid;
+          finiteSamples += observed - invalid;
+        }
+        resetScanComplete = false;
+        if (step !== undefined) seriesGapScanComplete = false;
+      } else {
+        resetScanComplete = false;
+        if (step !== undefined) seriesGapScanComplete = false;
+      }
+      if (rule.kind === "counter" && temporal.encoding !== "time_buckets") {
+        let prior = null;
+        for (const row of rows) {
+          if (!row.finite) { resetScanComplete = false; prior = null; continue; }
+          if (prior && row.value < prior.value) {
+            resetCount += 1;
+            if (resets.length < TEMPORAL_MATRIX_CHECK_MAX_DETAILS) resets.push({
+              source: series.source, metric: series.metric, labels: series.labels,
+              time: row.start, from: prior.value, to: row.value,
+            });
+          }
+          prior = row;
+        }
+      }
+      if (step !== undefined && timeUnitComplete && temporal.encoding === "samples") {
+        seriesGapScanComplete = true;
+        for (let index = 1; index < rows.length; index += 1) {
+          const delta = rows[index].start - rows[index - 1].start;
+          if (delta > step + tolerance) {
+            const missing = Math.max(1, Math.round(delta / step) - 1);
+            gapCount += missing;
+            if (gaps.length < TEMPORAL_MATRIX_CHECK_MAX_DETAILS) gaps.push({
+              source: series.source, metric: series.metric, labels: series.labels,
+              from: rows[index - 1].start, to: rows[index].start, missing_intervals: missing,
+            });
+          } else if (delta > tolerance && Math.abs(delta / step - Math.round(delta / step)) > tolerance / step) {
+            seriesGapScanComplete = false;
+          }
+        }
+      } else if (step !== undefined && timeUnitComplete && temporal.encoding === "runs") {
+        if (temporal.exact !== true) seriesGapScanComplete = false;
+        else {
+          seriesGapScanComplete = true;
+          for (let index = 0; index < rows.length; index += 1) {
+            const row = rows[index];
+            if (row.count > 1) {
+              const interval = (row.end - row.start) / (row.count - 1);
+              if (interval > step + tolerance) {
+                const missing = Math.max(1, Math.round(interval / step) - 1) * (row.count - 1);
+                gapCount += missing;
+                if (gaps.length < TEMPORAL_MATRIX_CHECK_MAX_DETAILS) gaps.push({
+                  source: series.source, metric: series.metric, labels: series.labels,
+                  from: row.start, to: row.end, missing_intervals: missing,
+                });
+              } else if (Math.abs(interval - step) > tolerance) seriesGapScanComplete = false;
+            }
+            if (index > 0) {
+              const delta = row.start - rows[index - 1].end;
+              if (delta > step + tolerance) {
+                const missing = Math.max(1, Math.round(delta / step) - 1);
+                gapCount += missing;
+                if (gaps.length < TEMPORAL_MATRIX_CHECK_MAX_DETAILS) gaps.push({
+                  source: series.source, metric: series.metric, labels: series.labels,
+                  from: rows[index - 1].end, to: row.start, missing_intervals: missing,
+                });
+              } else if (delta > tolerance && Math.abs(delta / step - Math.round(delta / step)) > tolerance / step) seriesGapScanComplete = false;
+            }
+          }
+        }
+      }
+      if (step !== undefined) {
+        gapScanComplete = gapScanComplete && seriesGapScanComplete;
+        let seriesWindowComplete = timeUnitComplete && rule.grid_alignment !== undefined;
+        let checkedWindowCount = 0;
+        if (!timeUnitComplete) {
+          checkedWindowCount = 1;
+          recordWindowCheck(familyIndex, seriesIndex, windowCheckSummary,
+            { scan_complete: false, reason: "time_unit_incomplete" });
+        }
+        if (timeUnitComplete) {
+          let firstObserved = rows.length ? rows[0].start : null;
+          let lastObserved = rows.length ? rows.at(-1).end : null;
+          if (temporal.encoding === "time_buckets" && points.length > 0) {
+            firstObserved = points[0][1] * timestampScale;
+            lastObserved = points.at(-1)[2] * timestampScale;
+          }
+          const returnedWindow = firstObserved === null || lastObserved === null ? null
+            : { from: firstObserved, to: lastObserved, time_unit: "unix_seconds" };
+          const checkedWindows = new Set();
+          for (const captureIndex of series.capture_indexes) {
+            const capture = evidence.captures[captureIndex];
+            const window = capture?.window;
+            if (!reducerIsObject(window)) {
+              seriesWindowComplete = false;
+              checkedWindowCount += 1;
+              recordWindowCheck(familyIndex, seriesIndex, windowCheckSummary, {
+                scan_complete: false, returned_window: returnedWindow, reason: "requested_window_missing",
+              });
+              continue;
+            }
+            const windowKey = JSON.stringify([window.from, window.to, window.step_seconds]);
+            if (checkedWindows.has(windowKey)) continue;
+            checkedWindows.add(windowKey);
+            checkedWindowCount += 1;
+            const rawFrom = temporalTimestamp(window.from);
+            const rawTo = temporalTimestamp(window.to);
+            const from = rawFrom === null ? null : typeof window.from === "number" ? rawFrom * timestampScale : rawFrom;
+            const to = rawTo === null ? null : typeof window.to === "number" ? rawTo * timestampScale : rawTo;
+            if (from === null || to === null || !Number.isFinite(from) || !Number.isFinite(to) || to < from
+                || (window.step_seconds !== undefined
+                  && (typeof window.step_seconds !== "number" || !Number.isFinite(window.step_seconds)
+                    || Math.abs(window.step_seconds - step) > tolerance))) {
+              seriesWindowComplete = false;
+              recordWindowCheck(familyIndex, seriesIndex, windowCheckSummary, {
+                scan_complete: false, returned_window: returnedWindow, reason: "invalid_or_mismatched_window",
+              });
+              continue;
+            }
+            if (firstObserved === null || lastObserved === null) {
+              seriesWindowComplete = false;
+              recordWindowCheck(familyIndex, seriesIndex, windowCheckSummary, {
+                scan_complete: false, requested_window: { from, to, time_unit: "unix_seconds" }, reason: "returned_samples_missing",
+              });
+              continue;
+            }
+            const alignment = rule.grid_alignment;
+            if (alignment === undefined) {
+              seriesWindowComplete = false;
+              recordWindowCheck(familyIndex, seriesIndex, windowCheckSummary, {
+                scan_complete: false, requested_window: { from, to, time_unit: "unix_seconds" },
+                returned_window: returnedWindow, reason: "verified_grid_alignment_missing",
+              });
+              continue;
+            }
+            const gridStart = alignment === "requested_start" ? from
+              : alignment.origin_seconds + Math.floor((from - alignment.origin_seconds) / step + tolerance / step) * step;
+            const expectedLast = alignment === "requested_start"
+              ? from + Math.floor((to - from) / step + tolerance / step) * step
+              : alignment.origin_seconds + Math.floor((to - alignment.origin_seconds) / step + tolerance / step) * step;
+            const evaluationGrid = { from: gridStart, to: expectedLast, step_seconds: step, alignment };
+            let windowCheckComplete = Number.isFinite(gridStart) && Number.isFinite(expectedLast)
+              && Number.isFinite(firstObserved) && Number.isFinite(lastObserved);
+            let startMissing = 0;
+            let endMissing = 0;
+            const addWindowGap = (difference) => {
+              if (difference <= tolerance) return 0;
+              const missing = Math.round(difference / step);
+              if (!Number.isSafeInteger(missing) || missing < 1 || Math.abs(difference - missing * step) > tolerance
+                  || !Number.isSafeInteger(windowGapCount + missing)) {
+                windowCheckComplete = false;
+                return 0;
+              }
+              windowGapCount += missing;
+              return missing;
+            };
+            if (!windowCheckComplete) {
+              windowCheckComplete = false;
+            } else {
+              if (firstObserved < gridStart - tolerance || firstObserved > expectedLast + tolerance) {
+                windowCheckComplete = false;
+              } else startMissing = addWindowGap(firstObserved - gridStart);
+              if (lastObserved > expectedLast + tolerance || lastObserved < gridStart - tolerance) {
+                windowCheckComplete = false;
+              } else endMissing = addWindowGap(expectedLast - lastObserved);
+            }
+            seriesWindowComplete = seriesWindowComplete && windowCheckComplete;
+            recordWindowCheck(familyIndex, seriesIndex, windowCheckSummary, {
+              scan_complete: windowCheckComplete, requested_window: { from, to, time_unit: "unix_seconds" },
+              returned_window: returnedWindow, evaluation_grid: evaluationGrid,
+              missing_start_intervals: startMissing, missing_end_intervals: endMissing,
+              reason: windowCheckComplete ? null : "sample_outside_or_off_grid",
+            });
+          }
+        }
+        if (checkedWindowCount === 0) {
+          seriesWindowComplete = false;
+          recordWindowCheck(familyIndex, seriesIndex, windowCheckSummary, { scan_complete: false, reason: "requested_window_missing" });
+        }
+        windowScanComplete = windowScanComplete && seriesWindowComplete;
+      }
+    }
+    const typeComplete = missingTypes.length === 0;
+    const peerComplete = !rule.peers || (missingPeers.length === 0 && missingTypePeers.length === 0);
+    const present = matches.length > 0;
+    const complete = sourceComplete && present && typeComplete && peerComplete && timeUnitComplete
+      && nonFiniteSamples === 0 && resetScanComplete && gapScanComplete && windowScanComplete
+      && gapCount + windowGapCount === 0;
+    return {
+      family, present, series_count: matches.length,
+      types, missing_types: missingTypes, missing_type_peers: missingTypePeers,
+      peers: rule.peers ? { label: rule.peers.label, expected: rule.peers.values, observed: observedPeers, missing: missingPeers } : null,
+      time_units: timeUnits, expected_time_unit: rule.timestamp_unit ?? null,
+      analysis_time_unit: timestampScale === null ? null : "unix_seconds", time_unit_complete: timeUnitComplete,
+      samples: { finite: finiteSamples, non_finite: nonFiniteSamples },
+      counter: rule.kind === "counter" ? { resets: resetCount, reset_scan_complete: resetScanComplete, details: resets } : null,
+      gaps: step === undefined ? null : { expected_step_seconds: step, missing_intervals: gapCount + windowGapCount,
+        interior_missing_intervals: gapCount, scan_complete: gapScanComplete, details: gaps,
+        window_missing_intervals: windowGapCount, window_scan_complete: windowScanComplete,
+        window_checks: windowCheckSummary },
+      complete,
+    };
+  });
+  const result = {
+    schema: "temporal-matrix-checks/v1",
+    captures_complete: captureComplete,
+    producer_complete: producerComplete,
+    matrix_complete: matrixComplete,
+    source_complete: sourceComplete,
+    required_families: checks,
+    window_checks: { checked_count: allWindowChecks.checked_count, complete_count: allWindowChecks.complete_count,
+      incomplete_count: allWindowChecks.incomplete_count, missing_intervals: allWindowChecks.missing_intervals,
+      details_omitted: allWindowChecks.details_omitted, incomplete_details: allWindowChecks.incomplete_details },
+    complete: checks.every((check) => check.complete),
+    limits: { max_chars: TEMPORAL_MATRIX_CHECK_MAX_CHARS, details_per_check: TEMPORAL_MATRIX_CHECK_MAX_DETAILS,
+      global_window_details: TEMPORAL_MATRIX_CHECK_MAX_DETAILS, global_window_detail_bytes: TEMPORAL_MATRIX_WINDOW_DETAIL_MAX_BYTES },
+  };
+  if (reducerByteLength(JSON.stringify(result)) > TEMPORAL_MATRIX_CHECK_MAX_CHARS) {
+    throw new Error("TEMPORAL_MATRIX_CHECK_LIMIT: checks exceed the 32768-character output limit");
+  }
   return result;
 }
 ```
@@ -787,14 +1209,25 @@ return { schema: evidence.schema, completeness: evidence.completeness, limits: e
 
 Each capture has `source`, `query` (a string or `null`), `window`, `coverage`,
 `process_status`, `producer_status`, `producer_complete` (an observed `true` or
-`false`, or `null` when unknown), `capture`, `provenance`, `series`, and
-`observed_events`. Map each matrix series to `{ metric, labels, samples,
-required_labels? }`; every series must have observed `pod` and `container` labels.
+`false`, or `null` when unknown), `time_unit` (the verified numeric timestamp unit, or
+`null`), `capture`, `provenance`, `series`, and `observed_events`. Map each matrix
+series to `{ metric, labels, samples, required_labels? }`; every series must have
+observed `pod` and `container` labels.
 Only list `resource` or `unit` in `required_labels` when the producer family
 requires them. A missing optional label stays absent from `labels`; it does not
 get a guessed value. A missing required label, query, or window appears in
 `identity_gaps` and makes series and family completeness false. Each sample is
-`[time, value]`.
+`[time, value]`. Finite numeric timestamps stay numeric. ISO date-times with `Z` or a
+numeric `±HH:MM` offset and up to nine fractional-second digits normalize to numeric
+Unix seconds. Other timestamp strings are invalid. Numeric timestamps are not converted by
+the reducer; set one verified `time_unit` per capture to `unix_seconds`,
+`unix_milliseconds`, or `unix_microseconds`. ISO timestamps already use `unix_seconds`, so
+do not label them with a numeric source unit. The check helper converts supported numeric
+units to seconds before cadence and window-edge comparisons. Samples sort by numeric time
+before duplicate comparison and reduction. This makes equivalent UTC and offset
+strings, and reordered sample rows, share a stable series identity. Keep query, window,
+source, and provenance in their capture records; a provenance change does not erase the
+capture identity.
 
 Map events to `{ source?, time, type, identity?, status?, observed_at?, labels?,
 required_labels? }`. `identity` must come from a stable event identifier in the
@@ -826,6 +1259,60 @@ do not fit, the adapter uses time buckets. Each bucket stores
 max_time, max_value, non_finite_count]`. Non-finite raw values stay counted.
 Buckets also make `completeness.temporal_samples` false. Check `exact`,
 `completeness`, and `limits` before use.
+
+## Validate retained temporal facts
+
+Run `checkTemporalMatrix` after reduction. It scans retained series, not the capture or
+artifact. Require metric/resource/unit families, optional label types, and expected peers.
+`timestamp_unit` accepts only `unix_seconds`, `unix_milliseconds`, or
+`unix_microseconds`. Set it when checking time alignment. The check converts numeric
+sample times and numeric window bounds to seconds. `expected_step_seconds` requires a
+supported `timestamp_unit` and a source contract that defines the cadence.
+
+Keep the exact requested `window.from` and `window.to` in each capture. Declare
+`grid_alignment` only when the source contract verifies it. Use `"requested_start"`
+when the inclusive evaluation grid begins at `from`. For a verified epoch-aligned grid,
+use `{ origin_seconds: 0, start: "floor" }`; the helper chooses the grid point at or
+before `from`, then the final grid point at or before `to`. This permits a returned
+sample before a fractional requested start without treating it as out of range.
+
+Without `grid_alignment`, `window_scan_complete` stays false. The result does not infer a
+grid from observed samples. A window's optional `step_seconds` must match the check
+rule. With a verified grid, missing edges count as missing intervals; absent or
+mismatched bounds, off-grid edges, and incomplete scans keep the result incomplete.
+`gaps.missing_intervals` includes interior and window-edge gaps. Per-family
+`gaps.window_checks` keeps counts only. The root `window_checks` has aggregate counts and
+at most 16 selected incomplete entries, with an 8-KiB detail budget. A selected entry
+retains normalized requested/returned bounds and the evaluation grid when available. Each
+entry refers to `family_index` in `required_families` and `series_index` in the retained
+evidence; load those facts to inspect labels or full histories. Complete entries do not
+duplicate evidence in the check output. A decrease is reported as a possible counter reset; it is
+not silently corrected. Buckets keep non-finite counts but cannot prove
+resets or sample gaps. Missing types, peers, finite samples, a required time unit, or a
+complete temporal scan keep the result incomplete.
+
+```js
+const checks = checkTemporalMatrix(load("saved-temporal-matrix-evidence"), {
+  required_families: [{
+    metric: "request_total", resource: "requests", unit: "count",
+    kind: "counter", timestamp_unit: "unix_seconds", expected_step_seconds: 30,
+    grid_alignment: { origin_seconds: 0, start: "floor" }, // only for a verified epoch-aligned source grid
+    required_types: [{ label: "operation", values: ["read", "write"] }],
+    peers: { label: "replica", values: ["replica-a", "replica-b"] },
+  }],
+});
+store("saved-temporal-matrix-checks", checks);
+return { complete: checks.complete, required_families: checks.required_families,
+  source_complete: checks.source_complete, limits: checks.limits };
+```
+
+`complete` requires complete capture, producer, and matrix coverage plus every requested
+family, type, peer, finite sample, expected time unit, interior-gap scan, and verified
+window-edge scan. The output keeps capture, producer, and matrix completeness separate.
+Load the retained evidence by `series_index` for requested and returned windows, labels,
+and full temporal facts; do not requery. Check reported `counter.resets`
+before interpreting a counter total. The check output has a separate
+32-KiB limit; it does not change capture, scan, matrix, or store limits.
 
 The adapter admits at most 8,192 characters of serialized normalized capture
 metadata across the complete `captures` array. This includes source, query,
