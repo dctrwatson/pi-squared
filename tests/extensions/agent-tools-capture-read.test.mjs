@@ -575,6 +575,118 @@ test("capture_read scans a 1,217,957-byte JSONL artifact through exact ID grants
   });
 });
 
+test("capture_read projects all 71 metric leaves from oversized labels and keeps producer coverage separate", async () => {
+  await withDirectory(async (cwd) => {
+    const rows = Array.from({ length: 71 }, (_, index) => ({
+      metric: {
+        name: "container_memory_request_bytes",
+        unit: "bytes",
+        labels: { pod: `workload-${index}`, full_label_set: `label-${index}=${"x".repeat(12_000)}` },
+      },
+      time: `2025-01-02T03:${String(index % 60).padStart(2, "0")}:00Z`,
+      value: index,
+    }));
+    const document = JSON.stringify({
+      source: "metrics-fixture",
+      status: "partial",
+      row_count: rows.length,
+      truncated: true,
+      coverage: { retained_rows: rows.length, producer_page_cap: true, next_cursor: "cursor-next" },
+      rows,
+    });
+    assert.ok(Buffer.byteLength(document) < 1024 * 1024, "the saved JSON fits the existing decoder limit");
+    assert.ok(Buffer.byteLength(JSON.stringify(rows[0])) > 2048, "full label rows exceed the sample row limit");
+    const path = join(cwd, "metrics-stdout");
+    await writeFile(path, document, { mode: 0o600 });
+    const provenance = { request_id: "metrics-71", stream: "stdout" };
+    const tool = createCaptureReadTool({ resolveArtifact: async (id, stream) => {
+      assert.equal(id, ARTIFACT_ID);
+      assert.equal(stream, "stdout");
+      return { path, provenance };
+    } });
+    const decoded = value(await tool.execute("capture-metrics-71", {
+      saved_capture: processCapture({ document, capture: "incomplete" }),
+      project: { fields: {
+        metric: "/metric/name", unit: "/metric/unit", pod: "/metric/labels/pod", time: "/time", value: "/value",
+      }, limit: 100 },
+    }, undefined, undefined, context(cwd)));
+
+    assert.equal(decoded.read_ok, true);
+    assert.deepEqual(decoded.status, { process: "ok", capture: "incomplete", decode: "ok", producer: "partial" });
+    assert.deepEqual(decoded.document.producer_metadata, {
+      source: "metrics-fixture", status: "partial", row_count: 71, truncated: true,
+      coverage: { retained_rows: 71, producer_page_cap: true, next_cursor: "cursor-next" },
+    });
+    assert.equal(decoded.capture.saved_eof, true, "saved-file EOF does not clear the producer cap or source capture state");
+    assert.deepEqual(decoded.provenance, provenance);
+    assert.equal(decoded.document.rows.count, 71);
+    assert.equal(decoded.document.rows.projection.shown_count, 71);
+    assert.equal(decoded.document.rows.projection.scan_complete, true);
+    assert.equal(decoded.document.rows.projection.fields_complete, true);
+    assert.deepEqual(decoded.document.rows.projection.items[70], {
+      metric: "container_memory_request_bytes", unit: "bytes", pod: "workload-70", time: "2025-01-02T03:10:00Z", value: 70,
+    });
+    assert.ok(Buffer.byteLength(JSON.stringify(decoded)) < 48 * 1024);
+
+    const missingDocument = JSON.stringify({ source: "metrics-fixture", status: "partial" });
+    const missingPath = join(cwd, "metrics-missing-rows");
+    await writeFile(missingPath, missingDocument, { mode: 0o600 });
+    const missingTool = createCaptureReadTool({ resolveArtifact: async () => ({ path: missingPath, provenance }) });
+    const missing = value(await missingTool.execute("capture-missing-rows", {
+      saved_capture: processCapture({ document: missingDocument }),
+    }, undefined, undefined, context(cwd)));
+    assert.equal(missing.document.rows.state, "missing");
+    assert.equal(missing.document.rows.count, null, "an absent rows field is not an empty array");
+    assert.equal(missing.status.producer, "partial");
+  });
+});
+
+test("capture_read recovers 127 long MCP records in one projected saved-capture read", async () => {
+  await withDirectory(async (cwd) => {
+    const rows = Array.from({ length: 127 }, (_, index) => ({
+      id: `record-${String(index + 1).padStart(3, "0")}`,
+      type: index % 2 ? "tool_result" : "tool_call",
+      payload: { name: "mcp-fixture", full_record: "x".repeat(2_200), marker: `kept-${index + 1}` },
+    }));
+    const document = `${rows.map((row) => JSON.stringify(row)).join("\n")}\n`;
+    assert.ok(rows.every((row) => Buffer.byteLength(JSON.stringify(row)) > 2048));
+    const path = join(cwd, "mcp-jsonl-stdout");
+    await writeFile(path, document, { mode: 0o600 });
+    const resolutions = [];
+    const baseTool = createCaptureReadTool({ resolveArtifact: async (id, stream) => {
+      resolutions.push({ id, stream });
+      return { path, provenance: { request_id: "mcp-127", stream } };
+    } });
+    let captureReads = 0;
+    const tool = {
+      ...baseTool,
+      async execute(...args) {
+        captureReads += 1;
+        return await baseTool.execute(...args);
+      },
+    };
+    const decoded = value(await tool.execute("capture-mcp-127", {
+      saved_capture: processCapture({ document }),
+      format: "jsonl",
+      project: { fields: { id: "/id", type: "/type", marker: "/payload/marker" }, limit: 200 },
+    }, undefined, undefined, context(cwd)));
+
+    assert.equal(captureReads, 1, "all retained records come from one saved-capture read, not a live retry or second pager");
+    assert.equal(decoded.read_ok, true);
+    assert.equal(decoded.document.jsonl.records_complete, true);
+    assert.equal(decoded.document.jsonl.records_seen, 127);
+    assert.equal(decoded.document.rows.projection.shown_count, 127);
+    assert.equal(decoded.document.rows.projection.scan_complete, true);
+    assert.equal(decoded.document.rows.projection.fields_complete, true);
+    assert.deepEqual(decoded.document.rows.projection.items.map((item) => item.id), rows.map((row) => row.id));
+    assert.equal(decoded.document.rows.projection.items[126].marker, "kept-127");
+    assert.equal("jsonl_page" in decoded.document, false, "the full-scan projection does not need a second row pager");
+    assert.ok(resolutions.length > 0);
+    assert.ok(resolutions.every((item) => item.id === ARTIFACT_ID && item.stream === "stdout"));
+    assert.deepEqual(decoded.provenance, { request_id: "mcp-127", stream: "stdout" });
+  });
+});
+
 test("capture_read JSONL retains malformed-line evidence, fails incomplete data, and treats empty input as zero rows", async () => {
   await withDirectory(async (cwd) => {
     const path = join(cwd, "stdout");

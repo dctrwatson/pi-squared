@@ -43,6 +43,31 @@ store("saved-query-capture", decoded);
 return decoded;
 ```
 
-Keep `decoded.status.process`, `.capture`, `.decode`, and `.producer` separate. `details.ok` and `read_ok` do not prove process or producer success. A failed read is not an empty result. Use only observed JSON Pointers; do not guess its schema. Never parse envelope previews, framed stream previews, or `failure_display` as query data. Do not rerun a source query only because output or a preview is truncated.
+For a known JSON shape, project observed leaf fields first. Keep only those facts with capture state, producer coverage, missing metadata, and provenance:
 
-Read [capture-decoding](references/capture-decoding.md) only for custom selections, projections, reductions, JSONL, gzip, limits, or detailed result interpretation. Read [capture-analysis](references/capture-analysis.md) for saved record parsing, interval checks, or limit distinctions. Read [store-state](references/store-state.md) only for store limits, cleanup, or recovery beyond the checkpoint above. Read [capture-reducers](references/capture-reducers.md) for specialized reducers, [consumer-search](references/consumer-search.md) for Kubernetes retained-capture searches, and [source-search](references/source-search.md) for source discovery.
+```js
+const decoded = await tools.capture_read({
+  saved_capture: load("saved-query-envelope"),
+  selection: { metadata_pointers: { coverage: "/coverage", request_id: "/request_id" } },
+  project: { fields: { id: "/id", type: "/type", value: "/value" }, limit: 200 },
+});
+if (!decoded.read_ok) return decoded;
+const projection = decoded.document.rows.projection;
+const facts = {
+  status: decoded.status, capture: decoded.capture,
+  producer_metadata: decoded.document.producer_metadata,
+  missing_metadata: decoded.document.missing_metadata,
+  rows: projection.items, scan_complete: projection.scan_complete,
+  fields_complete: projection.fields_complete, provenance: decoded.provenance,
+};
+store("saved-query-facts", facts);
+return facts;
+```
+
+Use only JSON Pointers observed in saved data; do not guess its schema. Do not keep full records or large labels when a few leaves answer the question. Keep `decoded.status.process`, `.capture`, `.decode`, and `.producer` separate. `details.ok` and `read_ok` do not prove process or producer success. A failed read is not an empty result. Never parse envelope previews, framed stream previews, or `failure_display` as query data. Do not rerun a source query only because output or a preview is truncated.
+
+For independent process batches, use the on-demand [batch checkpoint recipe](references/batch-checkpoints.md). It covers metadata preflight, compact process/capture/decode status, and branch isolation.
+
+Name dispatch keys explicitly; recover failed or cancelled reads only after reviewing their saved status.
+
+Read [capture-decoding](references/capture-decoding.md) only for custom selections, projections, reductions, JSONL, gzip, limits, or detailed result interpretation. Read [capture-analysis](references/capture-analysis.md) for saved record parsing, interval checks, or limit distinctions. Read [store-state](references/store-state.md) only for store limits, cleanup, or recovery beyond a small checkpoint. Read [capture-reducers](references/capture-reducers.md) for specialized reducers, [consumer-search](references/consumer-search.md) for Kubernetes retained-capture searches, and [source-search](references/source-search.md) for source discovery.

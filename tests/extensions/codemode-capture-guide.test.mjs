@@ -16,6 +16,7 @@ import { createCaptureReadTool } from "../../extensions/agent-tools/capture-read
 
 const SKILL_PATH = fileURLToPath(new URL("../../skills/codemode/SKILL.md", import.meta.url));
 const REFERENCE_PATH = fileURLToPath(new URL("../../skills/codemode/references/capture-decoding.md", import.meta.url));
+const BATCH_CHECKPOINTS_PATH = fileURLToPath(new URL("../../skills/codemode/references/batch-checkpoints.md", import.meta.url));
 const ADVANCED_REFERENCE_PATH = fileURLToPath(new URL("../../skills/codemode/references/capture-decoding-advanced.md", import.meta.url));
 const REDUCERS_PATH = fileURLToPath(new URL("../../skills/codemode/references/capture-reducers.md", import.meta.url));
 const ANALYSIS_REFERENCE_PATH = fileURLToPath(new URL("../../skills/codemode/references/capture-analysis.md", import.meta.url));
@@ -230,6 +231,7 @@ function storedEnvelopeScript(envelope, selection) {
 test("codemode capture guide uses observed JSON Pointers and never reruns the source query", async () => {
   const skill = await readFile(SKILL_PATH, "utf8");
   const reference = await readFile(REFERENCE_PATH, "utf8");
+  const batchGuide = await readFile(BATCH_CHECKPOINTS_PATH, "utf8");
   const advancedReference = await readFile(ADVANCED_REFERENCE_PATH, "utf8");
   const reducers = await readFile(REDUCERS_PATH, "utf8");
   const analysisReference = await readFile(ANALYSIS_REFERENCE_PATH, "utf8");
@@ -243,6 +245,9 @@ test("codemode capture guide uses observed JSON Pointers and never reruns the so
   assert.match(skill, /references\/store-state\.md/);
   assert.match(skill, /references\/consumer-search\.md/);
   assert.match(skill, /small checkpoint, not an evidence cache/);
+  assert.match(skill, /project observed leaf fields first/);
+  assert.match(skill, /Keep only those facts with capture state, producer coverage, missing metadata, and provenance/);
+  assert.match(skill, /store\("saved-query-facts", facts\)/);
   assert.match(skill, /ALL_TOOLS\.some\(\(\{ name \}\) => name === "capture_read"\)/);
   assert.match(skill, /await describeTool\("capture_read"\)/);
   assert.match(skill, /tools\.capture_read\(\{ saved_capture:/);
@@ -250,14 +255,51 @@ test("codemode capture guide uses observed JSON Pointers and never reruns the so
   assert.match(skill, /does not register them/);
   assert.doesNotMatch(skill, /Read \[the capture-decoding reference\].*before decoding/);
   assert.doesNotMatch(skill, /Read \[the state guide\].*before saving/);
+  assert.match(skill, /references\/batch-checkpoints\.md/);
+  assert.doesNotMatch(skill, /selectedKeys|compactOutcome|262144/);
   const skillScripts = [...skill.matchAll(/```js\n([\s\S]*?)\n```/g)].map((match) => match[1]);
-  assert.equal(skillScripts.length, 2);
+  assert.equal(skillScripts.length, 3);
   assert.match(skillScripts[0], /details, is_error: processEnvelope\.is_error/);
   assert.match(skillScripts[0], /failure_display: processEnvelope\.preview/);
   assert.doesNotMatch(skillScripts[0], /\bpreview:/);
   assert.match(skillScripts[1], /ALL_TOOLS\.some/);
   assert.match(skillScripts[1], /await describeTool\("capture_read"\)/);
   assert.match(skillScripts[1], /tools\.capture_read\(\{ saved_capture:/);
+  assert.match(skillScripts[2], /project: \{ fields: \{ id: "\/id", type: "\/type", value: "\/value" \}/);
+  assert.match(skillScripts[2], /rows: projection\.items/);
+  assert.match(skillScripts[2], /store\("saved-query-facts", facts\)/);
+  const batchScripts = [...batchGuide.matchAll(/```js\n([\s\S]*?)\n```/g)].map((match) => match[1]);
+  assert.equal(batchScripts.length, 1);
+  const batch = batchScripts[0];
+  assert.match(batch, /const selectedKeys = \["branch-a"\]/);
+  assert.match(batch, /await describeTool\(tool\)/);
+  assert.ok(batch.indexOf("await describeTool(tool)") < batch.indexOf("tools[tool](args)"),
+    "tool metadata preflight precedes every branch dispatch");
+  assert.match(batch, /envelope\.is_error === true \|\| envelope\.ok === false \|\| details\.ok === false/);
+  assert.match(batch, /process\.exit_code !== 0/);
+  assert.match(batch, /state: "settled"/);
+  assert.match(batch, /state: "error"/);
+  assert.match(batch, /state: "unexecuted"/);
+  assert.match(batch, /!terminal\.includes\(checkpoint\.status\[key\]\?\.state\)/);
+  assert.match(batch, /compactOutcome\(result, branch\)/);
+  assert.match(batch, /JSON\.stringify\(projected\)\.length > 262144/);
+  assert.ok(batch.indexOf("await describeTool(tool)") < batch.indexOf('store("saved-query-batch", projected)'),
+    "metadata preflight precedes the native store reservation");
+  assert.ok(batch.indexOf('store("saved-query-batch", projected)') < batch.indexOf("tools[tool](args)"),
+    "the projected checkpoint reserves total capacity before dispatch");
+  assert.match(batch, /store reservation failed; no branches dispatched/);
+  assert.match(batch, /Native store\(\) checks both caps before changing its value or pending write/);
+  assert.match(batchGuide, /1,048,576-character total limit, including key text/);
+  assert.match(batchGuide, /Pi exposes no key-list or total-size API/);
+  assert.match(batch, /Replace the reserved projection; no early return may commit its placeholder outcomes/);
+  assert.doesNotMatch(batch, /\b(?:stdout_text|preview|records)\s*:/);
+  assert.doesNotMatch(batch, /String\(error\)|error\.message/);
+  assert.match(batch, /store\("saved-query-batch", checkpoint\)/);
+  assert.match(batchGuide, /`completed\[key\]` is a bounded process\/status summary, not an evidence cache/);
+  assert.match(batchGuide, /`settled` means the nested call returned, not that execution or evidence succeeded/);
+  assert.match(batchGuide, /Recover a failed or cancelled read only after reviewing its saved status/);
+  assert.match(batchGuide, /Check outer `details\.calls`; when it explicitly says `cancelled`/);
+  assert.match(batchGuide, /store writes roll back/);
   assert.match(reference, /store-state\.md/);
   assert.match(reference, /only for store limits, cleanup, or recovery/);
   assert.match(reference, /format: "jsonl"/);
@@ -273,7 +315,7 @@ test("codemode capture guide uses observed JSON Pointers and never reruns the so
   assert.match(stateGuide, /Keep it opaque; do\s+not parse it as query data/);
   assert.doesNotMatch(stateGuide, /PlanetScale|psmetrics/i);
   assert.match(skill, /do not guess its schema/i);
-  assert.doesNotMatch(`${skill}\n${reference}`, /PlanetScale|psmetrics/i);
+  assert.doesNotMatch(`${skill}\n${reference}\n${batchGuide}`, /PlanetScale|psmetrics/i);
   assert.match(reference, /Set `saved-query-selection` only after inspecting the saved JSON document or its\s+producer schema/);
   assert.match(reference, /`status\.process` is `ok`, `failed`, or `unknown`/);
   assert.match(reference, /These are separate/);

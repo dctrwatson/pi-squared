@@ -1,8 +1,9 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import {
   InMemoryCredentialStore, fauxProvider, fauxAssistantMessage, fauxToolCall,
   getCurrentSystemMessage,
@@ -10,13 +11,15 @@ import {
 import {
   DefaultResourceLoader, ModelRuntime, SessionManager, SettingsManager, createAgentSession,
 } from "@earendil-works/pi-coding-agent";
+import { Type } from "typebox";
 import { createCodemodeExtension } from "../../node_modules/@earendil-works/pi-coding-agent/dist/extensions/codemode/index.js";
 import agentTools from "../../extensions/agent-tools/index.ts";
 import { createAgentFindTool, createAgentGrepTool } from "../../extensions/agent-tools/search.ts";
 import { removeProcessArtifact } from "../../extensions/agent-tools/process-artifacts.ts";
 
+const BATCH_CHECKPOINTS_PATH = fileURLToPath(new URL("../../skills/codemode/references/batch-checkpoints.md", import.meta.url));
 let fixtureId = 0;
-async function fixture(t, { loadCodemode = true, activateCodemode = true, mode = "print" } = {}) {
+async function fixture(t, { loadCodemode = true, activateCodemode = true, mode = "print", customTools = [] } = {}) {
   const root = await mkdtemp(join(tmpdir(), "pi-search-codemode-"));
   const artifacts = new Set();
   const errors = [];
@@ -76,6 +79,7 @@ async function fixture(t, { loadCodemode = true, activateCodemode = true, mode =
             return pi.on(event, handler);
           },
         });
+        for (const tool of customTools) pi.registerTool(tool);
       },
     ],
   });
@@ -108,6 +112,13 @@ async function fixture(t, { loadCodemode = true, activateCodemode = true, mode =
     return result;
   }
   return { session, run, declarations };
+}
+
+function parseCodemodeOutput(result) {
+  const output = result.content.map((item) => item.text ?? "").join("\n");
+  const start = output.indexOf("Output:\n");
+  assert.notEqual(start, -1, output);
+  return JSON.parse(output.slice(start + "Output:\n".length));
 }
 
 test("real codemode filters structured find and grep results without printing the full preview", async (t) => {
@@ -151,6 +162,259 @@ test("real codemode receives structured search errors and records the nested fai
   assert.equal(result.details.calls[0].name, "grep");
   assert.equal(result.details.calls[0].status, "error");
   assert.match(result.details.calls[0].error, /Path not found/);
+});
+
+test("codemode preflights batch tools and checkpoints settled siblings without reruns", async (t) => {
+  const calls = [];
+  const parameters = Type.Object({ value: Type.String() });
+  const customTools = [
+    {
+      name: "checkpoint_ok", label: "Checkpoint OK", description: "Return a saved value.", parameters,
+      async execute(_id, input) {
+        calls.push("ok");
+        return { content: [{ type: "text", text: input.value }] };
+      },
+    },
+    {
+      name: "checkpoint_fail", label: "Checkpoint failure", description: "Fail one batch branch.", parameters,
+      async execute() {
+        calls.push("failed");
+        throw new Error("injected sibling failure");
+      },
+    },
+    {
+      name: "checkpoint_unstarted", label: "Checkpoint unstarted", description: "Must not run in this batch.", parameters,
+      async execute() {
+        calls.push("unstarted");
+        throw new Error("unexecuted branch was called");
+      },
+    },
+  ];
+  const f = await fixture(t, { customTools });
+  const preflight = await f.run(`
+    const declarations = await Promise.all(["checkpoint_ok", "missing_branch"].map(async (name) => {
+      if (!ALL_TOOLS.some((tool) => tool.name === name)) return undefined;
+      return await describeTool(name);
+    }));
+    if (declarations.some((declaration) => !declaration)) {
+      const state = { checkpoint_ok: "unexecuted", missing_branch: "unexecuted" };
+      store("batch-preflight", state);
+      return state;
+    }
+    return await tools.checkpoint_ok({ value: "must not execute" });
+  `);
+  assert.deepEqual(calls, [], "preflight failure leaves every branch unexecuted");
+  assert.equal(preflight.details.calls.length, 0);
+  assert.ok(preflight.content.some((item) => item.text?.includes('"checkpoint_ok":"unexecuted"')));
+
+  const settled = await f.run(`
+    const required = ["checkpoint_ok", "checkpoint_fail", "checkpoint_unstarted"];
+    const declarations = await Promise.all(required.map(async (name) =>
+      ALL_TOOLS.some((tool) => tool.name === name) ? await describeTool(name) : undefined));
+    if (declarations.some((declaration) => !declaration)) throw new Error("batch preflight failed");
+    const outcomes = await Promise.allSettled([
+      tools.checkpoint_ok({ value: "saved success" }),
+      tools.checkpoint_fail({ value: "fail" }),
+    ]);
+    const checkpoint = {
+      success: outcomes[0].status === "fulfilled"
+        ? { state: "complete", value: outcomes[0].value }
+        : { state: "error", error: String(outcomes[0].reason) },
+      failure: outcomes[1].status === "rejected"
+        ? { state: "error", error: String(outcomes[1].reason) }
+        : { state: "complete", value: outcomes[1].value },
+      unstarted: { state: "unexecuted" },
+    };
+    store("batch-checkpoint", checkpoint);
+    return checkpoint;
+  `);
+  assert.equal(settled.isError, false);
+  assert.deepEqual(calls, ["ok", "failed"]);
+  assert.deepEqual(settled.details.calls.map(({ name, status }) => ({ name, status })), [
+    { name: "checkpoint_ok", status: "ok" },
+    { name: "checkpoint_fail", status: "error" },
+  ]);
+  assert.match(settled.content.map((item) => item.text ?? "").join("\n"), /injected sibling failure/);
+
+  const restored = await f.run(`return load("batch-checkpoint");`);
+  const checkpointText = restored.content.map((item) => item.text ?? "").join("\n");
+  assert.match(checkpointText, /"success":\{"state":"complete","value":"saved success"\}/);
+  assert.match(checkpointText, /"failure":\{"state":"error"/);
+  assert.match(checkpointText, /"unstarted":\{"state":"unexecuted"\}/);
+  assert.deepEqual(calls, ["ok", "failed"], "reading the checkpoint does not rerun any branch");
+});
+
+test("documented batch recipe checkpoints structured process errors and large results without reruns", async (t) => {
+  const reference = await readFile(BATCH_CHECKPOINTS_PATH, "utf8");
+  const scripts = [...reference.matchAll(/```js\n([\s\S]*?)\n```/g)].map((match) => match[1]);
+  const batchRecipe = scripts[0];
+  assert.ok(batchRecipe, "the documented batch recipe exists");
+  const dispatch = (keys) => batchRecipe.replace(
+    'const selectedKeys = ["branch-a"];',
+    `const selectedKeys = ${JSON.stringify(keys)};`,
+  );
+  const calls = [];
+  const hugeOutput = "large-result-".repeat(24_000);
+  const largeRecords = Array.from({ length: 1_000 }, (_, index) => ({ index, text: "raw-record-".repeat(16) }));
+  const schema = Type.Record(Type.String(), Type.Any());
+  const parameters = Type.Object({ query: Type.String() });
+  const makeEnvelope = ({ tool, error = false, capture = "complete", exitCode = 0, artifactId }) => {
+    const details = {
+      ok: true,
+      tool,
+      request: {
+        request_id: `request-${tool}`,
+        mode: "json",
+        limit: 25,
+        max_output_bytes: 40_960,
+        capture_limits: { stdout_bytes: 1_048_576, stderr_bytes: 65_536 },
+        argv: ["query", "--token", "do-not-store-token"],
+      },
+      process: {
+        exit_code: exitCode,
+        signal: null,
+        timed_out: false,
+        stop_reason: null,
+        cleanup: "complete",
+        stdout: { capture, preview: "truncated", captured_raw_bytes: Buffer.byteLength(hugeOutput), artifact: "/private/path/stdout" },
+        stderr: { capture: "complete", preview: "complete", captured_raw_bytes: 0 },
+      },
+      artifact: { id: artifactId, stdout_path: "/private/path/stdout", metadata_path: "/private/path/metadata" },
+      ...(error ? { error: { code: "QUERY_FAILED", message: "private authorization must not be checkpointed" } } : {}),
+    };
+    return {
+      preview: hugeOutput,
+      stdout_text: hugeOutput,
+      records: largeRecords,
+      details,
+      is_error: error,
+      preview_truncated: true,
+    };
+  };
+  const resultTool = (name, envelope) => ({
+    name, label: name, description: "Return a structured process envelope.", parameters, outputSchema: schema,
+    async execute(_id, input) {
+      calls.push(input.query);
+      return {
+        content: [{ type: "text", text: envelope.is_error ? "query failed" : "query finished" }],
+        details: envelope.details,
+        structuredContent: envelope,
+        isError: envelope.is_error,
+      };
+    },
+  });
+  const customTools = [
+    resultTool("batch_process_ok", makeEnvelope({ tool: "batch_process_ok", artifactId: "opaque-artifact-ok" })),
+    resultTool("batch_process_error", makeEnvelope({ tool: "batch_process_error", error: true, capture: "incomplete", exitCode: 7, artifactId: "opaque-artifact-error" })),
+    {
+      name: "batch_process_reject", label: "Reject process call", description: "Reject a nested process call.", parameters, outputSchema: schema,
+      async execute(_id, input) { calls.push(input.query); throw new Error("private authorization must not be checkpointed"); },
+    },
+  ];
+  const f = await fixture(t, { customTools });
+  const candidates = [
+    { key: "ok", tool: "batch_process_ok", args: { query: "ok" }, request: { request_id: "request-ok", mode: "json", limit: 25, max_output_bytes: 40_960 } },
+    { key: "structured-error", tool: "batch_process_error", args: { query: "structured-error" }, request: { request_id: "request-error", mode: "json", limit: 25, max_output_bytes: 40_960 } },
+    { key: "rejected", tool: "batch_process_reject", args: { query: "rejected" }, request: { request_id: "request-rejected", mode: "json", limit: 25, max_output_bytes: 40_960 } },
+    { key: "missing", tool: "missing_branch", args: { query: "missing" }, request: { request_id: "request-missing", mode: "json", limit: 25, max_output_bytes: 40_960 } },
+  ];
+  await f.run(`store("saved-query-pending-branches", ${JSON.stringify(candidates)}); return "seeded";`);
+
+  const readCheckpoint = async () => {
+    const result = await f.run(`return load("saved-query-batch") ?? null;`);
+    return parseCodemodeOutput(result);
+  };
+  const preflight = await f.run(dispatch(["ok", "structured-error", "rejected", "missing"]));
+  assert.equal(preflight.isError, false);
+  assert.equal(preflight.details.calls.length, 0);
+  assert.deepEqual(calls, [], "a missing declaration prevents every branch from dispatching");
+  const beforeDispatch = await readCheckpoint();
+  assert.equal(beforeDispatch.status.missing.state, "unexecuted");
+  assert.equal(beforeDispatch.completed.missing, undefined);
+
+  const selected = ["ok", "structured-error", "rejected"];
+  const result = await f.run(dispatch(selected));
+  assert.equal(result.isError, false);
+  assert.deepEqual(calls.sort(), ["ok", "rejected", "structured-error"]);
+  assert.deepEqual(result.details.calls.map(({ name, status }) => ({ name, status })).sort((a, b) => a.name.localeCompare(b.name)), [
+    { name: "batch_process_error", status: "error" },
+    { name: "batch_process_ok", status: "ok" },
+    { name: "batch_process_reject", status: "error" },
+  ]);
+
+  const checkpoint = await readCheckpoint();
+  const checkpointText = JSON.stringify(checkpoint);
+  assert.ok(checkpointText.length <= 262_144, `checkpoint uses ${checkpointText.length} JSON characters`);
+  assert.equal(checkpoint.completed.ok.execution, "ok");
+  assert.equal(checkpoint.completed.ok.capture, "complete");
+  assert.equal(checkpoint.completed.ok.decode, "not_attempted");
+  assert.equal(checkpoint.completed.ok.capture_ref.artifact_id, "opaque-artifact-ok");
+  assert.equal(checkpoint.completed.ok.request.limit, 25);
+  assert.equal(checkpoint.completed.ok.limits.max_output_bytes, 40_960);
+  assert.equal(checkpoint.completed["structured-error"].execution, "failed");
+  assert.equal(checkpoint.completed["structured-error"].capture, "incomplete");
+  assert.equal(checkpoint.completed["structured-error"].decode, "not_attempted");
+  assert.equal(checkpoint.completed["structured-error"].process.exit_code, 7);
+  assert.equal(checkpoint.completed["structured-error"].error_code, "QUERY_FAILED");
+  assert.equal(checkpoint.status.ok.state, "settled");
+  assert.equal(checkpoint.status["structured-error"].state, "settled");
+  assert.equal(checkpoint.status.rejected.state, "error");
+  assert.equal(checkpoint.completed.rejected, undefined);
+  assert.equal(checkpoint.status.missing.state, "unexecuted");
+  assert.doesNotMatch(checkpointText, /do-not-store-token|private authorization|stdout_text|preview|records|argv|\/private\/path/);
+  assert.ok(checkpointText.length < JSON.stringify({ ...makeEnvelope({ tool: "large", artifactId: "discarded" }), largeRecords }).length,
+    "large previews, stdout, and record arrays are not copied into the checkpoint");
+
+  const repeat = await f.run(dispatch(selected));
+  assert.equal(repeat.isError, false);
+  assert.deepEqual(calls.sort(), ["ok", "rejected", "structured-error"], "settled successes and failures are not rerun");
+});
+
+test("documented batch recipe reserves native total-store capacity before any dispatch", async (t) => {
+  const reference = await readFile(BATCH_CHECKPOINTS_PATH, "utf8");
+  const recipe = [...reference.matchAll(/```js\n([\s\S]*?)\n```/g)][0]?.[1];
+  assert.ok(recipe, "the documented batch recipe exists");
+  const selectedRecipe = recipe.replace('const selectedKeys = ["branch-a"];', 'const selectedKeys = ["near-cap"];');
+  const calls = [];
+  const tool = {
+    name: "batch_near_cap", label: "Near-cap query", description: "Must not run if checkpoint reservation fails.",
+    parameters: Type.Object({ query: Type.String() }), outputSchema: Type.Record(Type.String(), Type.Any()),
+    async execute(_id, input) {
+      calls.push(input.query);
+      return { content: [{ type: "text", text: "unexpected dispatch" }], details: { ok: true }, structuredContent: { ok: true } };
+    },
+  };
+  const f = await fixture(t, { customTools: [tool] });
+  const candidates = [{
+    key: "near-cap", tool: "batch_near_cap", args: { query: "near-cap" },
+    request: { request_id: "near-cap", mode: "json", limit: 1, max_output_bytes: 40960 },
+  }];
+  await f.run(`store("saved-query-pending-branches", ${JSON.stringify(candidates)}); return "seeded";`);
+  const target = 1_048_576 - 200;
+  const fill = await f.run(`
+    const keys = ["near-cap-a", "near-cap-b", "near-cap-c", "near-cap-d"];
+    let used = "saved-query-pending-branches".length + JSON.stringify(load("saved-query-pending-branches")).length;
+    for (const key of keys) {
+      const length = Math.min(262142, ${target} - used - key.length - 2);
+      if (length <= 0) break;
+      const value = "x".repeat(length);
+      store(key, value);
+      used += key.length + JSON.stringify(value).length;
+    }
+    return used;
+  `);
+  assert.equal(fill.isError, false);
+  assert.equal(parseCodemodeOutput(fill), target, "native store holds a known total just below its cap");
+
+  const blocked = await f.run(selectedRecipe);
+  assert.equal(blocked.isError, false);
+  assert.equal(blocked.details.calls.length, 0);
+  assert.deepEqual(calls, [], "native total-cap rejection happens before a nested call");
+  assert.deepEqual(parseCodemodeOutput(blocked), {
+    dispatch: "blocked", state: "unexecuted", reason: "store reservation failed; no branches dispatched",
+  });
+  const saved = await f.run(`return load("saved-query-batch") ?? null;`);
+  assert.equal(parseCodemodeOutput(saved), null, "the failed reservation commits no projected outcome");
 });
 
 test("codemode needs an explicit built-in resource and normal tool activation", async (t) => {
