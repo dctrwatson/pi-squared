@@ -243,9 +243,9 @@ test("extension exposes one concise subagent tool and persistent-session command
   });
 
   assert.deepEqual(tools.map(({ name }) => name), ["subagent"]);
-  assert.deepEqual(tools[0].parameters.properties.action.enum, ["create", "list", "prompt", "status", "stop"]);
+  assert.deepEqual(tools[0].parameters.properties.action.enum, ["create", "list", "prompt", "result", "status", "stop"]);
   assert.deepEqual(Object.keys(tools[0].parameters.properties), [
-    "action", "id", "name", "purpose", "persona", "runtime", "lifetime", "mode", "skills", "target_contract", "prompt", "context", "kind", "offset", "limit",
+    "action", "id", "name", "purpose", "persona", "runtime", "lifetime", "mode", "skills", "target_contract", "prompt", "wait_for_result", "context", "kind", "offset", "limit",
   ]);
   assert.equal(tools[0].parameters.properties.target_contract.properties.targets.maxItems, 20);
   assert.equal(tools[0].parameters.properties.target_contract.properties.targets.items.minLength, 1);
@@ -265,6 +265,7 @@ test("extension exposes one concise subagent tool and persistent-session command
   assert.equal(tools[0].parameters.properties.skills.items.maxLength, 64);
   assert.equal(tools[0].parameters.properties.skills.description, "Exact discovered parent skill names (Pi only)");
   assert.equal(tools[0].parameters.properties.prompt.description, "Current request; starts create or prompt");
+  assert.match(tools[0].parameters.properties.wait_for_result.description, /default true.*false returns after start.*result/i);
   assert.equal(tools[0].parameters.properties.context.maxLength, 8_000);
   assert.equal(tools[0].parameters.properties.context.description, "Concise background sent only with prompt; required by some personas first");
   assert.equal(tools[0].parameters.properties.offset.description, "List offset");
@@ -277,17 +278,17 @@ test("extension exposes one concise subagent tool and persistent-session command
     });
   }
   assert.deepEqual(tools[0].promptGuidelines, [
-    "Before subagent create, check retained agents and list unknown personas. Select by output. Prefer a fitting specialist; otherwise use explorer for investigation or advice. Use worker only for explicitly assigned owned changes or workflows.",
-    "For subagent create, send concise context with a prompt; omit both for dormant creation. Meet persona first-prompt context requirements. Persona-less create requires cursor-cloud.",
-    "Default to task subagents; use one-shot only when continuity cannot help, persistent for open-ended work. Run at most 4; idle subagents use no work slots. Satisfy NEEDS instead of blind retry.",
-    "Reuse relevant task or persistent subagents for follow-ups, integration, and validation. Do not stop after a result. Stop only on request, when context is no longer useful, or to free capacity from an idle unrelated subagent.",
-    "Give each subagent objective, scope, and output. The parent owns coordination and integration. Parallelize only distinct scopes with non-overlapping worker ownership.",
-    "For a new subagent, prefer fresh context when a concise handoff works; fork only when parent history matters.",
-    "For DETAILS_AVAILABLE or a progressive-discovery notice, prompt the same subagent for an overview or named sections. Do not repeat the task.",
+    "Before subagent create, check retained agents and list unknown personas. Choose by output; use a specialist or explorer. Use worker only for explicitly owned changes or workflows.",
+    "For create, include concise context with prompt when required; omit both for dormant creation. Meet persona first-prompt requirements. Persona-less create needs cursor-cloud.",
+    "Use wait_for_result:false with Promise.all for independent starts; fetch each once with action result. Each gets its normal budget; use status while active.",
+    "Default to task; one-shot only when continuity cannot help; persistent for open work. Run at most 4; idle use no slots. Satisfy NEEDS; no blind retries.",
+    "Reuse relevant agents for follow-ups, integration, and validation. Do not stop after a result. Stop on request, when no longer useful, or to free retention capacity.",
+    "Give each agent its objective, scope, and output. Parent owns coordination. Parallelize only distinct scopes with non-overlapping worker ownership.",
+    "Prefer fresh context for concise handoffs; fork only when parent history matters. For DETAILS_AVAILABLE, ask the same agent for an overview or named sections.",
   ]);
-  assert.equal(tools[0].description, "Delegate isolated work. Retain up to 20; run up to 4. Pi shares local authority; Cursor Cloud sees pushed commits and configured MCPs.");
+  assert.equal(tools[0].description, "Delegate isolated work. Retain 20; run 4. Pi shares local authority; Cursor Cloud uses pushed commits and configured MCPs.");
   assert.match(`${tools[0].description}\n${tools[0].promptSnippet}`, /isolat/i);
-  assert.ok(tools[0].promptGuidelines.every((guideline) => guideline.includes("subagent")));
+  assert.match(tools[0].promptGuidelines.join("\n"), /subagent/);
   const modelFacingDefinition = JSON.stringify({
     description: tools[0].description,
     promptSnippet: tools[0].promptSnippet,

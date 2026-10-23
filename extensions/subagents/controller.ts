@@ -715,12 +715,12 @@ export class SubagentSessionController {
 
         let queueAcquired = false;
         try {
-            await this.waitForQueuedPrompt(previousPrompt, signal);
+            await this.waitForPromptOperation(previousPrompt, signal);
             queueAcquired = true;
             this.parentRequestCount++;
             try {
                 signal?.throwIfAborted();
-                await this.start();
+                await this.waitForPromptOperation(this.start(), signal);
                 signal?.throwIfAborted();
                 const usageBefore = this.usageSnapshot();
                 const after = this.settledRevision;
@@ -764,7 +764,7 @@ export class SubagentSessionController {
             this.parentRequestCount++;
             try {
                 signal?.throwIfAborted();
-                await this.start();
+                await this.waitForPromptOperation(this.start(), signal);
                 signal?.throwIfAborted();
                 // A Cursor registry status reconciliation can update durable state
                 // while this controller stays connected. Refresh before accepting.
@@ -1186,20 +1186,21 @@ export class SubagentSessionController {
         return true;
     }
 
-    private async waitForQueuedPrompt(previousPrompt: Promise<void>, signal?: AbortSignal): Promise<void> {
+    /** Cancel only the caller's wait, not a shared queue or startup operation. */
+    private async waitForPromptOperation(operation: Promise<void>, signal?: AbortSignal): Promise<void> {
         if (!signal) {
-            await previousPrompt;
+            await operation;
             return;
         }
-        signal.throwIfAborted();
         let abort: (() => void) | undefined;
         try {
             await Promise.race([
-                previousPrompt,
                 new Promise<never>((_resolve, reject) => {
                     abort = () => reject(signal.reason instanceof Error ? signal.reason : new Error("Subagent prompt aborted"));
-                    signal.addEventListener("abort", abort, { once: true });
+                    if (signal.aborted) abort();
+                    else signal.addEventListener("abort", abort, { once: true });
                 }),
+                operation,
             ]);
         } finally {
             if (abort) signal.removeEventListener("abort", abort);

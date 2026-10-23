@@ -224,7 +224,7 @@ export function resolveSubagentCreationSettings(
 type SubagentErrorCode = "INVALID_INPUT" | "CANCELLED" | "SUBAGENT_FAILED";
 
 const SubagentParameters = Type.Object({
-    action: StringEnum(["create", "list", "prompt", "status", "stop"] as const),
+    action: StringEnum(["create", "list", "prompt", "result", "status", "stop"] as const),
     id: Type.Optional(Type.String({ maxLength: 64, description: "Existing name or ID" })),
     name: Type.Optional(Type.String({ maxLength: 64, description: "New instance name" })),
     purpose: Type.Optional(Type.String({ maxLength: 240, description: "Stable objective for creation and reuse" })),
@@ -249,6 +249,7 @@ const SubagentParameters = Type.Object({
         targets: Type.Array(Type.String({ minLength: 1, maxLength: 128 }), { maxItems: 20 }),
     }, { additionalProperties: false, description: "Host may enforce" })),
     prompt: Type.Optional(Type.String({ description: "Current request; starts create or prompt" })),
+    wait_for_result: Type.Optional(Type.Boolean({ description: "Wait for prompt result (default true); false returns after start; use result" })),
     context: Type.Optional(Type.String({
         maxLength: MAX_PARENT_CONTEXT_CHARS,
         description: "Concise background sent only with prompt; required by some personas first",
@@ -273,7 +274,8 @@ function prepareSubagentArguments(rawInput: unknown): SubagentToolInput {
     const invalidLength = Object.entries(maximumLengths).some(([field, maximum]) => (
         typeof prepared[field] === "string" && prepared[field].length > maximum
     ));
-    const invalidAction = !["create", "list", "prompt", "status", "stop"].includes(prepared.action as string);
+    const invalidWaitForResult = prepared.wait_for_result !== undefined && typeof prepared.wait_for_result !== "boolean";
+    const invalidAction = !["create", "list", "prompt", "result", "status", "stop"].includes(prepared.action as string);
     const invalidRuntime = prepared.runtime !== undefined && !["pi", "cursor-cloud"].includes(prepared.runtime as string);
     const invalidLifetime = prepared.lifetime !== undefined && !SUBAGENT_LIFETIMES.includes(prepared.lifetime as SubagentLifetime);
     const invalidMode = prepared.mode !== undefined && !["fresh", "fork"].includes(prepared.mode as string);
@@ -288,7 +290,7 @@ function prepareSubagentArguments(rawInput: unknown): SubagentToolInput {
     const invalidKind = prepared.kind !== undefined && !["subagents", "personas"].includes(prepared.kind as string);
     const invalidOffset = prepared.offset !== undefined && (!Number.isInteger(prepared.offset) || (prepared.offset as number) < 0 || (prepared.offset as number) > 10_000);
     const invalidLimit = prepared.limit !== undefined && (!Number.isInteger(prepared.limit) || (prepared.limit as number) < 1 || (prepared.limit as number) > 50);
-    if (invalidString || invalidLength || invalidAction || invalidRuntime || invalidLifetime || invalidMode || invalidSkills || invalidTargetContract || invalidKind || invalidOffset || invalidLimit) {
+    if (invalidString || invalidLength || invalidWaitForResult || invalidAction || invalidRuntime || invalidLifetime || invalidMode || invalidSkills || invalidTargetContract || invalidKind || invalidOffset || invalidLimit) {
         return { action: "list", context: "invalid input" };
     }
     return prepared as SubagentToolInput;
@@ -302,7 +304,7 @@ function subagentFailure(error: unknown, signal: AbortSignal | undefined): {
     const message = forkSourceError?.message ?? (error instanceof Error ? error.message : String(error));
     const code: SubagentErrorCode = signal?.aborted
         ? "CANCELLED"
-        : /(^context |^runtime |^lifetime |^mode |^skills? |^target_contract |^offset |^persona |^purpose |^one-shot |^id |^prompt |^No subagent personas|^Unknown subagent (?:persona|skill)|^Ambiguous subagent skill|^Selected skill|^Persona-less|is not valid|requires an accompanying)/.test(message)
+        : /(^context |^runtime |^lifetime |^mode |^skills? |^target_contract |^offset |^persona |^purpose |^one-shot |^id |^prompt |^No pending asynchronous result|^Result for .* is (?:already being delivered|pending)|^No subagent personas|^Unknown subagent (?:persona|skill)|^Ambiguous subagent skill|^Selected skill|^Persona-less|is not valid|requires an accompanying|wait_for_result)/.test(message)
             ? "INVALID_INPUT"
             : "SUBAGENT_FAILED";
     const bounded = Buffer.byteLength(message) <= MAX_SUBAGENT_ERROR_BYTES
@@ -604,9 +606,10 @@ export type SubagentsCommandArgs =
     | { action: "open"; target: ""; error: string };
 
 const SUBAGENT_ACTION_FIELDS: Record<string, ReadonlySet<string>> = {
-    create: new Set(["action", "name", "purpose", "persona", "runtime", "lifetime", "mode", "skills", "target_contract", "prompt", "context"]),
+    create: new Set(["action", "name", "purpose", "persona", "runtime", "lifetime", "mode", "skills", "target_contract", "prompt", "context", "wait_for_result"]),
     list: new Set(["action", "kind", "offset", "limit"]),
-    prompt: new Set(["action", "id", "prompt", "context"]),
+    prompt: new Set(["action", "id", "prompt", "context", "wait_for_result"]),
+    result: new Set(["action", "id"]),
     status: new Set(["action", "id"]),
     stop: new Set(["action", "id"]),
 };
@@ -829,8 +832,9 @@ export default function (
 
     const finalizeModelPrompt = async (
         result: Awaited<ReturnType<PersistentSubagentRegistry["prompt"]>>,
-        action: "create" | "prompt",
+        action: "create" | "prompt" | "result",
         deliveryPrefix = "",
+        savedAs = action === "create",
     ) => {
         const policyWarnings = [...new Set(result.policyWarnings ?? [])]
             .map((warning) => warning.trim())
@@ -939,7 +943,7 @@ export default function (
         }
 
         const prefix = [
-            ...(action === "create" ? [`Saved as ${result.summary.name}.`] : []),
+            ...(savedAs ? [`Saved as ${result.summary.name}.`] : []),
             ...(incomplete ? [`Incomplete subagent response: ${incomplete}. Reprompt ${result.summary.name} for continuation.`] : []),
         ].join("\n\n");
         const text = parentResponse(prefix);
@@ -949,6 +953,85 @@ export default function (
             details: { ok: true, tool: "subagent", action, subagent: result.summary, ...detailsFor(result.summary, receipt) },
             ...(usage ? { usage } : {}),
         };
+    };
+
+    type BackgroundPromptOutcome =
+        | { readonly result: Awaited<ReturnType<PersistentSubagentRegistry["prompt"]>> }
+        | { readonly error: unknown };
+    interface BackgroundPrompt {
+        readonly action: "create" | "prompt";
+        readonly recovery: SubagentPromptRecovery;
+        readonly completion: Promise<BackgroundPromptOutcome>;
+        delivering?: boolean;
+    }
+    const backgroundPrompts = new Map<string, BackgroundPrompt>();
+    const assertNoBackgroundResult = (id: string): void => {
+        if (backgroundPrompts.has(id)) {
+            throw new Error(`Result for ${id} is pending; retrieve it with action "result" before sending another prompt`);
+        }
+    };
+    const startBackgroundPrompt = async (
+        ctx: ExtensionContext,
+        id: string,
+        prompt: string,
+        action: "create" | "prompt",
+        recovery: SubagentPromptRecovery,
+        signal: AbortSignal | undefined,
+        parentContextProvided: boolean,
+    ): Promise<PersistentSubagentSummary> => {
+        assertNoBackgroundResult(id);
+        if (backgroundPrompts.size >= MAX_RETAINED_SUBAGENTS) throw new Error("Too many asynchronous subagent results are waiting to be returned");
+        signal?.throwIfAborted();
+        const dispatchAbort = new AbortController();
+        let removeAbortListener = () => {};
+        let resolveStarted!: (summary: PersistentSubagentSummary) => void;
+        const started = new Promise<PersistentSubagentSummary>((resolve) => { resolveStarted = resolve; });
+        const abortBeforeRun = () => {
+            if (!recovery.run) dispatchAbort.abort(signal?.reason);
+        };
+        if (signal) {
+            signal.addEventListener("abort", abortBeforeRun, { once: true });
+            removeAbortListener = () => signal.removeEventListener("abort", abortBeforeRun);
+            if (signal.aborted) abortBeforeRun();
+        }
+        const promptResult = registry.prompt(ctx, id, prompt, {
+            signal: dispatchAbort.signal,
+            recovery,
+            parentContextProvided,
+            onStateChange: (summary) => {
+                if (!recovery.run) return;
+                removeAbortListener();
+                resolveStarted(summary);
+            },
+        });
+        const completion = promptResult.then(
+            (result): BackgroundPromptOutcome => ({ result }),
+            (error): BackgroundPromptOutcome => ({ error }),
+        );
+        backgroundPrompts.set(id, { action, recovery, completion });
+        const first = await Promise.race([
+            started.then((summary) => ({ kind: "started" as const, summary })),
+            completion.then((outcome) => ({ kind: "settled" as const, outcome })),
+        ]);
+        removeAbortListener();
+        if (first.kind === "started") return first.summary;
+        if ("error" in first.outcome && !recovery.run) {
+            backgroundPrompts.delete(id);
+            throw first.outcome.error;
+        }
+        return "result" in first.outcome ? first.outcome.result.summary : registry.summaryFor(id);
+    };
+    const waitForCompletion = async <T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> => {
+        if (!signal) return await promise;
+        if (signal.aborted) throw signal.reason instanceof Error ? signal.reason : new Error("Result wait cancelled");
+        return await new Promise<T>((resolve, reject) => {
+            const abort = () => reject(signal.reason instanceof Error ? signal.reason : new Error("Result wait cancelled"));
+            signal.addEventListener("abort", abort, { once: true });
+            promise.then(
+                (value) => { signal.removeEventListener("abort", abort); resolve(value); },
+                (error) => { signal.removeEventListener("abort", abort); reject(error); },
+            );
+        });
     };
 
     const stopFailedOneShot = async (summary: PersistentSubagentSummary, signal?: AbortSignal): Promise<void> => {
@@ -970,6 +1053,11 @@ export default function (
         ...(request.sessionFile ? [`Shared Pi session reference (may include earlier requests): ${JSON.stringify(request.sessionFile)}.`] : []),
         ...(request.sessionReport ? [`Session-level report (may include earlier requests): ${request.sessionReport}`] : []),
         "Check which retained captures cover this request before deciding whether to repeat live reads. Ask the same delegate to verify coverage; repeat only reads it confirms are missing.",
+    ].join("\n");
+    const resultWaitCancellationNotice = (summary: PersistentSubagentSummary, request: SubagentPromptRecovery): string => [
+        `The wait for ${summary.name}'s result was cancelled; the background run and result delivery remain pending.`,
+        `Delegate ID: ${summary.id}${request.runId ? `; Run ID: ${request.runId}` : ""}.`,
+        `Check status for ${summary.id}, then call action "result" with that ID. Do not reprompt or retry live reads.`,
     ].join("\n");
     const requestRuntimeDetails = (
         summary: PersistentSubagentSummary,
@@ -1189,16 +1277,16 @@ export default function (
     pi.registerTool({
         name: "subagent",
         label: "Subagent",
-        description: `Delegate isolated work. Retain up to ${MAX_RETAINED_SUBAGENTS}; run up to ${MAX_CONCURRENT_SUBAGENTS}. Pi shares local authority; Cursor Cloud sees pushed commits and configured MCPs.`,
-        promptSnippet: "Delegate scoped work; reuse retained context",
+        description: `Delegate isolated work. Retain ${MAX_RETAINED_SUBAGENTS}; run ${MAX_CONCURRENT_SUBAGENTS}. Pi shares local authority; Cursor Cloud uses pushed commits and configured MCPs.`,
+        promptSnippet: "Delegate scoped work; reuse context",
         promptGuidelines: [
-            "Before subagent create, check retained agents and list unknown personas. Select by output. Prefer a fitting specialist; otherwise use explorer for investigation or advice. Use worker only for explicitly assigned owned changes or workflows.",
-            "For subagent create, send concise context with a prompt; omit both for dormant creation. Meet persona first-prompt context requirements. Persona-less create requires cursor-cloud.",
-            `Default to task subagents; use one-shot only when continuity cannot help, persistent for open-ended work. Run at most ${MAX_CONCURRENT_SUBAGENTS}; idle subagents use no work slots. Satisfy NEEDS instead of blind retry.`,
-            "Reuse relevant task or persistent subagents for follow-ups, integration, and validation. Do not stop after a result. Stop only on request, when context is no longer useful, or to free capacity from an idle unrelated subagent.",
-            "Give each subagent objective, scope, and output. The parent owns coordination and integration. Parallelize only distinct scopes with non-overlapping worker ownership.",
-            "For a new subagent, prefer fresh context when a concise handoff works; fork only when parent history matters.",
-            "For DETAILS_AVAILABLE or a progressive-discovery notice, prompt the same subagent for an overview or named sections. Do not repeat the task.",
+            "Before subagent create, check retained agents and list unknown personas. Choose by output; use a specialist or explorer. Use worker only for explicitly owned changes or workflows.",
+            "For create, include concise context with prompt when required; omit both for dormant creation. Meet persona first-prompt requirements. Persona-less create needs cursor-cloud.",
+            "Use wait_for_result:false with Promise.all for independent starts; fetch each once with action result. Each gets its normal budget; use status while active.",
+            `Default to task; one-shot only when continuity cannot help; persistent for open work. Run at most ${MAX_CONCURRENT_SUBAGENTS}; idle use no slots. Satisfy NEEDS; no blind retries.`,
+            "Reuse relevant agents for follow-ups, integration, and validation. Do not stop after a result. Stop on request, when no longer useful, or to free retention capacity.",
+            "Give each agent its objective, scope, and output. Parent owns coordination. Parallelize only distinct scopes with non-overlapping worker ownership.",
+            "Prefer fresh context for concise handoffs; fork only when parent history matters. For DETAILS_AVAILABLE, ask the same agent for an overview or named sections.",
         ],
         parameters: SubagentParameters,
         prepareArguments: prepareSubagentArguments,
@@ -1206,6 +1294,7 @@ export default function (
             let deferredMutation: unknown;
             let recoveryId: string | undefined;
             let recoveryAttempt: SubagentPromptRecovery | undefined;
+            let resultWaitInterrupted = false;
             let fallbackDetails: Record<string, unknown> = {};
             let fallbackText = "";
             try {
@@ -1233,8 +1322,10 @@ export default function (
                     const selectedSkillPaths = resolveSelectedSubagentSkills(params.skills, parentDiscoveredSkills);
                     validateSelectedPersonaSkills(persona, params.skills, parentDiscoveredSkills);
                     const initialPrompt = params.prompt?.trim();
+                    const waitForResult = params.wait_for_result !== false;
                     const lifetime: SubagentLifetime = params.lifetime ?? "task";
                     if (context && !initialPrompt) throw new Error("context requires an accompanying prompt");
+                    if (!waitForResult && !initialPrompt) throw new Error("wait_for_result:false requires an initial prompt");
                     if (lifetime === "one-shot" && !initialPrompt) {
                         throw new Error("one-shot subagents require an initial prompt");
                     }
@@ -1275,7 +1366,10 @@ export default function (
                     const finishDeferredPersistence = requestedMode === "fork"
                         ? registry.deferPersistence()
                         : undefined;
+                    let forkPersistenceFinished = false;
                     const finishForkPersistence = () => {
+                        if (forkPersistenceFinished) return {};
+                        forkPersistenceFinished = true;
                         const mutation = finishDeferredPersistence?.();
                         if (mutation !== undefined) deferredMutation = mutation;
                         return deferredRegistryDetails(mutation);
@@ -1321,6 +1415,38 @@ export default function (
                                 ...persistenceDetails,
                             },
                         };
+                    }
+                    if (!waitForResult) {
+                        try {
+                            recoveryAttempt = { dispatched: false };
+                            const persistenceDetails = finishForkPersistence();
+                            const started = await startBackgroundPrompt(
+                                ctx,
+                                summary.id,
+                                formatSubagentRequest(initialPrompt, context),
+                                "create",
+                                recoveryAttempt,
+                                signal,
+                                context !== undefined,
+                            );
+                            return {
+                                content: [{ type: "text", text: `${fallbackText}Started ${started.name}; retrieve its result with action "result".` }],
+                                details: {
+                                    ok: true,
+                                    tool: "subagent",
+                                    action: "create",
+                                    subagent: started,
+                                    runtime: runtimeDetailsFor(started),
+                                    ...fallbackDetails,
+                                    ...persistenceDetails,
+                                },
+                            };
+                        } catch (error) {
+                            try { await stopFailedOneShot(summary, signal); }
+                            catch { /* Preserve the prompt failure. */ }
+                            finishForkPersistence();
+                            throw error;
+                        }
                     }
                     let lastProgress = "";
                     let promptReturned = false;
@@ -1453,8 +1579,25 @@ export default function (
                 case "prompt": {
                     const id = requireText(params.id, "id");
                     const prompt = requireText(params.prompt, "prompt");
-                    recoveryId = id;
                     const summary = registry.summaryFor(id);
+                    assertNoBackgroundResult(summary.id);
+                    recoveryId = summary.id;
+                    if (params.wait_for_result === false) {
+                        recoveryAttempt = { dispatched: false };
+                        const started = await startBackgroundPrompt(
+                            ctx,
+                            summary.id,
+                            formatSubagentRequest(prompt, context),
+                            "prompt",
+                            recoveryAttempt,
+                            signal,
+                            context !== undefined,
+                        );
+                        return {
+                            content: [{ type: "text", text: `Started a prompt for ${started.name}; retrieve its result with action "result".` }],
+                            details: { ok: true, tool: "subagent", action: "prompt", subagent: started, runtime: runtimeDetailsFor(started) },
+                        };
+                    }
                     let lastProgress = "";
                     let promptReturned = false;
                     try {
@@ -1489,6 +1632,44 @@ export default function (
                             catch { /* Preserve the prompt failure. */ }
                         }
                         throw error;
+                    }
+                }
+                case "result": {
+                    const requestedId = requireText(params.id, "id");
+                    const id = registry.list().find((candidate) => candidate.id === requestedId || candidate.name === requestedId)?.id ?? requestedId;
+                    const pending = backgroundPrompts.get(id);
+                    if (!pending) throw new Error(`No pending asynchronous result for ${id}; action "result" does not rerun prompts`);
+                    if (pending.delivering) throw new Error(`Result for ${id} is already being delivered`);
+                    pending.delivering = true;
+                    recoveryId = id;
+                    recoveryAttempt = pending.recovery;
+                    let promptReturned = false;
+                    try {
+                        let outcome: BackgroundPromptOutcome;
+                        try {
+                            outcome = await waitForCompletion(pending.completion, signal);
+                        } catch (error) {
+                            resultWaitInterrupted = signal?.aborted === true;
+                            throw error;
+                        }
+                        if ("error" in outcome) {
+                            backgroundPrompts.delete(id);
+                            throw outcome.error;
+                        }
+                        promptReturned = true;
+                        const finalized = await finalizeModelPrompt(outcome.result, "result", "", pending.action === "create");
+                        backgroundPrompts.delete(id);
+                        return finalized;
+                    } catch (error) {
+                        if (!resultWaitInterrupted
+                            && (!promptReturned || registry.summaryFor(id).runtime === "pi")
+                            && !(error instanceof SubagentCursorPromptFailure)) {
+                            try { await stopFailedOneShot(registry.summaryFor(id), signal); }
+                            catch { /* Preserve the result-delivery failure. */ }
+                        }
+                        throw error;
+                    } finally {
+                        if (backgroundPrompts.get(id) === pending) pending.delivering = false;
                     }
                 }
                 case "status": {
@@ -1528,29 +1709,35 @@ export default function (
                 if (recoveryId) {
                     try {
                         let summary = registry.summaryFor(recoveryId);
-                        if (signal?.aborted && summary.runtime === "pi" && summary.lifetime === "one-shot") {
+                        if (!resultWaitInterrupted && signal?.aborted && summary.runtime === "pi" && summary.lifetime === "one-shot") {
                             summary = await registry.setLifetime(recoveryId, "task");
                         }
                         cancellationWithoutRequestRun = Boolean(
-                            signal?.aborted && summary.runtime === "pi" && !recoveryAttempt?.runId,
+                            !resultWaitInterrupted && signal?.aborted && summary.runtime === "pi" && !recoveryAttempt?.runId,
                         );
                         cancelledBeforeDispatch = Boolean(cancellationWithoutRequestRun && !recoveryAttempt?.dispatched);
-                        const metadata = cancelledBeforeDispatch
-                            ? { kind: "pi" as const }
-                            : signal?.aborted && summary.runtime === "pi" && recoveryAttempt?.dispatched
-                                ? requestRuntimeDetails(summary, recoveryAttempt)
-                                : runtimeDetailsFor(summary);
+                        const metadata = resultWaitInterrupted && summary.runtime === "pi"
+                            ? requestRuntimeDetails(summary, recoveryAttempt ?? { dispatched: false })
+                            : cancelledBeforeDispatch
+                                ? { kind: "pi" as const }
+                                : signal?.aborted && summary.runtime === "pi" && recoveryAttempt?.dispatched
+                                    ? requestRuntimeDetails(summary, recoveryAttempt)
+                                    : runtimeDetailsFor(summary);
                         recovery = {
                             summary: cancellationWithoutRequestRun ? withoutRuntimeCaptures(summary) : summary,
                             metadata,
                         };
                     } catch { /* Preserve the original failure when no retained record is available. */ }
                 }
-                const recoveryText = recovery && signal?.aborted && recovery.summary.runtime === "pi"
-                    ? cancelledBeforeDispatch
-                        ? cancellationBeforeDispatchNotice(recovery.summary)
-                        : recoveryAttempt?.dispatched
-                            ? recoveryNotice(recovery.summary, recoveryAttempt)
+                const recoveryText = recovery && signal?.aborted
+                    ? resultWaitInterrupted
+                        ? resultWaitCancellationNotice(recovery.summary, recoveryAttempt ?? { dispatched: false })
+                        : recovery.summary.runtime === "pi"
+                            ? cancelledBeforeDispatch
+                                ? cancellationBeforeDispatchNotice(recovery.summary)
+                                : recoveryAttempt?.dispatched
+                                    ? recoveryNotice(recovery.summary, recoveryAttempt)
+                                    : ""
                             : ""
                     : "";
                 return {
@@ -1595,11 +1782,13 @@ export default function (
     });
 
     pi.on("session_tree", async (_event, ctx) => {
+        backgroundPrompts.clear();
         await registry.shutdown();
         registry.restore(ctx);
     });
 
     pi.on("session_shutdown", async () => {
+        backgroundPrompts.clear();
         await registry.shutdown();
     });
 }

@@ -10,6 +10,7 @@ const execFile = promisify(execFileCallback);
 
 const {
   MAX_CONCURRENT_SUBAGENTS,
+  MAX_RETAINED_STOPPED_SUBAGENTS,
   PersistentSubagentRegistry,
   SubagentCursorPromptFailure,
 } = await import("../../extensions/subagents/registry.ts");
@@ -645,6 +646,74 @@ test("registry persists tombstones for pruned normalized version 3 records", asy
   assert.equal(replay.list().length, 20);
   assert.equal(replay.list().some(({ id }) => id === "v3-1"), false);
   assert.equal(replay.summaryFor("v3-21").blocker, undefined);
+});
+
+test("tool-result registry mutations do not overwrite newer records on restore", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "pi-subagent-registry-deferred-order-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const oldStopped = Array.from({ length: MAX_RETAINED_STOPPED_SUBAGENTS }, (_, index) => {
+    const stored = storedPi(root, `old-stopped-${index + 1}`, `old-stopped-${index + 1}`);
+    stored.localLifecycle = "stopped";
+    stored.lastActiveAt = index + 1;
+    return stored;
+  });
+  const deferred = storedPi(root, "deferred", "deferred");
+  const unrelated = storedPi(root, "unrelated", "unrelated");
+  const deferredStop = storedPi(root, "deferred-stop", "deferred-stop");
+  const branch = registryBranch([...oldStopped, deferred, unrelated, deferredStop]);
+  const entries = [];
+  const registry = new PersistentSubagentRegistry({
+    getThinkingLevel: () => "low",
+    appendEntry(customType, data) { entries.push({ type: "custom", customType, data }); },
+  });
+  registry.restore(registryContext(root, branch));
+
+  const finishDeferredPersistence = registry.deferPersistence();
+  registry.resolve(deferred.id).stored.sessionFile = "/tmp/stale-session.jsonl";
+  registry.resolve(unrelated.id).stored.sessionFile = "/tmp/unrelated-session.jsonl";
+  registry.resolve(oldStopped[1].id).stored.sessionFile = "/tmp/stale-stopped-session.jsonl";
+  registry.resolve(oldStopped[1].id).stored.lastActiveAt = 100;
+  await registry.stop(deferredStop.id);
+  const staleMutation = finishDeferredPersistence();
+  assert.deepEqual(staleMutation.removedIds, [oldStopped[0].id]);
+  assert.ok(staleMutation.upserts.some((stored) => stored.id === unrelated.id));
+  assert.equal(staleMutation.upserts.find((stored) => stored.id === oldStopped[1].id)?.lastActiveAt, 100);
+
+  registry.resolve(oldStopped[1].id).stored.lastActiveAt = 0;
+  registry.resolve(deferred.id).stored.sessionFile = "/tmp/new-session.jsonl";
+  await registry.stop(deferred.id);
+  const newerMutation = entries.at(-1).data;
+  assert.ok(newerMutation.revision > staleMutation.revision);
+  assert.deepEqual(newerMutation.removedIds, [oldStopped[1].id]);
+
+  const postRestoreEntries = [];
+  const restored = new PersistentSubagentRegistry({
+    getThinkingLevel: () => "low",
+    appendEntry(customType, data) { postRestoreEntries.push({ customType, data }); },
+  });
+  restored.restore(registryContext(root, [
+    ...branch,
+    ...entries,
+    {
+      type: "message",
+      message: {
+        role: "toolResult",
+        toolName: "subagent",
+        details: { persistentSubagentRegistry: staleMutation },
+      },
+    },
+  ]));
+
+  assert.equal(restored.summaryFor(deferred.id).status, "stopped");
+  assert.equal(restored.resolve(deferred.id).stored.sessionFile, "/tmp/new-session.jsonl");
+  assert.equal(restored.resolve(unrelated.id).stored.sessionFile, "/tmp/unrelated-session.jsonl");
+  assert.equal(restored.summaryFor(deferredStop.id).status, "stopped");
+  assert.equal(restored.list().some(({ id }) => id === oldStopped[0].id || id === oldStopped[1].id), false);
+  await restored.setLifetime(unrelated.id, "task");
+  assert.equal(postRestoreEntries.length, 1);
+  assert.ok(postRestoreEntries[0].data.revision > Math.max(staleMutation.revision, newerMutation.revision));
+  await registry.shutdown();
+  await restored.shutdown();
 });
 
 test("restored Pi persona extensions preserve built-in refs and skip filesystem resolution", async (t) => {
@@ -1975,6 +2044,79 @@ test("Cursor restore retains terminal results through status, panel return, and 
   await delivered.delivery.acknowledge();
   assert.equal(registry.resolve(promptStored.id).stored.pendingResult.state, "none");
   await registry.shutdown();
+});
+
+test("stopped Cursor records retain undelivered results when pruning the stopped-record limit", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "pi-subagent-registry-stopped-results-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const archived = Array.from({ length: MAX_RETAINED_STOPPED_SUBAGENTS + 1 }, (_, index) => {
+    const stored = storedCursor(root, `archived-${index + 1}`, `archived-${index + 1}`, "archived", "stopped");
+    stored.pendingResult = { state: "available", runId: stored.currentRunId };
+    return stored;
+  });
+  const entries = [];
+  const registry = new PersistentSubagentRegistry({
+    getThinkingLevel: () => "low",
+    appendEntry(customType, data) { entries.push({ customType, data }); },
+  });
+  registry.restore(registryContext(root, registryBranch(archived)));
+
+  assert.equal(registry.list().length, archived.length);
+  for (const stored of archived) {
+    assert.deepEqual(registry.resolve(stored.id).stored.pendingResult, stored.pendingResult);
+  }
+  assert.equal(entries.length, 0);
+  await registry.shutdown();
+});
+
+test("a receipt clears a stopped Cursor result without remote mutation or another archive", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "pi-subagent-registry-stopped-receipt-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const stored = storedCursor(root, "stopped-receipt", "stopped-receipt", "archived", "stopped");
+  stored.pendingResult = { state: "available", runId: stored.currentRunId };
+  let remoteDeliveryMarks = 0;
+  let remoteStops = 0;
+  const entries = [];
+  const registry = new PersistentSubagentRegistry({
+    getThinkingLevel: () => "low",
+    appendEntry(customType, data) { entries.push({ type: "custom", customType, data }); },
+  }, undefined, {
+    async stop() { remoteStops++; return { state: "stopped" }; },
+  });
+  registry.restore(registryContext(root, registryBranch([stored])));
+  registry.resolve(stored.id).controller = {
+    async markCursorRunCompletionDelivered() { remoteDeliveryMarks++; },
+  };
+
+  await registry.processCursorDeliveryReceipt({
+    version: 1,
+    subagentId: stored.id,
+    runId: "run-wrong-receipt",
+    archiveAfterDelivery: true,
+  });
+  assert.deepEqual(registry.resolve(stored.id).stored.pendingResult, stored.pendingResult);
+  assert.equal(entries.length, 0);
+  assert.equal(remoteDeliveryMarks, 0);
+  assert.equal(remoteStops, 0);
+
+  await registry.processCursorDeliveryReceipt({
+    version: 1,
+    subagentId: stored.id,
+    runId: stored.currentRunId,
+    archiveAfterDelivery: true,
+  });
+
+  assert.deepEqual(registry.resolve(stored.id).stored.pendingResult, { state: "none" });
+  assert.equal(entries.length, 1);
+  assert.equal(remoteDeliveryMarks, 0);
+  assert.equal(remoteStops, 0);
+  registry.resolve(stored.id).controller = undefined;
+  await registry.shutdown();
+
+  const replay = new PersistentSubagentRegistry({ getThinkingLevel: () => "low", appendEntry() {} });
+  replay.restore(registryContext(root, [...registryBranch([stored]), ...entries]));
+  assert.deepEqual(replay.resolve(stored.id).stored.pendingResult, { state: "none" });
+  await replay.shutdown();
 });
 
 test("an archived Cursor result opens as a read-only delivery panel", async (t) => {

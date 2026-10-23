@@ -59,6 +59,7 @@ function makeControllerHarness({
   clearQueueError,
   abortFailure,
   startPromise,
+  onStart,
   parentUi = {},
   select = async () => undefined,
 } = {}) {
@@ -99,6 +100,7 @@ function makeControllerHarness({
       capabilities: selectedCapabilities,
       async start() {
         startCalls++;
+        onStart?.();
         if (startPromise) await startPromise;
       },
       async stop() { streaming = false; },
@@ -266,6 +268,55 @@ test("parent prompt dispatch tracking excludes pre-aborted, queued, and startup 
   assert.equal(startupAttempt.run, undefined);
   assert.deepEqual(startup.calls.prompt, []);
   await startup.controller.stop();
+});
+
+test("cancelling a startup wait returns before startup settles and preserves it for retry", async (t) => {
+  for (const runtime of ["pi", "cursor-cloud"]) {
+    await t.test(runtime, async (t) => {
+      let releaseStart;
+      const startPromise = new Promise((resolve) => { releaseStart = resolve; });
+      const harness = makeControllerHarness({ runtime, startPromise, settleSynchronouslyOnPrompt: true });
+      const parent = new AbortController();
+      const dispatch = { dispatched: false };
+      const pending = harness.controller.promptAndWait("Cancelled request", parent.signal, dispatch);
+      t.after(async () => {
+        releaseStart();
+        await pending.catch(() => {});
+        await harness.controller.stop();
+      });
+      await waitFor(() => harness.startCalls() === 1);
+      let cancelled = false;
+      const rejected = assert.rejects(pending, /cancel startup wait/).then(() => { cancelled = true; });
+      parent.abort(new Error("cancel startup wait"));
+      await new Promise(setImmediate);
+      assert.equal(cancelled, true, "cancellation does not wait for the startup gate");
+      await rejected;
+      assert.equal(dispatch.dispatched, false);
+      assert.deepEqual(harness.calls.prompt, []);
+
+      const retried = harness.controller.promptAndWait("Retry request", new AbortController().signal);
+      releaseStart();
+      assert.match((await retried).text, /Synchronous result for Retry request/);
+      assert.equal(harness.startCalls(), 1, "the retry uses the same startup operation");
+      assert.deepEqual(harness.calls.prompt, ["Retry request"]);
+    });
+  }
+});
+
+test("a synchronous startup abort still handles a later startup rejection", async (t) => {
+  for (const runtime of ["pi", "cursor-cloud"]) {
+    await t.test(runtime, async (t) => {
+      const parent = new AbortController();
+      const harness = makeControllerHarness({ runtime, onStart() {
+        parent.abort(new Error("cancel startup synchronously"));
+        throw new Error("startup failed after cancellation");
+      } });
+      t.after(() => harness.controller.stop());
+      await assert.rejects(harness.controller.promptAndWait("Do not dispatch", parent.signal), /cancel startup synchronously/);
+      await new Promise(setImmediate);
+      assert.deepEqual(harness.calls.prompt, []);
+    });
+  }
 });
 
 test("parent prompt dispatch tracking records only a dispatched request run", async () => {

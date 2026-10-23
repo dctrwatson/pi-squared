@@ -400,6 +400,7 @@ interface LegacyRegistrySnapshot {
 interface RegistryMutation {
     version: typeof SUBAGENT_REGISTRY_VERSION;
     ownerSessionId: string;
+    revision: number;
     upserts: StoredSubagent[];
     removedIds: string[];
 }
@@ -407,6 +408,7 @@ interface RegistryMutation {
 interface ParsedRegistryMutation {
     version: typeof PI_REGISTRY_VERSION | typeof SUBAGENT_REGISTRY_VERSION;
     ownerSessionId: string;
+    revision?: number;
     upserts: StoredSubagent[];
     removedIds: string[];
 }
@@ -930,9 +932,11 @@ function parseRegistryMutation(value: unknown): ParsedRegistryMutation | undefin
         || !Array.isArray(value.upserts)
         || !Array.isArray(value.removedIds)) return undefined;
     const allowCursor = value.version === SUBAGENT_REGISTRY_VERSION;
+    if (value.revision !== undefined && (!Number.isSafeInteger(value.revision) || (value.revision as number) < 1)) return undefined;
     return {
         version: value.version,
         ownerSessionId: value.ownerSessionId,
+        ...(typeof value.revision === "number" ? { revision: value.revision } : {}),
         upserts: value.upserts.flatMap((subagent) => {
             const parsed = parseStoredSubagent(subagent, allowCursor);
             return parsed ? [parsed] : [];
@@ -968,6 +972,7 @@ export class PersistentSubagentRegistry {
     private readonly pendingRestoreRemovedIds = new Set<string>();
     private deferredPersistenceDepth = 0;
     private deferredMutation: RegistryMutation | undefined;
+    private mutationRevision = 0;
     private shuttingDown = false;
 
     constructor(
@@ -989,17 +994,30 @@ export class PersistentSubagentRegistry {
         this.shuttingDown = false;
         this.deferredPersistenceDepth = 0;
         this.deferredMutation = undefined;
+        this.mutationRevision = 0;
         this.records.clear();
         this.persistedFingerprints.clear();
         this.pendingRestoreRemovedIds.clear();
 
         const restored = new Map<string, { stored: StoredSubagent; sourceVersion: number }>();
+        const restoredRevisions = new Map<string, number>();
         const deliveryReceipts = new Map<string, CursorDeliveryReceipt>();
         const applyMutation = (mutation: ParsedRegistryMutation | undefined) => {
             if (!mutation || mutation.ownerSessionId !== this.ownerSessionId) return;
-            for (const id of mutation.removedIds) restored.delete(id);
+            // A tool result can add its mutation after a newer custom mutation. Revisions
+            // keep the newer value for each record during restore.
+            const revision = mutation.revision ?? this.mutationRevision + 1;
+            this.mutationRevision = Math.max(this.mutationRevision, revision);
+            const isCurrent = (id: string) => revision >= (restoredRevisions.get(id) ?? 0);
+            for (const id of mutation.removedIds) {
+                if (!isCurrent(id)) continue;
+                restored.delete(id);
+                restoredRevisions.set(id, revision);
+            }
             for (const stored of mutation.upserts) {
+                if (!isCurrent(stored.id)) continue;
                 restored.set(stored.id, { stored, sourceVersion: mutation.version });
+                restoredRevisions.set(stored.id, revision);
             }
         };
         for (const entry of ctx.sessionManager.getBranch()) {
@@ -1007,6 +1025,7 @@ export class PersistentSubagentRegistry {
                 const snapshot = parseLegacySnapshot(entry.data);
                 if (snapshot?.ownerSessionId === this.ownerSessionId) {
                     restored.clear();
+                    restoredRevisions.clear();
                     for (const stored of snapshot.subagents) {
                         restored.set(stored.id, { stored, sourceVersion: LEGACY_REGISTRY_VERSION });
                     }
@@ -1415,20 +1434,24 @@ export class PersistentSubagentRegistry {
         try {
             await this.serializeRecord(record, async () => {
                 const stored = record.stored;
-                if (stored.runtime !== "cursor-cloud" || stored.localLifecycle === "stopped"
-                    || stored.currentRunId !== receipt.runId) return;
+                if (stored.runtime !== "cursor-cloud" || stored.currentRunId !== receipt.runId) return;
+                const stopped = stored.localLifecycle === "stopped";
                 if (stored.pendingResult.state === "available" && stored.pendingResult.runId === receipt.runId) {
-                    const run = { id: receipt.runId, runtime: "cursor-cloud" as const, parentOwned: true };
-                    await record.controller?.markCursorRunCompletionDelivered(run);
+                    if (!stopped) {
+                        const run = { id: receipt.runId, runtime: "cursor-cloud" as const, parentOwned: true };
+                        await record.controller?.markCursorRunCompletionDelivered(run);
+                    }
                     if (record.stored.runtime === "cursor-cloud"
                         && record.stored.pendingResult.state === "available"
                         && record.stored.pendingResult.runId === receipt.runId) {
                         record.stored.pendingResult = { state: "none" };
                     }
+                    if (stopped) this.pruneStoppedRecords();
                     this.persist();
                     delivered = true;
                     return;
                 }
+                if (stopped) return;
                 delivered = stored.pendingResult.state === "none";
             });
         } catch {
@@ -2180,7 +2203,7 @@ export class PersistentSubagentRegistry {
     private pruneStoppedRecords(): string[] {
         const removedIds: string[] = [];
         const stopped = [...this.records.values()]
-            .filter((record) => record.stored.localLifecycle === "stopped")
+            .filter((record) => record.stored.localLifecycle === "stopped" && !this.hasRetainedCursorResult(record))
             .reverse()
             .sort((left, right) => right.stored.lastActiveAt - left.stored.lastActiveAt);
         for (const record of stopped.slice(MAX_RETAINED_STOPPED_SUBAGENTS)) {
@@ -2230,6 +2253,7 @@ export class PersistentSubagentRegistry {
         return {
             version: SUBAGENT_REGISTRY_VERSION,
             ownerSessionId: this.ownerSessionId,
+            revision: ++this.mutationRevision,
             upserts,
             removedIds,
         };

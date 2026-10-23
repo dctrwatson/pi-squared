@@ -33,37 +33,56 @@ function fakeLifetimeBackendFactory(log, responseFor) {
       async start() {},
       async stop() { log.push(`${runtime}:stop`); },
       getDiagnostics() { return ""; },
-      async prompt(prompt) {
+      async prompt(prompt, signal) {
         const run = { id: `run-${runtime}-${++runNumber}`, runtime };
         prompts.push(prompt);
-        const response = responseFor(prompt, [...prompts]);
-        const text = typeof response === "string" ? response : response.text;
-        const stopReason = typeof response === "string" ? "stop" : response.stopReason;
-        if (options.cursor) {
-          const stored = options.cursor.readStored?.() ?? options.cursor.stored;
-          options.cursor.persist({
-            ...stored,
-            remoteCreated: true,
-            currentRunId: run.id,
-            remoteLifecycle: "idle",
-            pendingOperations: [],
-            pendingResult: { state: "available", runId: run.id },
+        const response = await responseFor(prompt, [...prompts], signal);
+        const complete = (completed) => {
+          const text = typeof completed === "string" ? completed : completed.text;
+          const stopReason = typeof completed === "string" ? "stop" : completed.stopReason;
+          if (options.cursor) {
+            const stored = options.cursor.readStored?.() ?? options.cursor.stored;
+            options.cursor.persist({
+              ...stored,
+              remoteCreated: true,
+              currentRunId: run.id,
+              remoteLifecycle: "idle",
+              pendingOperations: [],
+              pendingResult: { state: "available", runId: run.id },
+            });
+            completions.set(run.id, {
+              text,
+              responseProduced: Boolean(text.trim()),
+              stopReason,
+            });
+            log.push(`${runtime}:pending`);
+          }
+          options.onEvent({
+            type: "message_completed",
+            run,
+            message: { role: "assistant", text, thinking: "", stopReason },
           });
-          completions.set(run.id, {
-            text,
-            responseProduced: Boolean(text.trim()),
-            stopReason,
-          });
-          log.push(`${runtime}:pending`);
+          log.push(`${runtime}:result`);
+          options.onEvent({ type: "run_settled", run });
+        };
+        if (response?.deferred === true) {
+          if (options.cursor) {
+            const stored = options.cursor.readStored?.() ?? options.cursor.stored;
+            options.cursor.persist({
+              ...stored,
+              remoteCreated: true,
+              currentRunId: run.id,
+              remoteLifecycle: "running",
+              pendingOperations: [],
+              pendingResult: { state: "pending", runId: run.id },
+            });
+          }
+          options.onEvent({ type: "run_started", run });
+          void Promise.resolve(response.completion).then(complete);
+          return { run };
         }
         options.onEvent({ type: "run_started", run });
-        options.onEvent({
-          type: "message_completed",
-          run,
-          message: { role: "assistant", text, thinking: "", stopReason },
-        });
-        log.push(`${runtime}:result`);
-        options.onEvent({ type: "run_settled", run });
+        complete(response);
         return { run };
       },
       async steer() {},
@@ -118,9 +137,10 @@ Execute the assigned work.
 `);
   const tools = new Map();
   const events = new Map();
+  const branch = [];
   const pi = {
     getThinkingLevel() { return "off"; },
-    appendEntry() {},
+    appendEntry(customType, data) { branch.push({ type: "custom", customType, data }); },
     registerTool(tool) { tools.set(tool.name, tool); },
     registerCommand() {},
     registerShortcut() {},
@@ -147,7 +167,7 @@ Execute the assigned work.
     sessionManager: {
       getSessionId: () => `lifetime-${runtime}`,
       getSessionFile: () => join(root, "parent.jsonl"),
-      getBranch: () => [],
+      getBranch: () => branch,
     },
     ui: {},
   };
@@ -219,6 +239,338 @@ test("task and persistent subagents keep the same context across results and par
         await events.get("session_shutdown")({}, context);
       });
     }
+  }
+});
+
+test("asynchronous subagent starts return while independent branches run and deliver one result without reruns", { timeout: 5_000 }, async (t) => {
+  for (const runtime of ["pi", "cursor-cloud"]) {
+    await t.test(runtime, { timeout: 2_000 }, async (t) => {
+      const log = [];
+      const gates = new Map();
+      const { tool, context, events } = await createTool(t, runtime, log, (prompt) => {
+        const name = prompt.includes("branch-a") ? "branch-a" : "branch-b";
+        let resolve;
+        const completion = new Promise((done) => { resolve = done; });
+        gates.set(name, { completion, resolve });
+        return { deferred: true, completion };
+      });
+      const parent = new AbortController();
+      const started = await Promise.all(["branch-a", "branch-b"].map((name) => tool.execute(`start-${name}`, {
+        action: "create",
+        runtime,
+        ...(runtime === "pi" ? { persona: "worker" } : {}),
+        name,
+        purpose: `Inspect ${name} independently`,
+        prompt: name,
+        wait_for_result: false,
+      }, parent.signal, undefined, context)));
+
+      assert.deepEqual(started.map((result) => result.details.ok), [true, true]);
+      assert.deepEqual(started.map((result) => result.details.subagent.status), ["running", "running"]);
+      parent.abort(new Error("parent turn ended after both runs started"));
+      assert.equal(gates.size, 2, "both independent runs start before either deferred completion is released");
+      assert.deepEqual(log.filter((entry) => entry === `${runtime}:result`), []);
+
+      const branchA = started[0].details.subagent.id;
+      const branchB = started[1].details.subagent.id;
+      const branchAText = `Branch A complete ${"a".repeat(12_000)}`;
+      gates.get("branch-a").resolve(branchAText);
+      const returningA = tool.execute("return-branch-a", { action: "result", id: branchA }, undefined, undefined, context);
+      const duplicateA = await tool.execute("duplicate-result", { action: "result", id: branchA }, undefined, undefined, context);
+      assert.equal(duplicateA.details.ok, false, "the same completion cannot be delivered twice concurrently");
+      assert.match(duplicateA.details.error.message, /already being delivered/);
+      const returnedA = await returningA;
+      assert.equal(returnedA.details.action, "result");
+      assert.ok(returnedA.content[0].text.endsWith(branchAText));
+      if (runtime === "cursor-cloud") await endToolResult(events, returnedA, context);
+      const statusB = await tool.execute("status-branch-b", { action: "status", id: branchB }, undefined, undefined, context);
+      assert.equal(statusB.details.subagent.status, "running", "one result returns while its sibling remains active");
+
+      const branchBText = `Branch B complete ${"b".repeat(12_000)}`;
+      gates.get("branch-b").resolve(branchBText);
+      const returnedB = await tool.execute("return-branch-b", { action: "result", id: branchB }, undefined, undefined, context);
+      assert.ok(returnedB.content[0].text.endsWith(branchBText));
+      assert.ok(Buffer.byteLength(returnedA.content[0].text) <= subagentsModule.MAX_SUBAGENT_RESPONSE_BYTES);
+      assert.ok(Buffer.byteLength(returnedB.content[0].text) <= subagentsModule.MAX_SUBAGENT_RESPONSE_BYTES);
+      assert.ok(Buffer.byteLength(`${returnedA.content[0].text}${returnedB.content[0].text}`) > subagentsModule.MAX_SUBAGENT_RESPONSE_BYTES,
+        "each result retains the normal separate delivery budget");
+      if (runtime === "cursor-cloud") await endToolResult(events, returnedB, context);
+
+      const followupParent = new AbortController();
+      const followupStart = await tool.execute("followup-start", {
+        action: "prompt", id: branchA, prompt: "follow-up branch-a", wait_for_result: false,
+      }, followupParent.signal, undefined, context);
+      assert.equal(followupStart.details.ok, true);
+      assert.equal(followupStart.details.subagent.status, "running");
+      followupParent.abort(new Error("parent turn ended after follow-up started"));
+      gates.get("branch-a").resolve("Follow-up complete");
+      const followupResult = await tool.execute("followup-result", { action: "result", id: branchA }, undefined, undefined, context);
+      assert.match(followupResult.content[0].text, /Follow-up complete/);
+      if (runtime === "cursor-cloud") await endToolResult(events, followupResult, context);
+      assert.equal(log.filter((entry) => entry === `${runtime}:result`).length, 3);
+
+      const repeated = await tool.execute("do-not-rerun", { action: "result", id: branchA }, undefined, undefined, context);
+      assert.equal(repeated.details.ok, false);
+      assert.equal(repeated.details.error.code, "INVALID_INPUT");
+      assert.match(repeated.details.error.message, /does not rerun prompts/);
+      assert.equal(log.filter((entry) => entry === `${runtime}:create`).length, 2);
+      await events.get("session_shutdown")({}, context);
+    });
+  }
+});
+
+test("new prompts cannot bypass an undelivered asynchronous result", { timeout: 5_000 }, async (t) => {
+  for (const runtime of ["pi", "cursor-cloud"]) {
+    for (const lifetime of ["task", "one-shot"]) {
+      for (const phase of ["running", "settled"]) {
+        await t.test(`${runtime} ${lifetime} ${phase}`, { timeout: 2_000 }, async (t) => {
+          const log = [];
+          const prompts = [];
+          let resolve;
+          const completion = new Promise((done) => { resolve = done; });
+          const { tool, context, events } = await createTool(t, runtime, log, (prompt) => {
+            prompts.push(prompt);
+            return prompts.length === 1 ? { deferred: true, completion } : "Follow-up completed.";
+          });
+          const started = await tool.execute("start-original", {
+            action: "create", runtime, lifetime,
+            ...(runtime === "pi" ? { persona: "worker" } : {}),
+            name: "pending-original", purpose: "Keep the original result until delivery",
+            prompt: "original request", wait_for_result: false,
+          }, new AbortController().signal, undefined, context);
+          const id = started.details.subagent.id;
+          if (phase === "settled") {
+            resolve("Original result.");
+            await new Promise(setImmediate);
+          }
+          const attempted = tool.execute("premature-follow-up", {
+            action: "prompt", id: "pending-original", prompt: "new request",
+          }, new AbortController().signal, undefined, context);
+          if (phase === "running") setImmediate(() => resolve("Original result."));
+          const rejected = await attempted;
+          assert.equal(rejected.details.ok, false, "a new prompt must not consume or overtake the pending result");
+          assert.match(rejected.content[0].text, /action "result"/);
+          assert.deepEqual(prompts, ["original request"]);
+          assert.equal(log.includes(`${runtime}:stop`), false, "a rejected prompt does not stop the original run");
+          assert.equal(log.includes(`${runtime}:archive`), false);
+
+          const delivered = await tool.execute("deliver-original", { action: "result", id }, undefined, undefined, context);
+          assert.equal(delivered.details.ok, true);
+          assert.match(delivered.content[0].text, /Original result\./);
+          if (runtime === "cursor-cloud") await endToolResult(events, delivered, context);
+          if (lifetime === "task") {
+            const followup = await tool.execute("follow-up-after-delivery", {
+              action: "prompt", id, prompt: "new request",
+            }, new AbortController().signal, undefined, context);
+            assert.equal(followup.details.ok, true);
+            assert.match(followup.content[0].text, /Follow-up completed\./);
+            assert.deepEqual(prompts, ["original request", "new request"]);
+            if (runtime === "cursor-cloud") await endToolResult(events, followup, context);
+          }
+          await events.get("session_shutdown")({}, context);
+        });
+      }
+    }
+  }
+});
+
+test("cancelled asynchronous starts do not dispatch and can retry the retained task", { timeout: 5_000 }, async (t) => {
+  for (const runtime of ["pi", "cursor-cloud"]) {
+    await t.test(runtime, { timeout: 2_000 }, async (t) => {
+      const log = [];
+      const { tool, context, events } = await createTool(t, runtime, log, () => "Retried task completed.");
+      const parent = new AbortController();
+      parent.abort(new Error("parent cancelled before dispatch"));
+      const cancelled = await tool.execute("cancel-start", {
+        action: "create",
+        runtime,
+        ...(runtime === "pi" ? { persona: "worker" } : {}),
+        name: `${runtime}-cancelled-start`,
+        purpose: `Retry the cancelled ${runtime} task`,
+        prompt: "run the task",
+        wait_for_result: false,
+      }, parent.signal, undefined, context);
+      assert.equal(cancelled.details.error.code, "CANCELLED");
+      assert.equal(cancelled.details.subagent.status, "dormant");
+      assert.deepEqual(log, [], "a cancelled start does not construct a backend or dispatch a prompt");
+
+      const id = cancelled.details.subagent.id;
+      const retried = await tool.execute("retry-start", {
+        action: "prompt", id, prompt: "run the task", wait_for_result: false,
+      }, new AbortController().signal, undefined, context);
+      assert.equal(retried.details.ok, true);
+      const delivered = await tool.execute("retry-result", { action: "result", id }, undefined, undefined, context);
+      assert.match(delivered.content[0].text, /Retried task completed\./);
+      assert.equal(log.filter((entry) => entry === `${runtime}:result`).length, 1);
+      if (runtime === "cursor-cloud") await endToolResult(events, delivered, context);
+      await events.get("session_shutdown")({}, context);
+    });
+  }
+});
+
+test("cancellation during background dispatch clears the failed start for retry", { timeout: 5_000 }, async (t) => {
+  for (const runtime of ["pi", "cursor-cloud"]) {
+    await t.test(runtime, { timeout: 2_000 }, async (t) => {
+      let enteredDispatch;
+      let rejectDispatch;
+      const dispatch = new Promise((resolve) => { enteredDispatch = resolve; });
+      const { tool, context, events } = await createTool(t, runtime, [], (_prompt, history, signal) => {
+        if (history.length > 1) return "Retried after cancelled dispatch.";
+        enteredDispatch();
+        return new Promise((_resolve, reject) => {
+          rejectDispatch = reject;
+          const abort = () => reject(signal.reason);
+          if (signal.aborted) abort();
+          else signal.addEventListener("abort", abort, { once: true });
+        });
+      });
+      t.after(async () => {
+        rejectDispatch?.(new Error("Release pending dispatch during test cleanup"));
+        await events.get("session_shutdown")({}, context);
+      });
+      const parent = new AbortController();
+      const starting = tool.execute("cancel-dispatch", {
+        action: "create", runtime,
+        ...(runtime === "pi" ? { persona: "worker" } : {}),
+        name: "cancelled-dispatch", purpose: "Retry after cancellation during dispatch",
+        prompt: "cancel this request", wait_for_result: false,
+      }, parent.signal, undefined, context);
+      await dispatch;
+      parent.abort(new Error("cancel while dispatch is pending"));
+      const cancelled = await starting;
+      assert.equal(cancelled.details.error.code, "CANCELLED");
+      const id = cancelled.details.subagent.id;
+      const retried = await tool.execute("retry-dispatch", {
+        action: "prompt", id, prompt: "retry the request", wait_for_result: false,
+      }, new AbortController().signal, undefined, context);
+      assert.equal(retried.details.ok, true, "a failed start leaves no pending result handle");
+      const result = await tool.execute("dispatch-result", { action: "result", id }, undefined, undefined, context);
+      assert.match(result.content[0].text, /Retried after cancelled dispatch\./);
+      if (runtime === "cursor-cloud") await endToolResult(events, result, context);
+    });
+  }
+});
+
+test("cancelled asynchronous result waits preserve active work and allow one later delivery", { timeout: 5_000 }, async (t) => {
+  for (const runtime of ["pi", "cursor-cloud"]) {
+    await t.test(runtime, { timeout: 2_000 }, async (t) => {
+      const log = [];
+      let resolve;
+      const completion = new Promise((done) => { resolve = done; });
+      const { tool, context, events } = await createTool(t, runtime, log, () => ({ deferred: true, completion }));
+      t.after(async () => {
+        resolve("Release pending result during test cleanup.");
+        await events.get("session_shutdown")({}, context);
+      });
+      const started = await tool.execute("start-one-shot", {
+        action: "create",
+        runtime,
+        ...(runtime === "pi" ? { persona: "worker" } : {}),
+        name: `${runtime}-pending-result`,
+        purpose: `Deliver the ${runtime} result once`,
+        lifetime: "one-shot",
+        prompt: "finish the bounded task",
+        wait_for_result: false,
+      }, undefined, undefined, context);
+      const id = started.details.subagent.id;
+      assert.equal(started.details.subagent.status, "running");
+
+      const abort = new AbortController();
+      const waiting = tool.execute("cancel-result-wait", { action: "result", id }, abort.signal, undefined, context);
+      abort.abort(new Error("parent stopped waiting"));
+      const cancelled = await waiting;
+      assert.equal(cancelled.details.error.code, "CANCELLED");
+      assert.match(cancelled.content[0].text, /result delivery remain pending/);
+      assert.match(cancelled.content[0].text, new RegExp(`Check status for ${id}, then call action \\"result\\" with that ID`));
+      assert.match(cancelled.content[0].text, /Do not reprompt or retry live reads/);
+
+      const status = await tool.execute("check-pending-result", { action: "status", id }, undefined, undefined, context);
+      assert.equal(status.details.subagent.status, "running");
+      assert.equal(status.details.subagent.lifetime, "one-shot", "cancelling delivery preserves the submitted one-shot run");
+      if (runtime === "cursor-cloud") {
+        assert.equal(status.details.runtime.remote.pendingResult, "pending");
+        assert.equal(log.includes("cursor-cloud:archive"), false, "cancelled delivery does not archive an active Cursor one-shot");
+      } else {
+        assert.equal(cancelled.details.runtime.kind, "pi");
+        assert.equal(cancelled.details.subagent.id, id);
+        assert.equal(log.includes("pi:stop"), false, "cancelled delivery does not stop the Pi run");
+      }
+      assert.equal(log.filter((entry) => entry === `${runtime}:result`).length, 0);
+
+      resolve("The background task completed once.");
+      const delivered = await tool.execute("deliver-result", { action: "result", id }, undefined, undefined, context);
+      assert.equal(delivered.details.action, "result");
+      assert.match(delivered.content[0].text, /The background task completed once\./);
+      if (runtime === "cursor-cloud") await endToolResult(events, delivered, context);
+      const repeated = await tool.execute("no-second-delivery", { action: "result", id }, undefined, undefined, context);
+      assert.equal(repeated.details.ok, false);
+      assert.match(repeated.details.error.message, /does not rerun prompts/);
+      assert.equal(log.filter((entry) => entry === `${runtime}:result`).length, 1);
+      if (runtime === "cursor-cloud") assert.equal(log.filter((entry) => entry === "cursor-cloud:archive").length, 1);
+      await events.get("session_shutdown")({}, context);
+    });
+  }
+});
+
+test("background failures are delivered once and remove their pending handles", { timeout: 5_000 }, async (t) => {
+  for (const runtime of ["pi", "cursor-cloud"]) {
+    for (const lifetime of ["task", "one-shot"]) {
+      await t.test(`${runtime} ${lifetime}`, { timeout: 2_000 }, async (t) => {
+        const log = [];
+        let resolve;
+        const completion = new Promise((done) => { resolve = done; });
+        const { tool, context, events } = await createTool(t, runtime, log, () => ({ deferred: true, completion }));
+        t.after(() => events.get("session_shutdown")({}, context));
+        const started = await tool.execute("start-failure", {
+          action: "create", runtime, lifetime,
+          ...(runtime === "pi" ? { persona: "worker" } : {}),
+          name: "background-failure", purpose: "Return a failed background result once",
+          prompt: "fail the request", wait_for_result: false,
+        }, new AbortController().signal, undefined, context);
+        const id = started.details.subagent.id;
+        resolve({ text: "", stopReason: "error" });
+        const failed = await tool.execute("failed-result", { action: "result", id }, undefined, undefined, context);
+        assert.equal(failed.details.error.code, "SUBAGENT_FAILED");
+        if (runtime === "cursor-cloud") await endToolResult(events, failed, context);
+        assert.equal(log.includes(`${runtime}:stop`), lifetime === "one-shot");
+        const repeated = await tool.execute("no-failure-replay", { action: "result", id }, undefined, undefined, context);
+        assert.equal(repeated.details.error.code, "INVALID_INPUT");
+        assert.match(repeated.content[0].text, /No pending asynchronous result/);
+      });
+    }
+  }
+});
+
+test("session-tree restore clears Pi background handles and retains promptable records", { timeout: 5_000 }, async (t) => {
+  for (const lifetime of ["task", "one-shot"]) {
+    await t.test(lifetime, { timeout: 2_000 }, async (t) => {
+      let resolve;
+      const completion = new Promise((done) => { resolve = done; });
+      const { tool, context, events } = await createTool(t, "pi", [], (prompt) =>
+        prompt === "restored request" ? "Restored request completed." : { deferred: true, completion });
+      t.after(() => events.get("session_shutdown")({}, context));
+      const started = await tool.execute("start-before-restore", {
+        action: "create", persona: "worker", lifetime,
+        name: "restore-pending", purpose: "Retain the task across session-tree restore",
+        prompt: "original request", wait_for_result: false,
+      }, new AbortController().signal, undefined, context);
+      const id = started.details.subagent.id;
+      await events.get("session_tree")({}, context);
+      resolve("Discard this late result.");
+      const lostHandle = await tool.execute("old-handle", { action: "result", id }, undefined, undefined, context);
+      assert.equal(lostHandle.details.error.code, "INVALID_INPUT");
+      assert.match(lostHandle.content[0].text, /No pending asynchronous result/);
+      const restored = await tool.execute("restored-status", { action: "status", id }, undefined, undefined, context);
+      assert.equal(restored.details.subagent.status, "dormant");
+      const continued = await tool.execute("continue-restored", {
+        action: "prompt", id, prompt: "restored request", wait_for_result: false,
+      }, new AbortController().signal, undefined, context);
+      assert.equal(continued.details.ok, true);
+      const delivered = await tool.execute("restored-result", { action: "result", id }, undefined, undefined, context);
+      assert.equal(delivered.details.ok, true);
+      assert.match(delivered.content[0].text, /Restored request completed\./);
+      assert.doesNotMatch(delivered.content[0].text, /Discard this late result/);
+    });
   }
 });
 

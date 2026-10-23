@@ -58,7 +58,7 @@ Use `app.message.copy`, shown as `return` in the panel, to place the newest norm
 
 ## Parent-agent tool
 
-The parent model receives one `subagent` tool with five actions:
+The parent model receives one `subagent` tool with six actions:
 
 ```ts
 subagent({
@@ -80,6 +80,8 @@ subagent({
 })
 subagent({ action: "list", limit: 5 })
 subagent({ action: "prompt", id: "incident-investigator", prompt: "Check the latest error pattern." })
+subagent({ action: "create", runtime: "cursor-cloud", name: "alternate-investigator", purpose: "Check a second independent path", prompt: "Inspect the alternate evidence.", wait_for_result: false })
+subagent({ action: "result", id: "alternate-investigator" })
 subagent({ action: "status", id: "incident-investigator" })
 ```
 
@@ -108,9 +110,9 @@ Before a Pi child starts from a fork, the extension checks that the source is a 
 
 Give each subagent an exact objective, scope, and requested output. For a worker, also give acceptance criteria, explicit file or responsibility ownership, concurrent-work constraints, and required validation. Check retained subagents before you create a new instance. Use `list` or `status` when their scope or state is unknown. Reuse relevant context even when the new request uses different words. Model-facing creation rejects an exact active purpose match in the same runtime. It does not detect all related work. A persona-based create can omit `purpose`. The extension then uses the initial prompt or persona description.
 
-A parent `create` with an initial prompt and a parent `prompt` wait for the subagent result. A create without a prompt returns a dormant subagent. A human can steer or continue Pi work from the subagent panel. A human can continue Cursor work after settlement.
+A parent `create` with an initial prompt and a parent `prompt` wait for the subagent result by default. Set `wait_for_result: false` to return after that run starts; use `action: "result"` with its ID to receive the result once, without rerunning the prompt. Fetch that result before sending another prompt to the same subagent. The tool rejects new prompts while that result is pending. It does not consume the result or stop its run. Use `status` while a run is still active. Start distinct branches before waiting for each result so one result can return while its siblings continue. Pending result handles are in memory; fetch them before changing parent session trees or shutting Pi down. The registry keeps child metadata, not those handles. A create without a prompt returns a dormant subagent. A human can steer or continue Pi work from the subagent panel. A human can continue Cursor work after settlement.
 
-If the parent cancels a wait before Pi dispatch, the delegate stays available and the failure does not claim that this request started or produced captures. Retry the request when ready. A cancelled Pi one-shot becomes a task so the delegate can retain useful startup context. If Pi dispatched the request, the failure reports its run ID when known. Any session reference or report is session-level and may include earlier requests. Check `status`, then prompt the same delegate to verify which retained captures cover this request. Repeat only reads the delegate confirms are missing. A cancelled Cursor run keeps the existing remote-state and result-delivery rules.
+If the parent cancels a wait before Pi dispatch, the delegate stays available and the failure does not claim that this request started or produced captures. Cancellation returns without waiting for child startup to finish. Shared startup can continue, but the cancelled request is not dispatched. Retry the request when ready. A cancelled Pi one-shot becomes a task so the delegate can retain useful startup context. If Pi dispatched the request, the failure reports its run ID when known. Any session reference or report is session-level and may include earlier requests. Check `status`, then prompt the same delegate to verify which retained captures cover this request. Repeat only reads the delegate confirms are missing. A cancelled Cursor run keeps the existing remote-state and result-delivery rules.
 
 A parent-owned Pi run that settles as aborted produces an error, not a successful empty response. An earlier successful assistant message does not change that result.
 
@@ -363,7 +365,7 @@ The registry does not persist API keys, MCP credentials, MCP definitions, raw fo
 
 After restore, the extension uses saved IDs and authoritative Cursor run state. The final run result is the normal recovery result. When that result has no text and `Run.conversation()` is supported, the extension reads only the latest assistant response. It does not restore full conversation history. It does not replay streaming telemetry. The supported SDK has no public event replay cursor.
 
-Cursor keeps a completed parent-owned result for durable delivery. A result found after restore, archival, or detach opens read-only. Return that result before a new prompt. A result observed in the same live panel can continue after settlement.
+Cursor keeps a completed parent-owned result for durable delivery. A result found after restore, archival, or detach opens read-only. Stopped-record pruning does not remove an undelivered result. A matching delivery receipt clears that result even if the remote agent is already archived; it does not archive the agent again. Return that result before a new prompt. A result observed in the same live panel can continue after settlement.
 
 `stop` cancels an active Cursor run and then archives the remote agent. It does not delete the agent. If cancellation is not confirmed, status is `remote-state-unknown`. The extension does not report a successful stop or free the concurrent work slot. If cancellation succeeds and archival fails, status is `archive-pending`. Retry `stop` to retry archival. Return an undelivered result before you stop its subagent.
 
@@ -394,6 +396,8 @@ Artifact availability is account-dependent. It was not validated in this environ
 A Pi subagent writes a normal Pi session file after it starts. A dormant registry record can have no session file. Its RPC process stays alive while the parent runtime stays active.
 
 On parent shutdown or reload, Pi stops the process and keeps the session file. A resumed parent session restores registry records as dormant. Pi starts a dormant process only when the user opens it or the parent prompts it.
+
+New registry mutations have revisions. Restore selects the newest revision for each record, even when parallel tool results were recorded out of order. Earlier mutations without revisions still use branch order; the extension cannot recover their original mutation order.
 
 A subagent belongs to one exact parent session. Starting or forking another parent session does not share the subagent. Pi captures persona extensions, persona skills, and selected parent skill paths at creation. A dormant Pi subagent uses these captured resources when it restarts.
 
