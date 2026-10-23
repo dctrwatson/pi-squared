@@ -12,6 +12,7 @@ import {
   getCurrentSystemMessage,
   getSystemMessageText,
 } from "@earendil-works/pi-ai";
+import * as piAiModels from "@earendil-works/pi-ai/models";
 import {
   AgentSessionRuntime,
   DefaultResourceLoader,
@@ -329,6 +330,48 @@ function commandActions(session, runtime) {
     reload: () => session.reload(),
   };
 }
+
+test("native bundle adapters use the public models module through activation and reload", async (t) => {
+  const sandbox = await createSandbox(t, [{
+    name: "models",
+    adapter: `import * as models from "@earendil-works/pi-ai/models";
+import { Type } from "typebox";
+export async function createBundle() {
+  return { tools: [{
+    name: "bundle_models",
+    label: "Bundle models",
+    description: "Check the public models module.",
+    parameters: Type.Object({}),
+    exposure: "direct",
+    async execute() {
+      return {
+        content: [{ type: "text", text: models.clampThinkingLevel({ reasoning: false }, "max") }],
+        details: { exports: Object.keys(models).sort() },
+      };
+    },
+  }] };
+}
+`,
+  }]);
+  const session = await sandbox.makeSession();
+  await activate(session, "models");
+  for (let iteration = 0; iteration < 2; iteration++) {
+    assert.ok(session.getActiveToolNames().includes("bundle_models"));
+    sandbox.provider.setResponses([
+      fauxAssistantMessage(fauxToolCall("bundle_models", {}), { stopReason: "toolUse" }),
+      fauxAssistantMessage("Model exports checked."),
+    ]);
+    await session.prompt("Check the public models module.");
+    const result = session.messages.filter((message) => message.role === "toolResult" && message.toolName === "bundle_models").at(-1);
+    assert.ok(result);
+    assert.notEqual(result.isError, true, JSON.stringify(result));
+    assert.equal(result.content[0].text, "off");
+    assert.deepEqual(result.details.exports, Object.keys(piAiModels).sort());
+    if (iteration === 0) await session.reload();
+  }
+  assert.deepEqual(sandbox.errors, []);
+  assert.equal(sandbox.provider.state.callCount, 4);
+});
 
 test("native bundle tools preserve namespace aliases and reachability through registration and reload", async (t) => {
   const namespace = { name: "bundle", aliases: ["records", "bundle_records"] };

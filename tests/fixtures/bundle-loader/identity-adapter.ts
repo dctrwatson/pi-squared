@@ -1,5 +1,5 @@
 import { formatSkillsForPrompt } from "@earendil-works/pi-coding-agent";
-import { createModels } from "@earendil-works/pi-ai/models";
+import { clampThinkingLevel, createModels } from "@earendil-works/pi-ai/models";
 import { Type } from "typebox";
 import { Value } from "typebox/value";
 
@@ -9,7 +9,7 @@ Object.assign(parameters, {
     typeString: Type.String,
     valueCheck: Value.Check,
     createModels,
-
+    clampThinkingLevel,
   },
 });
 

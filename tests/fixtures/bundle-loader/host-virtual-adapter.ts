@@ -32,6 +32,7 @@ Object.assign(parameters, {
     typeCompile: typeboxCompile.Compile,
     rootCreateModels: piAi.createModels,
     modelsCreateModels: piAiModels.createModels,
+    clampThinkingLevel: piAiModels.clampThinkingLevel,
   },
 });
 

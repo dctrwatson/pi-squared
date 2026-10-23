@@ -5,6 +5,7 @@ import { createJiti } from "jiti";
 import * as piAgentCore from "@earendil-works/pi-agent-core";
 import * as piAi from "@earendil-works/pi-ai";
 import * as piAiCompat from "@earendil-works/pi-ai/compat";
+import * as piAiModels from "@earendil-works/pi-ai/models";
 import * as piAiOauth from "@earendil-works/pi-ai/oauth";
 import * as piAiProvidersAll from "@earendil-works/pi-ai/providers/all";
 import * as piCodingAgent from "@earendil-works/pi-coding-agent";
@@ -31,7 +32,7 @@ const HOST_VIRTUAL_MODULES: Record<string, unknown> = {
   "@earendil-works/pi-agent-core": piAgentCore,
   "@earendil-works/pi-ai": piAi,
   "@earendil-works/pi-ai/compat": piAiCompat,
-  "@earendil-works/pi-ai/models": { ...piAi, createModels: piAi.createModels },
+  "@earendil-works/pi-ai/models": piAiModels,
   "@earendil-works/pi-ai/oauth": piAiOauth,
   "@earendil-works/pi-ai/providers/all": piAiProvidersAll,
   "@earendil-works/pi-coding-agent": piCodingAgent,

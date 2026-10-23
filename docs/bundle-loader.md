@@ -106,7 +106,8 @@ imports are `@earendil-works/pi-agent-core`, `@earendil-works/pi-ai` (including
 `/compat`, `/models`, `/oauth`, and `/providers/all`),
 `@earendil-works/pi-coding-agent`, `@earendil-works/pi-tui`, `typebox`,
 `typebox/compile`, and `typebox/value`. Other subpaths and legacy package names
-fail closed.
+fail closed. The `/models` import exposes only the host's public models exports.
+Import root-only names from `@earendil-works/pi-ai`, not from `/models`.
 
 The loader force-transpiles adapter `.ts` and `.js` modules with Jiti. It evaluates
 the adapter and static local imports synchronously with a fresh local module cache.
@@ -120,7 +121,7 @@ validation. Parameter and output schemas must pass the host TypeBox schema check
 TypeBox union schemas are supported. Tool names must not conflict with host tools,
 other tools in the adapter, or tools from already loaded bundles.
 
-Pi 1.2.0 tool fields are supported. `namespace.aliases` must be an array of
+Pi 1.4.0 tool fields are supported. `namespace.aliases` must be an array of
 strings. `reachesTools` must be a function that returns `"all"` or an array of
 input words that can identify tools or namespaces. The loader preserves these
 fields during registration and reload; it does not call `reachesTools` during

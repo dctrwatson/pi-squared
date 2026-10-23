@@ -10,6 +10,7 @@ import { Value } from "typebox/value";
 import * as piAgentCoreNamespace from "@earendil-works/pi-agent-core";
 import * as piAiNamespace from "@earendil-works/pi-ai";
 import * as piAiCompatNamespace from "@earendil-works/pi-ai/compat";
+import * as piAiModelsNamespace from "@earendil-works/pi-ai/models";
 import * as piAiOauthNamespace from "@earendil-works/pi-ai/oauth";
 import * as piAiProvidersAllNamespace from "@earendil-works/pi-ai/providers/all";
 import * as piCodingAgentNamespace from "@earendil-works/pi-coding-agent";
@@ -306,6 +307,7 @@ test("adapter virtual modules keep Pi and TypeBox imports identical to host modu
   assert.equal(tool.parameters.identityProbe.typeString, Type.String);
   assert.equal(tool.parameters.identityProbe.valueCheck, Value.Check);
   assert.equal(tool.parameters.identityProbe.createModels, createModels);
+  assert.equal(tool.parameters.identityProbe.clampThinkingLevel, piAiModelsNamespace.clampThinkingLevel);
   assert.equal(tool.exposure, "model-only");
   assert.equal(deferredTool.exposure, "deferred");
   assert.doesNotThrow(() => validateToolNames([tool], []));
@@ -328,14 +330,15 @@ test("nested Jiti imports outer host modules instead of adapter-local fakes", as
   await cp(join(FIXTURES, "local-fakes", "typebox"), join(localPackages, "typebox"), { recursive: true });
 
   const markers = Object.fromEntries([
-    "piAgentCore", "piAi", "piAiCompat", "piAiOauth", "piAiProvidersAll",
+    "piAgentCore", "piAi", "piAiCompat", "piAiModels", "piAiOauth", "piAiProvidersAll",
     "piCodingAgent", "piTui", "typebox", "typeboxCompile", "typeboxValue",
   ].map((name) => [name, Symbol(name)]));
   const hostTypeString = (...args) => typeboxNamespace.Type.String(...args);
   const hostValueCheck = (...args) => typeboxValueNamespace.Value.Check(...args);
   const hostCompile = (...args) => typeboxCompileNamespace.Compile(...args);
   const hostRootCreateModels = (...args) => piAiNamespace.createModels(...args);
-  const hostSubpathCreateModels = () => "outer models-subpath decoy";
+  const hostSubpathCreateModels = (...args) => piAiModelsNamespace.createModels(...args);
+  const hostClampThinkingLevel = (...args) => piAiModelsNamespace.clampThinkingLevel(...args);
   const outerHostModules = {
     "@earendil-works/pi-agent-core": { ...piAgentCoreNamespace, virtualMarker: markers.piAgentCore },
     "@earendil-works/pi-ai": {
@@ -345,9 +348,10 @@ test("nested Jiti imports outer host modules instead of adapter-local fakes", as
     },
     "@earendil-works/pi-ai/compat": { ...piAiCompatNamespace, virtualMarker: markers.piAiCompat },
     "@earendil-works/pi-ai/models": {
-      ...piAiNamespace,
-      virtualMarker: Symbol("outer pi-ai models subpath"),
+      ...piAiModelsNamespace,
+      virtualMarker: markers.piAiModels,
       createModels: hostSubpathCreateModels,
+      clampThinkingLevel: hostClampThinkingLevel,
     },
     "@earendil-works/pi-ai/oauth": { ...piAiOauthNamespace, virtualMarker: markers.piAiOauth },
     "@earendil-works/pi-ai/providers/all": { ...piAiProvidersAllNamespace, virtualMarker: markers.piAiProvidersAll },
@@ -371,13 +375,13 @@ test("nested Jiti imports outer host modules instead of adapter-local fakes", as
   const probe = tool.parameters.hostProbe;
 
   for (const name of Object.keys(markers)) assert.equal(probe[name], markers[name], `${name} comes from the outer host`);
-  assert.equal(probe.piAiModels, markers.piAi, "models is built from the outer host root namespace");
   assert.equal(probe.typeString, outerHostModules.typebox.Type.String);
   assert.equal(probe.valueCheck, outerHostModules["typebox/value"].Value.Check);
   assert.equal(probe.typeCompile, outerHostModules["typebox/compile"].Compile);
   assert.equal(probe.rootCreateModels, outerHostModules["@earendil-works/pi-ai"].createModels);
-  assert.equal(probe.modelsCreateModels, outerHostModules["@earendil-works/pi-ai"].createModels);
-  assert.notEqual(probe.modelsCreateModels, outerHostModules["@earendil-works/pi-ai/models"].createModels);
+  assert.equal(probe.modelsCreateModels, outerHostModules["@earendil-works/pi-ai/models"].createModels);
+  assert.notEqual(probe.modelsCreateModels, outerHostModules["@earendil-works/pi-ai"].createModels);
+  assert.equal(probe.clampThinkingLevel, hostClampThinkingLevel);
   assert.ok(Array.isArray(tool.parameters.anyOf), "Type.Union parameter schemas are accepted");
 
   for (const [index, specifier] of [
