@@ -2,26 +2,18 @@ import { constants } from "node:fs";
 import { access, stat } from "node:fs/promises";
 import { delimiter, resolve } from "node:path";
 import type { ImageContent, TextContent } from "@earendil-works/pi-ai";
-import type {
-  AgentToolUpdateCallback,
-  ExtensionContext,
-  ToolDefinition,
-} from "@earendil-works/pi-coding-agent";
+import type { AgentToolUpdateCallback, ExtensionContext, ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
-import { Type, type Static } from "typebox";
+import { type Static, Type } from "typebox";
+import { DirectProcessError, type DirectProcessErrorCode, runDirectProcess } from "./direct-process.ts";
 import { omitNullOptionalFields, prepareInputArguments } from "./optional-input.ts";
-import {
-  DirectProcessError,
-  runDirectProcess,
-  type DirectProcessErrorCode,
-} from "./direct-process.ts";
 import type { ProcessArtifact } from "./process-artifacts.ts";
 import {
   DEFAULT_PROCESS_OUTPUT_BYTES,
-  MIN_PROCESS_OUTPUT_BYTES,
-  MAX_PROCESS_OUTPUT_BYTES,
-  formatProcessFailure,
   type FormattedProcessResult,
+  formatProcessFailure,
+  MAX_PROCESS_OUTPUT_BYTES,
+  MIN_PROCESS_OUTPUT_BYTES,
   type ProcessToolDetails,
 } from "./process-output.ts";
 import {
@@ -39,23 +31,34 @@ const MAX_TIMEOUT_SECONDS = 3_600;
 const GIT_OUTPUT_CONFIGURATION = ["-c", "color.ui=false", "-c", "column.ui=never"];
 const GIT_ERROR_DIAGNOSTIC = /(?:^|\n)(?:fatal|error):|(?:^|\n)usage: git(?:\s|$)/im;
 
-const gitParameters = Type.Object({
-  args: Type.Array(Type.String(), { description: "Arguments after git" }),
-  cwd: Type.Optional(Type.String({ description: "Working directory, relative to the session directory by default" })),
-  stdin: Type.Optional(Type.String({ description: "Text to write to standard input" })),
-  timeout_seconds: Type.Optional(Type.Number({ minimum: MIN_TIMEOUT_SECONDS, maximum: MAX_TIMEOUT_SECONDS, description: "Maximum run time in seconds; default: 120; range: 0.1 through 3600" })),
-  max_output_bytes: Type.Optional(Type.Integer({ minimum: MIN_PROCESS_OUTPUT_BYTES, maximum: MAX_PROCESS_OUTPUT_BYTES, description: `Total result bytes, including status and previews; default: ${DEFAULT_PROCESS_OUTPUT_BYTES}; range: ${MIN_PROCESS_OUTPUT_BYTES} through ${MAX_PROCESS_OUTPUT_BYTES}` })),
-}, { additionalProperties: false });
+const gitParameters = Type.Object(
+  {
+    args: Type.Array(Type.String(), { description: "Arguments after git" }),
+    cwd: Type.Optional(Type.String({ description: "Working directory, relative to the session directory by default" })),
+    stdin: Type.Optional(Type.String({ description: "Text to write to standard input" })),
+    timeout_seconds: Type.Optional(
+      Type.Number({
+        minimum: MIN_TIMEOUT_SECONDS,
+        maximum: MAX_TIMEOUT_SECONDS,
+        description: "Maximum run time in seconds; default: 120; range: 0.1 through 3600",
+      }),
+    ),
+    max_output_bytes: Type.Optional(
+      Type.Integer({
+        minimum: MIN_PROCESS_OUTPUT_BYTES,
+        maximum: MAX_PROCESS_OUTPUT_BYTES,
+        description: `Total result bytes, including status and previews; default: ${DEFAULT_PROCESS_OUTPUT_BYTES}; range: ${MIN_PROCESS_OUTPUT_BYTES} through ${MAX_PROCESS_OUTPUT_BYTES}`,
+      }),
+    ),
+  },
+  { additionalProperties: false },
+);
 
 const GIT_OPTIONAL_FIELDS = ["max_output_bytes", "cwd", "stdin", "timeout_seconds"];
 
 export type AgentGitInput = Static<typeof gitParameters>;
 
-export type GitErrorCode =
-  | "INVALID_INPUT"
-  | "INVALID_CWD"
-  | "EXECUTABLE_NOT_FOUND"
-  | DirectProcessErrorCode;
+export type GitErrorCode = "INVALID_INPUT" | "INVALID_CWD" | "EXECUTABLE_NOT_FOUND" | DirectProcessErrorCode;
 
 export type GitToolDetails = ProcessToolDetails;
 
@@ -92,11 +95,11 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 /** Report whether Git status 1 is a normal boolean result. */
 export function gitExitIsExpected(details: unknown, content: readonly (TextContent | ImageContent)[]): boolean {
   if (
-    !isRecord(details)
-    || details.ok !== true
-    || details.exit_code !== 1
-    || details.signal !== null
-    || details.timed_out !== false
+    !isRecord(details) ||
+    details.ok !== true ||
+    details.exit_code !== 1 ||
+    details.signal !== null ||
+    details.timed_out !== false
   ) {
     return false;
   }
@@ -116,12 +119,17 @@ function prepareGitArguments(rawInput: unknown): AgentGitInput {
 
 function normalizeInput(rawInput: unknown): NormalizedGitInput {
   rawInput = omitNullOptionalFields(rawInput, GIT_OPTIONAL_FIELDS);
-  if (!isRecord(rawInput) || Array.isArray(rawInput)) throw new GitToolError("INVALID_INPUT", "Input must be an object.");
+  if (!isRecord(rawInput) || Array.isArray(rawInput))
+    throw new GitToolError("INVALID_INPUT", "Input must be an object.");
   const allowed = new Set(["args", "cwd", "stdin", "timeout_seconds", "max_output_bytes"]);
   const unknown = Object.keys(rawInput).find((key) => !allowed.has(key));
   if (unknown !== undefined) throw new GitToolError("INVALID_INPUT", `Unknown input field: ${unknown}.`);
 
-  if (!Array.isArray(rawInput.args) || rawInput.args.length === 0 || rawInput.args.some((arg) => typeof arg !== "string")) {
+  if (
+    !Array.isArray(rawInput.args) ||
+    rawInput.args.length === 0 ||
+    rawInput.args.some((arg) => typeof arg !== "string")
+  ) {
     throw new GitToolError("INVALID_INPUT", "args must be a nonempty array of strings.");
   }
   if (rawInput.args.some((arg) => arg.includes("\0"))) {
@@ -134,22 +142,26 @@ function normalizeInput(rawInput: unknown): NormalizedGitInput {
     throw new GitToolError("INVALID_INPUT", "stdin must be a string.");
   }
   if (
-    rawInput.timeout_seconds !== undefined
-    && (
-      typeof rawInput.timeout_seconds !== "number"
-      || !Number.isFinite(rawInput.timeout_seconds)
-      || rawInput.timeout_seconds < MIN_TIMEOUT_SECONDS
-      || rawInput.timeout_seconds > MAX_TIMEOUT_SECONDS
-    )
+    rawInput.timeout_seconds !== undefined &&
+    (typeof rawInput.timeout_seconds !== "number" ||
+      !Number.isFinite(rawInput.timeout_seconds) ||
+      rawInput.timeout_seconds < MIN_TIMEOUT_SECONDS ||
+      rawInput.timeout_seconds > MAX_TIMEOUT_SECONDS)
   ) {
     throw new GitToolError("INVALID_INPUT", "timeout_seconds must be from 0.1 through 3600.");
   }
 
-  if (rawInput.max_output_bytes !== undefined && (
-    typeof rawInput.max_output_bytes !== "number" || !Number.isSafeInteger(rawInput.max_output_bytes)
-    || rawInput.max_output_bytes < MIN_PROCESS_OUTPUT_BYTES || rawInput.max_output_bytes > MAX_PROCESS_OUTPUT_BYTES
-  )) {
-    throw new GitToolError("INVALID_INPUT", `max_output_bytes must be an integer from ${MIN_PROCESS_OUTPUT_BYTES} through ${MAX_PROCESS_OUTPUT_BYTES}`);
+  if (
+    rawInput.max_output_bytes !== undefined &&
+    (typeof rawInput.max_output_bytes !== "number" ||
+      !Number.isSafeInteger(rawInput.max_output_bytes) ||
+      rawInput.max_output_bytes < MIN_PROCESS_OUTPUT_BYTES ||
+      rawInput.max_output_bytes > MAX_PROCESS_OUTPUT_BYTES)
+  ) {
+    throw new GitToolError(
+      "INVALID_INPUT",
+      `max_output_bytes must be an integer from ${MIN_PROCESS_OUTPUT_BYTES} through ${MAX_PROCESS_OUTPUT_BYTES}`,
+    );
   }
 
   return {
@@ -178,7 +190,8 @@ function gitEnvironment(baseEnvironment: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = { ...baseEnvironment };
   for (const key of Object.keys(env)) {
     const normalized = key.toUpperCase();
-    if (normalized === "GIT_ASKPASS" || normalized === "SSH_ASKPASS" || normalized === "GIT_EXTERNAL_DIFF") delete env[key];
+    if (normalized === "GIT_ASKPASS" || normalized === "SSH_ASKPASS" || normalized === "GIT_EXTERNAL_DIFF")
+      delete env[key];
   }
   env.GIT_TERMINAL_PROMPT = "0";
   env.GCM_INTERACTIVE = "Never";
@@ -246,11 +259,14 @@ async function executeGit(
   }
 }
 
-export function createAgentGitTool(options: AgentGitToolOptions = {}): ToolDefinition<typeof gitParameters, GitToolDetails> {
+export function createAgentGitTool(
+  options: AgentGitToolOptions = {},
+): ToolDefinition<typeof gitParameters, GitToolDetails> {
   return {
     name: "git",
     label: "git",
-    description: "Run Git without a TTY. Results have bounded status and stream previews; read artifacts for omitted bytes.",
+    description:
+      "Run Git without a TTY. Results have bounded status and stream previews; read artifacts for omitted bytes.",
     promptSnippet: "Run Git without a TTY",
     promptGuidelines: [
       "With git or gh, check exit_code, signal, timed_out, and capture state before use. Read artifacts before rerunning when output is omitted.",
@@ -276,15 +292,17 @@ export function createAgentGitTool(options: AgentGitToolOptions = {}): ToolDefin
       if (args.timeout_seconds !== undefined) {
         call += theme.fg("muted", ` (timeout ${safeRenderArgument(args.timeout_seconds)}s)`);
       }
-      if (args.max_output_bytes !== undefined) call += theme.fg("muted", ` (output ${safeRenderArgument(args.max_output_bytes)} bytes)`);
+      if (args.max_output_bytes !== undefined)
+        call += theme.fg("muted", ` (output ${safeRenderArgument(args.max_output_bytes)} bytes)`);
       return renderTruncatedToolCall(call, theme, context.isPartial, context.isError);
     },
     renderResult(toolResult, renderOptions, theme, context) {
       const rawText = textContent(toolResult);
-      const color = context.isError
-        || (hasUnsuccessfulProcessStatus(toolResult.details) && !gitExitIsExpected(toolResult.details, toolResult.content))
-        ? "error"
-        : "toolOutput";
+      const color =
+        context.isError ||
+        (hasUnsuccessfulProcessStatus(toolResult.details) && !gitExitIsExpected(toolResult.details, toolResult.content))
+          ? "error"
+          : "toolOutput";
       return new Text(theme.fg(color, renderPreview(rawText, renderOptions.expanded)), 0, 0);
     },
   };

@@ -4,5 +4,8 @@ import { createPiRpcBackend } from "./pi-backend.ts";
 
 /** Construct the runtime-specific backend only after the registry selects it. */
 export const createSubagentBackend: SubagentBackendFactory = (options: SubagentBackendOptions): SubagentBackend =>
-    options.cursor ? new CursorCloudBackend(options as SubagentBackendOptions & { cursor: NonNullable<SubagentBackendOptions["cursor"]> })
-        : createPiRpcBackend(options);
+  options.cursor
+    ? new CursorCloudBackend(
+        options as SubagentBackendOptions & { cursor: NonNullable<SubagentBackendOptions["cursor"]> },
+      )
+    : createPiRpcBackend(options);

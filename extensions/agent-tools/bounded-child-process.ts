@@ -1,4 +1,4 @@
-import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
+import { type ChildProcessWithoutNullStreams, spawn } from "node:child_process";
 
 export type BoundedChildStream = {
   readonly chunks: Buffer[];
@@ -80,13 +80,18 @@ export function startBoundedChildProcess(
   let cleanup: Promise<BoundedChildClose> | undefined;
   let closedStatus: BoundedChildClose | undefined;
   let closedResolve!: (status: BoundedChildClose) => void;
-  const closed = new Promise<BoundedChildClose>((resolve) => { closedResolve = resolve; });
+  const closed = new Promise<BoundedChildClose>((resolve) => {
+    closedResolve = resolve;
+  });
 
   const status = (): BoundedChildClose => ({ code, signal, failed, ...(processError ? { error: processError } : {}) });
   const requestTermination = (signalName: NodeJS.Signals = "SIGTERM") => {
     if (child.exitCode !== null || child.signalCode !== null) return;
-    try { child.kill(signalName); }
-    catch { /* The close event below is the reaping check. */ }
+    try {
+      child.kill(signalName);
+    } catch {
+      /* The close event below is the reaping check. */
+    }
   };
   const consume = (stream: BoundedChildStream, limit: number | undefined, chunk: Buffer) => {
     const before = stream.bytes;
@@ -105,7 +110,10 @@ export function startBoundedChildProcess(
 
   child.stdout.on("data", (chunk: Buffer) => consume(stdout, options.stdoutLimitBytes, chunk));
   child.stderr.on("data", (chunk: Buffer) => consume(stderr, options.stderrLimitBytes, chunk));
-  child.once("error", (error) => { failed = true; processError = error; });
+  child.once("error", (error) => {
+    failed = true;
+    processError = error;
+  });
   child.once("close", (exitCode, exitSignal) => {
     code = failed ? null : exitCode;
     signal = failed ? null : exitSignal;
@@ -138,22 +146,28 @@ export function startBoundedChildProcess(
     try {
       return await Promise.race([
         closed,
-        new Promise<undefined>((resolve) => { timer = setTimeout(() => resolve(undefined), milliseconds); }),
+        new Promise<undefined>((resolve) => {
+          timer = setTimeout(() => resolve(undefined), milliseconds);
+        }),
       ]);
-    } finally { clearTimeout(timer); }
+    } finally {
+      clearTimeout(timer);
+    }
   };
 
   const stop = (): Promise<BoundedChildClose> => {
     if (closedStatus) return Promise.resolve(closedStatus);
     cleanup ??= (async () => {
       if (child.exitCode === null && child.signalCode === null) requestTermination("SIGTERM");
-      if (!await waitForCloseWithin(cleanupTimeoutMs)) {
+      if (!(await waitForCloseWithin(cleanupTimeoutMs))) {
         if (child.exitCode === null && child.signalCode === null) {
           requestTermination("SIGKILL");
           if (await waitForCloseWithin(cleanupTimeoutMs)) return await closed;
         }
-        throw new BoundedChildCleanupError(options.cleanupFailureMessage
-          ?? "Child process close was not observed within bounded cleanup; outer process cleanup is required.");
+        throw new BoundedChildCleanupError(
+          options.cleanupFailureMessage ??
+            "Child process close was not observed within bounded cleanup; outer process cleanup is required.",
+        );
       }
       return await closed;
     })();
@@ -165,8 +179,12 @@ export function startBoundedChildProcess(
     closed,
     stdout,
     stderr,
-    get totalOutputBytes() { return totalOutputBytes; },
-    get totalOutputOverflow() { return totalOutputOverflow; },
+    get totalOutputBytes() {
+      return totalOutputBytes;
+    },
+    get totalOutputOverflow() {
+      return totalOutputOverflow;
+    },
     waitForClose,
     stop,
   };

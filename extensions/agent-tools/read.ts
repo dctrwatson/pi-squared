@@ -1,12 +1,8 @@
 import { constants } from "node:fs";
 import { open, realpath, stat } from "node:fs/promises";
 import { resolve } from "node:path";
-import type {
-  ExtensionContext,
-  ExtensionAPI,
-  ToolDefinition,
-} from "@earendil-works/pi-coding-agent";
-import { Type, type Static } from "typebox";
+import type { ExtensionAPI, ExtensionContext, ToolDefinition } from "@earendil-works/pi-coding-agent";
+import { type Static, Type } from "typebox";
 import { omitNullOptionalFields, prepareInputArguments } from "./optional-input.ts";
 import type { ToolFailureDetails, ToolSuccessDetails } from "./tool-result.ts";
 
@@ -16,18 +12,57 @@ const MAX_LINE_COUNT = 2_000;
 const MAX_LINE_PAGE_BYTES = 40_960;
 const MAX_UTF8_PAGE_BYTES = 40_960;
 const MAX_BASE64_PAGE_BYTES = 30_720;
-const READ_OPTIONAL_FIELDS = ["mode", "start_line", "max_lines", "show_line_numbers", "max_bytes", "start_byte", "encoding"];
+const READ_OPTIONAL_FIELDS = [
+  "mode",
+  "start_line",
+  "max_lines",
+  "show_line_numbers",
+  "max_bytes",
+  "start_byte",
+  "encoding",
+];
 
-const readParameters = Type.Object({
-  path: Type.String({ description: "File path" }),
-  mode: Type.Optional(Type.Union([Type.Literal("lines"), Type.Literal("bytes")], { description: "lines (default) or bytes" })),
-  start_line: Type.Optional(Type.Integer({ minimum: 1, maximum: 2_147_483_647, description: "Line mode: 1-based start, 1–2147483647 (default 1)" })),
-  max_lines: Type.Optional(Type.Integer({ minimum: 1, maximum: MAX_LINE_COUNT, description: "Line mode: 1–2000 (default 200)" })),
-  show_line_numbers: Type.Optional(Type.Boolean({ description: "Line mode: prefix 1-based line numbers (default true)" })),
-  max_bytes: Type.Optional(Type.Integer({ minimum: 1, maximum: MAX_UTF8_PAGE_BYTES, description: "Line or UTF-8 byte mode: 1–40960; Base64: 1–30720 (default 16384)" })),
-  start_byte: Type.Optional(Type.Integer({ minimum: 0, maximum: Number.MAX_SAFE_INTEGER, description: "Byte mode: 0-based start, 0–9007199254740991 (default 0)" })),
-  encoding: Type.Optional(Type.Union([Type.Literal("utf8"), Type.Literal("base64")], { description: "Byte mode: utf8 (default) or base64" })),
-}, { additionalProperties: false });
+const readParameters = Type.Object(
+  {
+    path: Type.String({ description: "File path" }),
+    mode: Type.Optional(
+      Type.Union([Type.Literal("lines"), Type.Literal("bytes")], { description: "lines (default) or bytes" }),
+    ),
+    start_line: Type.Optional(
+      Type.Integer({
+        minimum: 1,
+        maximum: 2_147_483_647,
+        description: "Line mode: 1-based start, 1–2147483647 (default 1)",
+      }),
+    ),
+    max_lines: Type.Optional(
+      Type.Integer({ minimum: 1, maximum: MAX_LINE_COUNT, description: "Line mode: 1–2000 (default 200)" }),
+    ),
+    show_line_numbers: Type.Optional(
+      Type.Boolean({ description: "Line mode: prefix 1-based line numbers (default true)" }),
+    ),
+    max_bytes: Type.Optional(
+      Type.Integer({
+        minimum: 1,
+        maximum: MAX_UTF8_PAGE_BYTES,
+        description: "Line or UTF-8 byte mode: 1–40960; Base64: 1–30720 (default 16384)",
+      }),
+    ),
+    start_byte: Type.Optional(
+      Type.Integer({
+        minimum: 0,
+        maximum: Number.MAX_SAFE_INTEGER,
+        description: "Byte mode: 0-based start, 0–9007199254740991 (default 0)",
+      }),
+    ),
+    encoding: Type.Optional(
+      Type.Union([Type.Literal("utf8"), Type.Literal("base64")], {
+        description: "Byte mode: utf8 (default) or base64",
+      }),
+    ),
+  },
+  { additionalProperties: false },
+);
 
 export type AgentReadInput = Static<typeof readParameters>;
 
@@ -106,32 +141,32 @@ export type ReadResult = ReadLinesResult | ReadBytesResult | ReadFailure;
 
 export type ReadToolDetails =
   | (ToolSuccessDetails<"read"> & {
-    mode: "lines";
-    path: string;
-    total_bytes: number;
-    total_lines: number | null;
-    start_line: number | null;
-    end_line: number | null;
-    next_start_line: number | null;
-    has_more: boolean;
-    limited_by: "none" | "lines" | "bytes" | "formatted_bytes";
-    show_line_numbers: boolean;
-    source_bytes: number;
-    formatted_bytes: number;
-  })
+      mode: "lines";
+      path: string;
+      total_bytes: number;
+      total_lines: number | null;
+      start_line: number | null;
+      end_line: number | null;
+      next_start_line: number | null;
+      has_more: boolean;
+      limited_by: "none" | "lines" | "bytes" | "formatted_bytes";
+      show_line_numbers: boolean;
+      source_bytes: number;
+      formatted_bytes: number;
+    })
   | (ToolSuccessDetails<"read"> & {
-    mode: "bytes";
-    path: string;
-    total_bytes: number;
-    encoding: ByteEncoding;
-    start_byte: number;
-    end_byte: number;
-    next_start_byte: number | null;
-    has_more: boolean;
-  })
+      mode: "bytes";
+      path: string;
+      total_bytes: number;
+      encoding: ByteEncoding;
+      start_byte: number;
+      end_byte: number;
+      next_start_byte: number | null;
+      has_more: boolean;
+    })
   | (ToolFailureDetails<"read", ReadErrorCode> & {
-    error: ReadFailure["error"];
-  });
+      error: ReadFailure["error"];
+    });
 
 export class ReadToolError extends Error {
   readonly code: ReadErrorCode;
@@ -139,13 +174,7 @@ export class ReadToolError extends Error {
   readonly line: number | undefined;
   readonly byteOffset: number | undefined;
 
-  constructor(
-    code: ReadErrorCode,
-    message: string,
-    path?: string,
-    line?: number,
-    byteOffset?: number,
-  ) {
+  constructor(code: ReadErrorCode, message: string, path?: string, line?: number, byteOffset?: number) {
     super(message);
     this.code = code;
     this.path = path;
@@ -198,13 +227,7 @@ function prepareReadArguments(rawInput: unknown): AgentReadInput {
   return prepareInputArguments(rawInput, READ_OPTIONAL_FIELDS, normalizeInput);
 }
 
-function fail(
-  code: ReadErrorCode,
-  message: string,
-  path?: string,
-  line?: number,
-  byteOffset?: number,
-): ReadFailure {
+function fail(code: ReadErrorCode, message: string, path?: string, line?: number, byteOffset?: number): ReadFailure {
   return {
     ok: false,
     error: {
@@ -217,12 +240,7 @@ function fail(
   };
 }
 
-function validateInteger(
-  value: unknown,
-  name: string,
-  minimum: number,
-  maximum: number,
-): number {
+function validateInteger(value: unknown, name: string, minimum: number, maximum: number): number {
   if (!Number.isSafeInteger(value) || (value as number) < minimum || (value as number) > maximum) {
     throw new ReadToolError("INVALID_INPUT", `${name} must be an integer from ${minimum} through ${maximum}`);
   }
@@ -275,20 +293,23 @@ function normalizeInput(rawInput: unknown): NormalizedReadInput {
     return {
       path,
       mode,
-      startLine: rawInput.start_line === undefined
-        ? 1
-        : validateInteger(rawInput.start_line, "start_line", 1, 2_147_483_647),
-      maxLines: rawInput.max_lines === undefined
-        ? 200
-        : validateInteger(rawInput.max_lines, "max_lines", 1, MAX_LINE_COUNT),
+      startLine:
+        rawInput.start_line === undefined ? 1 : validateInteger(rawInput.start_line, "start_line", 1, 2_147_483_647),
+      maxLines:
+        rawInput.max_lines === undefined ? 200 : validateInteger(rawInput.max_lines, "max_lines", 1, MAX_LINE_COUNT),
       showLineNumbers: rawInput.show_line_numbers ?? true,
-      maxBytes: rawInput.max_bytes === undefined
-        ? 16_384
-        : validateInteger(rawInput.max_bytes, "max_bytes", 1, MAX_LINE_PAGE_BYTES),
+      maxBytes:
+        rawInput.max_bytes === undefined
+          ? 16_384
+          : validateInteger(rawInput.max_bytes, "max_bytes", 1, MAX_LINE_PAGE_BYTES),
     };
   }
 
-  if (rawInput.start_line !== undefined || rawInput.max_lines !== undefined || rawInput.show_line_numbers !== undefined) {
+  if (
+    rawInput.start_line !== undefined ||
+    rawInput.max_lines !== undefined ||
+    rawInput.show_line_numbers !== undefined
+  ) {
     throw new ReadToolError(
       "INVALID_INPUT",
       "start_line, max_lines, and show_line_numbers are valid only in line mode",
@@ -303,17 +324,19 @@ function normalizeInput(rawInput: unknown): NormalizedReadInput {
   return {
     path,
     mode,
-    startByte: rawInput.start_byte === undefined
-      ? 0
-      : validateInteger(rawInput.start_byte, "start_byte", 0, Number.MAX_SAFE_INTEGER),
-    maxBytes: rawInput.max_bytes === undefined
-      ? 16_384
-      : validateInteger(
-        rawInput.max_bytes,
-        "max_bytes",
-        1,
-        encoding === "base64" ? MAX_BASE64_PAGE_BYTES : MAX_UTF8_PAGE_BYTES,
-      ),
+    startByte:
+      rawInput.start_byte === undefined
+        ? 0
+        : validateInteger(rawInput.start_byte, "start_byte", 0, Number.MAX_SAFE_INTEGER),
+    maxBytes:
+      rawInput.max_bytes === undefined
+        ? 16_384
+        : validateInteger(
+            rawInput.max_bytes,
+            "max_bytes",
+            1,
+            encoding === "base64" ? MAX_BASE64_PAGE_BYTES : MAX_UTF8_PAGE_BYTES,
+          ),
     encoding,
   };
 }
@@ -339,7 +362,9 @@ function mapFilesystemError(error: unknown, path: string, operation: string): Re
 const decoderOptions = { fatal: true, ignoreBOM: true } as const;
 
 function isAbortError(error: unknown): boolean {
-  return error instanceof Error && ((error as NodeJS.ErrnoException).code === "ABORT_ERR" || error.name === "AbortError");
+  return (
+    error instanceof Error && ((error as NodeJS.ErrnoException).code === "ABORT_ERR" || error.name === "AbortError")
+  );
 }
 
 function checkCancelled(signal: AbortSignal | undefined): void {
@@ -471,7 +496,13 @@ async function scanLinePage(
 
   scan: while (position < file.totalBytes) {
     const count = await readPositioned(
-      file.handle, scratch, 0, Math.min(SCAN_BLOCK_BYTES, file.totalBytes - position), position, signal, file.path,
+      file.handle,
+      scratch,
+      0,
+      Math.min(SCAN_BLOCK_BYTES, file.totalBytes - position),
+      position,
+      signal,
+      file.path,
     );
     let cursor = 0;
     while (cursor < count) {
@@ -490,7 +521,11 @@ async function scanLinePage(
         if (retained > input.maxBytes) {
           if (spans.length === 0) {
             throw new ReadToolError(
-              "LINE_TOO_LONG", "The first requested line exceeds max_bytes", file.path, line, lineStart,
+              "LINE_TOO_LONG",
+              "The first requested line exceeds max_bytes",
+              file.path,
+              line,
+              lineStart,
             );
           }
           limitedBy = "bytes";
@@ -540,12 +575,7 @@ function contentWithFooter(content: string, footer: string): string {
   return content.endsWith("\n") ? `${content}\n${footer}` : `${content}\n\n${footer}`;
 }
 
-function renderLineSpans(
-  bytes: Buffer,
-  spans: LineSpan[],
-  startLine: number,
-  showLineNumbers: boolean,
-): string {
+function renderLineSpans(bytes: Buffer, spans: LineSpan[], startLine: number, showLineNumbers: boolean): string {
   if (spans.length === 0) return "";
   if (!showLineNumbers) {
     return new TextDecoder("utf-8", decoderOptions).decode(
@@ -554,11 +584,13 @@ function renderLineSpans(
   }
   const endLine = startLine + spans.length - 1;
   const width = String(endLine).length;
-  return spans.map((span, index) => {
-    const lineNumber = String(startLine + index).padStart(width, " ");
-    const source = new TextDecoder("utf-8", decoderOptions).decode(bytes.subarray(span.start, span.end));
-    return `${lineNumber} │ ${source}`;
-  }).join("");
+  return spans
+    .map((span, index) => {
+      const lineNumber = String(startLine + index).padStart(width, " ");
+      const source = new TextDecoder("utf-8", decoderOptions).decode(bytes.subarray(span.start, span.end));
+      return `${lineNumber} │ ${source}`;
+    })
+    .join("");
 }
 
 async function buildLineResult(
@@ -570,9 +602,17 @@ async function buildLineResult(
   const file = { path: pagedFile.path, total_bytes: pagedFile.totalBytes, total_lines: page.totalLines };
   if (page.spans.length === 0) {
     return {
-      ok: true, mode: "lines", file, content: "", start_line: null, end_line: null,
-      has_more: false, next_start_line: null, limited_by: "none",
-      show_line_numbers: input.showLineNumbers, source_bytes: 0,
+      ok: true,
+      mode: "lines",
+      file,
+      content: "",
+      start_line: null,
+      end_line: null,
+      has_more: false,
+      next_start_line: null,
+      limited_by: "none",
+      show_line_numbers: input.showLineNumbers,
+      source_bytes: 0,
       formatted_bytes: Buffer.byteLength(lineFooter(null, null, false)),
     };
   }
@@ -607,10 +647,17 @@ async function buildLineResult(
   const endLine = input.startLine + emittedCount - 1;
   const hasMore = page.startByte + sourceBytes < pagedFile.totalBytes;
   return {
-    ok: true, mode: "lines", file, content, start_line: input.startLine, end_line: endLine,
-    has_more: hasMore, next_start_line: hasMore ? endLine + 1 : null,
+    ok: true,
+    mode: "lines",
+    file,
+    content,
+    start_line: input.startLine,
+    end_line: endLine,
+    has_more: hasMore,
+    next_start_line: hasMore ? endLine + 1 : null,
     limited_by: !hasMore ? "none" : emittedCount < page.spans.length ? "formatted_bytes" : page.limitedBy,
-    show_line_numbers: input.showLineNumbers, source_bytes: sourceBytes,
+    show_line_numbers: input.showLineNumbers,
+    source_bytes: sourceBytes,
     formatted_bytes: Buffer.byteLength(contentWithFooter(content, lineFooter(input.startLine, endLine, hasMore))),
   };
 }
@@ -643,8 +690,15 @@ export interface BytePage {
 }
 
 function utf8Width(lead: number): number {
-  return lead <= 0x7f ? 1 : lead >= 0xc2 && lead <= 0xdf ? 2
-    : lead >= 0xe0 && lead <= 0xef ? 3 : lead >= 0xf0 && lead <= 0xf4 ? 4 : 0;
+  return lead <= 0x7f
+    ? 1
+    : lead >= 0xc2 && lead <= 0xdf
+      ? 2
+      : lead >= 0xe0 && lead <= 0xef
+        ? 3
+        : lead >= 0xf0 && lead <= 0xf4
+          ? 4
+          : 0;
 }
 
 function bytePageRange(options: BytePageOptions): { startByte: number; length: number } {
@@ -653,8 +707,12 @@ function bytePageRange(options: BytePageOptions): { startByte: number; length: n
   if (options.encoding !== "utf8" && options.encoding !== "base64") {
     throw new ReadToolError("INVALID_INPUT", "encoding must be utf8 or base64");
   }
-  validateInteger(options.maxBytes, "maxBytes", 1,
-    options.encoding === "base64" ? MAX_BASE64_PAGE_BYTES : MAX_UTF8_PAGE_BYTES);
+  validateInteger(
+    options.maxBytes,
+    "maxBytes",
+    1,
+    options.encoding === "base64" ? MAX_BASE64_PAGE_BYTES : MAX_UTF8_PAGE_BYTES,
+  );
   const startByte = Math.min(options.startByte, options.totalBytes);
   const length = Math.min(options.maxBytes + (options.encoding === "utf8" ? 3 : 0), options.totalBytes - startByte);
   return { startByte, length };
@@ -694,17 +752,27 @@ export function decodeBytePage(bytes: Buffer, options: BytePageOptions): BytePag
       }
     }
     if (selected === 0 && budget > 0 && !withheld) {
-      throw new ReadToolError("BYTE_PAGE_TOO_SMALL", "max_bytes cannot contain the next UTF-8 code point", options.path);
+      throw new ReadToolError(
+        "BYTE_PAGE_TOO_SMALL",
+        "max_bytes cannot contain the next UTF-8 code point",
+        options.path,
+      );
     }
   }
   const endByte = startByte + selected;
   const hasMore = endByte < options.totalBytes;
-  const content = options.encoding === "base64" ? bytes.subarray(0, selected).toString("base64")
-    : decodeUtf8(bytes.subarray(0, selected), options.path);
+  const content =
+    options.encoding === "base64"
+      ? bytes.subarray(0, selected).toString("base64")
+      : decodeUtf8(bytes.subarray(0, selected), options.path);
   checkCancelled(options.signal);
   return {
-    encoding: options.encoding, content,
-    start_byte: startByte, end_byte: endByte, has_more: hasMore, next_start_byte: hasMore ? endByte : null,
+    encoding: options.encoding,
+    content,
+    start_byte: startByte,
+    end_byte: endByte,
+    has_more: hasMore,
+    next_start_byte: hasMore ? endByte : null,
     ...(options.includeBytes ? { bytes: bytes.subarray(0, selected) } : {}),
   };
 }
@@ -717,7 +785,13 @@ export async function readBytePage(reader: PositionedReader, options: BytePageOp
   let offset = 0;
   while (offset < length) {
     offset += await readPositioned(
-      reader, bytes, offset, length - offset, startByte + offset, options.signal, options.path,
+      reader,
+      bytes,
+      offset,
+      length - offset,
+      startByte + offset,
+      options.signal,
+      options.path,
     );
   }
   return decodeBytePage(bytes, options);
@@ -749,8 +823,12 @@ async function executeRead(
         result = await buildLineResult(input as LineInput, file, signal);
       } else {
         const page = await readBytePage(file.handle, {
-          totalBytes: file.totalBytes, startByte: input.startByte!, maxBytes: input.maxBytes,
-          encoding: input.encoding!, path: file.path, signal,
+          totalBytes: file.totalBytes,
+          startByte: input.startByte!,
+          maxBytes: input.maxBytes,
+          encoding: input.encoding!,
+          path: file.path,
+          signal,
         });
         result = { ok: true, mode: "bytes", file: { path: file.path, total_bytes: file.totalBytes }, ...page };
       }
@@ -768,7 +846,7 @@ async function executeRead(
 }
 
 function singleLineReadMessage(message: string): string {
-  return message.replace(/[\u0000-\u001f\u007f-\u009f\[\]]/g, (character) => {
+  return message.replace(/[\u0000-\u001f\u007f-\u009f[\]]/g, (character) => {
     if (character === "\n") return "\\n";
     if (character === "\r") return "\\r";
     if (character === "\t") return "\\t";
@@ -781,15 +859,17 @@ function singleLineReadMessage(message: string): string {
 
 function formatReadResult(result: ReadResult): string {
   if (!result.ok) {
-    const suffix = result.error.code === "LINE_TOO_LONG"
-      ? `; line=${result.error.line}; byte_offset=${result.error.byte_offset}`
-      : "";
+    const suffix =
+      result.error.code === "LINE_TOO_LONG"
+        ? `; line=${result.error.line}; byte_offset=${result.error.byte_offset}`
+        : "";
     return `[read error: ${result.error.code}; ${singleLineReadMessage(result.error.message)}${suffix}]`;
   }
 
-  const footer = result.mode === "lines"
-    ? lineFooter(result.start_line, result.end_line, result.has_more)
-    : byteFooter(result.start_byte, result.end_byte, result.has_more);
+  const footer =
+    result.mode === "lines"
+      ? lineFooter(result.start_line, result.end_line, result.has_more)
+      : byteFooter(result.start_byte, result.end_byte, result.has_more);
   return contentWithFooter(result.content, footer);
 }
 
@@ -834,11 +914,14 @@ function boundResult(result: ReadResult): { result: ReadResult; text: string } {
   return { result: failure, text: formatReadResult(failure) };
 }
 
-export function createAgentReadTool(options: AgentReadToolOptions = {}): ToolDefinition<typeof readParameters, ReadToolDetails> {
+export function createAgentReadTool(
+  options: AgentReadToolOptions = {},
+): ToolDefinition<typeof readParameters, ReadToolDetails> {
   return {
     name: "read",
     label: "read",
-    description: "Read a regular file as bounded line or byte pages. Line ranges are inclusive; byte ranges are zero-based and half-open. Line pages include line numbers by default. Large lines require byte mode.",
+    description:
+      "Read a regular file as bounded line or byte pages. Line ranges are inclusive; byte ranges are zero-based and half-open. Line pages include line numbers by default. Large lines require byte mode.",
     promptSnippet: "Read file contents with bounded line or byte paging",
     promptGuidelines: [
       "Use read for file examination or paging. Line numbers are on by default; set show_line_numbers=false for raw source. Do not use nl, cat -n, or sed only to number or page files.",

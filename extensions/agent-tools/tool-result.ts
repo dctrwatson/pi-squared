@@ -15,13 +15,15 @@ export interface ToolFailureDetails<ToolName extends string, ErrorCode extends s
 
 /** Test whether details contain a recoverable tool failure. */
 export function isToolFailureDetails(details: unknown): details is ToolFailureDetails<string> {
-  return typeof details === "object"
-    && details !== null
-    && "ok" in details
-    && details.ok === false
-    && "tool" in details
-    && typeof details.tool === "string"
-    && "error" in details
-    && typeof details.error === "object"
-    && details.error !== null;
+  return (
+    typeof details === "object" &&
+    details !== null &&
+    "ok" in details &&
+    details.ok === false &&
+    "tool" in details &&
+    typeof details.tool === "string" &&
+    "error" in details &&
+    typeof details.error === "object" &&
+    details.error !== null
+  );
 }

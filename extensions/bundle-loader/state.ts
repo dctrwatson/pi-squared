@@ -18,7 +18,8 @@ const STATE_KEY = Symbol.for("pi-squared.bundle-loader.v1");
 /** Store selection in this process only. Do not use session entries or settings. */
 export function getBundleState(): BundleState {
   const runtime = globalThis as typeof globalThis & { [STATE_KEY]?: BundleState };
-  return runtime[STATE_KEY] ??= { selections: new Map(), activeTools: [] };
+  runtime[STATE_KEY] ??= { selections: new Map(), activeTools: [] };
+  return runtime[STATE_KEY];
 }
 
 export function startSession(state: BundleState, identity: string, reason: SessionStartEvent["reason"]): void {

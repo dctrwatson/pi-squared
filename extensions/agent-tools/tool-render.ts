@@ -35,17 +35,8 @@ function renderDirectArgument(value: unknown): string {
 }
 
 /** Render one tool call with an ellipsis that keeps the row background. */
-export function renderTruncatedToolCall(
-  text: string,
-  theme: Theme,
-  isPartial: boolean,
-  isError: boolean,
-): Component {
-  const background = isPartial
-    ? "toolPendingBg"
-    : isError
-      ? "toolErrorBg"
-      : "toolSuccessBg";
+export function renderTruncatedToolCall(text: string, theme: Theme, isPartial: boolean, isError: boolean): Component {
+  const background = isPartial ? "toolPendingBg" : isError ? "toolErrorBg" : "toolSuccessBg";
   const ellipsis = theme.bg(background, "...");
 
   return {
@@ -96,9 +87,10 @@ export function renderPreview(content: string, expanded: boolean): string {
 
 export function textContent(result: { content: readonly unknown[] }): string {
   return result.content
-    .filter((item): item is { type: "text"; text: string } => (
-      isRecord(item) && item.type === "text" && typeof item.text === "string"
-    ))
+    .filter(
+      (item): item is { type: "text"; text: string } =>
+        isRecord(item) && item.type === "text" && typeof item.text === "string",
+    )
     .map((item) => item.text)
     .join("\n");
 }

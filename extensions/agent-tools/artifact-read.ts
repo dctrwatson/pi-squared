@@ -1,11 +1,11 @@
 import { constants } from "node:fs";
 import { open, stat } from "node:fs/promises";
 import { resolve } from "node:path";
-import type { ExtensionContext, ToolDefinition } from "@earendil-works/pi-coding-agent";
 import type { JsonValue } from "@earendil-works/pi-ai";
-import { Type, type Static } from "typebox";
+import type { ExtensionContext, ToolDefinition } from "@earendil-works/pi-coding-agent";
+import { type Static, Type } from "typebox";
 import { omitNullOptionalFields, prepareInputArguments } from "./optional-input.ts";
-import { ReadToolError, readBytePage, type ByteEncoding, type ReadFileHandle } from "./read.ts";
+import { type ByteEncoding, type ReadFileHandle, ReadToolError, readBytePage } from "./read.ts";
 
 const MAX_SOURCE_BYTES = 64 * 1024 * 1024;
 const MAX_JSON_PROJECTION_BYTES = 8 * 1024 * 1024;
@@ -20,84 +20,176 @@ const MAX_RESOLUTION_ERROR_MESSAGE_BYTES = 512;
 const MAX_READ_BYTES = 65_536;
 const ARTIFACT_ID_PATTERN = "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$";
 const OPTIONAL_FIELDS = [
-  "stream", "mode", "start_byte", "max_bytes", "encoding", "array_pointer", "object_pointer", "fields", "offset", "limit", "json_start_byte",
+  "stream",
+  "mode",
+  "start_byte",
+  "max_bytes",
+  "encoding",
+  "array_pointer",
+  "object_pointer",
+  "fields",
+  "offset",
+  "limit",
+  "json_start_byte",
 ];
 
-const parameters = Type.Object({
-  artifact_id: Type.String({ pattern: ARTIFACT_ID_PATTERN, description: "UUID of an artifact granted by the host resolver" }),
-  stream: Type.Optional(Type.Union([Type.Literal("stdout"), Type.Literal("stderr")], { description: "Artifact stream (default stdout)" })),
-  mode: Type.Optional(Type.Union([Type.Literal("bytes"), Type.Literal("json")], { description: "bytes (default) or json" })),
-  start_byte: Type.Optional(Type.Integer({ minimum: 0, maximum: Number.MAX_SAFE_INTEGER, description: "Bytes route: zero-based byte offset (default 0)" })),
-  max_bytes: Type.Optional(Type.Integer({ minimum: 1, maximum: MAX_PAGE_BYTES, description: "Bytes route: 1–40960 UTF-8 bytes or 1–30720 Base64 bytes; JSON route: encoded projected page or object bytes (runtime minimum 2)" })),
-  encoding: Type.Optional(Type.Union([Type.Literal("utf8"), Type.Literal("base64")], { description: "Bytes route: utf8 (default) or base64" })),
-  array_pointer: Type.Optional(Type.String({ maxLength: 4096, description: "JSON array projection: RFC 6901 pointer to the array (default root)" })),
-  object_pointer: Type.Optional(Type.String({ maxLength: 4096, description: "JSON object projection: RFC 6901 pointer to one object; use '' for the root; mutually exclusive with array_pointer" })),
-  fields: Type.Optional(Type.Record(
-    Type.String({ minLength: 1, maxLength: 128 }),
-    Type.String({ maxLength: 4096 }),
-    { maxProperties: 64, description: "JSON route: output aliases mapped to RFC 6901 pointers relative to each selected array item or object" },
-  )),
-  offset: Type.Optional(Type.Integer({ minimum: 0, maximum: Number.MAX_SAFE_INTEGER, description: "JSON array route: zero-based projected row offset (default 0)" })),
-  limit: Type.Optional(Type.Integer({ minimum: 1, maximum: MAX_JSON_PAGE_ITEMS, description: "JSON array route: rows per page (1–1000, default 100)" })),
-  json_start_byte: Type.Optional(Type.Integer({ minimum: 0, maximum: Number.MAX_SAFE_INTEGER, description: "JSON route: explicit byte offset where the JSON document starts (default 0)" })),
-}, { additionalProperties: false });
+const parameters = Type.Object(
+  {
+    artifact_id: Type.String({
+      pattern: ARTIFACT_ID_PATTERN,
+      description: "UUID of an artifact granted by the host resolver",
+    }),
+    stream: Type.Optional(
+      Type.Union([Type.Literal("stdout"), Type.Literal("stderr")], { description: "Artifact stream (default stdout)" }),
+    ),
+    mode: Type.Optional(
+      Type.Union([Type.Literal("bytes"), Type.Literal("json")], { description: "bytes (default) or json" }),
+    ),
+    start_byte: Type.Optional(
+      Type.Integer({
+        minimum: 0,
+        maximum: Number.MAX_SAFE_INTEGER,
+        description: "Bytes route: zero-based byte offset (default 0)",
+      }),
+    ),
+    max_bytes: Type.Optional(
+      Type.Integer({
+        minimum: 1,
+        maximum: MAX_PAGE_BYTES,
+        description:
+          "Bytes route: 1–40960 UTF-8 bytes or 1–30720 Base64 bytes; JSON route: encoded projected page or object bytes (runtime minimum 2)",
+      }),
+    ),
+    encoding: Type.Optional(
+      Type.Union([Type.Literal("utf8"), Type.Literal("base64")], {
+        description: "Bytes route: utf8 (default) or base64",
+      }),
+    ),
+    array_pointer: Type.Optional(
+      Type.String({
+        maxLength: 4096,
+        description: "JSON array projection: RFC 6901 pointer to the array (default root)",
+      }),
+    ),
+    object_pointer: Type.Optional(
+      Type.String({
+        maxLength: 4096,
+        description:
+          "JSON object projection: RFC 6901 pointer to one object; use '' for the root; mutually exclusive with array_pointer",
+      }),
+    ),
+    fields: Type.Optional(
+      Type.Record(Type.String({ minLength: 1, maxLength: 128 }), Type.String({ maxLength: 4096 }), {
+        maxProperties: 64,
+        description:
+          "JSON route: output aliases mapped to RFC 6901 pointers relative to each selected array item or object",
+      }),
+    ),
+    offset: Type.Optional(
+      Type.Integer({
+        minimum: 0,
+        maximum: Number.MAX_SAFE_INTEGER,
+        description: "JSON array route: zero-based projected row offset (default 0)",
+      }),
+    ),
+    limit: Type.Optional(
+      Type.Integer({
+        minimum: 1,
+        maximum: MAX_JSON_PAGE_ITEMS,
+        description: "JSON array route: rows per page (1–1000, default 100)",
+      }),
+    ),
+    json_start_byte: Type.Optional(
+      Type.Integer({
+        minimum: 0,
+        maximum: Number.MAX_SAFE_INTEGER,
+        description: "JSON route: explicit byte offset where the JSON document starts (default 0)",
+      }),
+    ),
+  },
+  { additionalProperties: false },
+);
 
-const errorSchema = Type.Object({
-  code: Type.String(),
-  message: Type.String(),
-  route: Type.Union([Type.Literal("bytes"), Type.Literal("json"), Type.Literal("input")]),
-}, { additionalProperties: false });
-const bytesPageSchema = Type.Object({
-  encoding: Type.Union([Type.Literal("utf8"), Type.Literal("base64")]),
-  total_bytes: Type.Integer({ minimum: 0 }),
-  start_byte: Type.Integer({ minimum: 0 }),
-  end_byte: Type.Integer({ minimum: 0 }),
-  next_start_byte: Type.Union([Type.Integer({ minimum: 0 }), Type.Null()]),
-  has_more: Type.Boolean(),
-}, { additionalProperties: false });
-const jsonArrayPageSchema = Type.Object({
-  offset: Type.Integer({ minimum: 0 }),
-  next_offset: Type.Union([Type.Integer({ minimum: 0 }), Type.Null()]),
-  has_more: Type.Boolean(),
-  total_items: Type.Integer({ minimum: 0 }),
-  source_bytes: Type.Integer({ minimum: 0 }),
-  json_start_byte: Type.Integer({ minimum: 0 }),
-}, { additionalProperties: false });
-const jsonObjectPageSchema = Type.Object({
-  source_bytes: Type.Integer({ minimum: 0 }),
-  json_start_byte: Type.Integer({ minimum: 0 }),
-  requested_fields: Type.Integer({ minimum: 1, maximum: 64 }),
-  returned_fields: Type.Integer({ minimum: 0, maximum: 64 }),
-  missing_fields: Type.Integer({ minimum: 0, maximum: 64 }),
-  projection_complete: Type.Boolean(),
-}, { additionalProperties: false });
+const errorSchema = Type.Object(
+  {
+    code: Type.String(),
+    message: Type.String(),
+    route: Type.Union([Type.Literal("bytes"), Type.Literal("json"), Type.Literal("input")]),
+  },
+  { additionalProperties: false },
+);
+const bytesPageSchema = Type.Object(
+  {
+    encoding: Type.Union([Type.Literal("utf8"), Type.Literal("base64")]),
+    total_bytes: Type.Integer({ minimum: 0 }),
+    start_byte: Type.Integer({ minimum: 0 }),
+    end_byte: Type.Integer({ minimum: 0 }),
+    next_start_byte: Type.Union([Type.Integer({ minimum: 0 }), Type.Null()]),
+    has_more: Type.Boolean(),
+  },
+  { additionalProperties: false },
+);
+const jsonArrayPageSchema = Type.Object(
+  {
+    offset: Type.Integer({ minimum: 0 }),
+    next_offset: Type.Union([Type.Integer({ minimum: 0 }), Type.Null()]),
+    has_more: Type.Boolean(),
+    total_items: Type.Integer({ minimum: 0 }),
+    source_bytes: Type.Integer({ minimum: 0 }),
+    json_start_byte: Type.Integer({ minimum: 0 }),
+  },
+  { additionalProperties: false },
+);
+const jsonObjectPageSchema = Type.Object(
+  {
+    source_bytes: Type.Integer({ minimum: 0 }),
+    json_start_byte: Type.Integer({ minimum: 0 }),
+    requested_fields: Type.Integer({ minimum: 1, maximum: 64 }),
+    returned_fields: Type.Integer({ minimum: 0, maximum: 64 }),
+    missing_fields: Type.Integer({ minimum: 0, maximum: 64 }),
+    projection_complete: Type.Boolean(),
+  },
+  { additionalProperties: false },
+);
 const outputSchema = Type.Union([
-  Type.Object({
-    ok: Type.Literal(true),
-    tool: Type.Literal("artifact_read"),
-    data: Type.String(),
-    page: bytesPageSchema,
-    provenance: Type.Record(Type.String(), Type.Any()),
-  }, { additionalProperties: false }),
-  Type.Object({
-    ok: Type.Literal(true),
-    tool: Type.Literal("artifact_read"),
-    data: Type.Array(Type.Record(Type.String(), Type.Any())),
-    page: jsonArrayPageSchema,
-    provenance: Type.Record(Type.String(), Type.Any()),
-  }, { additionalProperties: false }),
-  Type.Object({
-    ok: Type.Literal(true),
-    tool: Type.Literal("artifact_read"),
-    data: Type.Record(Type.String(), Type.Any()),
-    page: jsonObjectPageSchema,
-    provenance: Type.Record(Type.String(), Type.Any()),
-  }, { additionalProperties: false }),
-  Type.Object({
-    ok: Type.Literal(false),
-    tool: Type.Literal("artifact_read"),
-    error: errorSchema,
-  }, { additionalProperties: false }),
+  Type.Object(
+    {
+      ok: Type.Literal(true),
+      tool: Type.Literal("artifact_read"),
+      data: Type.String(),
+      page: bytesPageSchema,
+      provenance: Type.Record(Type.String(), Type.Any()),
+    },
+    { additionalProperties: false },
+  ),
+  Type.Object(
+    {
+      ok: Type.Literal(true),
+      tool: Type.Literal("artifact_read"),
+      data: Type.Array(Type.Record(Type.String(), Type.Any())),
+      page: jsonArrayPageSchema,
+      provenance: Type.Record(Type.String(), Type.Any()),
+    },
+    { additionalProperties: false },
+  ),
+  Type.Object(
+    {
+      ok: Type.Literal(true),
+      tool: Type.Literal("artifact_read"),
+      data: Type.Record(Type.String(), Type.Any()),
+      page: jsonObjectPageSchema,
+      provenance: Type.Record(Type.String(), Type.Any()),
+    },
+    { additionalProperties: false },
+  ),
+  Type.Object(
+    {
+      ok: Type.Literal(false),
+      tool: Type.Literal("artifact_read"),
+      error: errorSchema,
+    },
+    { additionalProperties: false },
+  ),
 ]);
 
 export type ArtifactReadInput = Static<typeof parameters>;
@@ -202,8 +294,20 @@ export type ArtifactJsonPage = ArtifactJsonArrayPage | ArtifactJsonObjectPage;
 
 export type ArtifactReadSuccess =
   | { ok: true; tool: "artifact_read"; data: string; page: ArtifactBytesPage; provenance: ArtifactProvenance }
-  | { ok: true; tool: "artifact_read"; data: Record<string, unknown>[]; page: ArtifactJsonArrayPage; provenance: ArtifactProvenance }
-  | { ok: true; tool: "artifact_read"; data: Record<string, unknown>; page: ArtifactJsonObjectPage; provenance: ArtifactProvenance };
+  | {
+      ok: true;
+      tool: "artifact_read";
+      data: Record<string, unknown>[];
+      page: ArtifactJsonArrayPage;
+      provenance: ArtifactProvenance;
+    }
+  | {
+      ok: true;
+      tool: "artifact_read";
+      data: Record<string, unknown>;
+      page: ArtifactJsonObjectPage;
+      provenance: ArtifactProvenance;
+    };
 
 export interface ArtifactReadFailure {
   ok: false;
@@ -256,10 +360,11 @@ interface CachedProjectionBase {
   weight: number;
 }
 
-type CachedProjection = CachedProjectionBase & (
-  | { kind: "array"; rows: string[]; totalItems: number }
-  | { kind: "object"; object: string; requestedFields: number; returnedFields: number }
-);
+type CachedProjection = CachedProjectionBase &
+  (
+    | { kind: "array"; rows: string[]; totalItems: number }
+    | { kind: "object"; object: string; requestedFields: number; returnedFields: number }
+  );
 
 const decoderOptions = { fatal: true, ignoreBOM: true } as const;
 
@@ -278,9 +383,19 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-function validateInteger(value: unknown, name: string, minimum: number, maximum: number, route: ArtifactReadRoute): number {
+function validateInteger(
+  value: unknown,
+  name: string,
+  minimum: number,
+  maximum: number,
+  route: ArtifactReadRoute,
+): number {
   if (!Number.isSafeInteger(value) || (value as number) < minimum || (value as number) > maximum) {
-    throw new ArtifactReadError("INVALID_INPUT", `${name} must be an integer from ${minimum} through ${maximum} on the ${route} route`, route);
+    throw new ArtifactReadError(
+      "INVALID_INPUT",
+      `${name} must be an integer from ${minimum} through ${maximum} on the ${route} route`,
+      route,
+    );
   }
   return value as number;
 }
@@ -306,7 +421,9 @@ function normalizeInput(rawInput: unknown): NormalizedInput {
   }
 
   if (mode === "bytes") {
-    const jsonField = ["array_pointer", "object_pointer", "fields", "offset", "limit", "json_start_byte"].find((field) => rawInput[field] !== undefined);
+    const jsonField = ["array_pointer", "object_pointer", "fields", "offset", "limit", "json_start_byte"].find(
+      (field) => rawInput[field] !== undefined,
+    );
     if (jsonField !== undefined) {
       throw new ArtifactReadError("INVALID_INPUT", `${jsonField} is valid only on the json route`, "json");
     }
@@ -318,10 +435,20 @@ function normalizeInput(rawInput: unknown): NormalizedInput {
       artifactId: rawInput.artifact_id,
       stream,
       mode,
-      startByte: rawInput.start_byte === undefined ? 0 : validateInteger(rawInput.start_byte, "start_byte", 0, Number.MAX_SAFE_INTEGER, "bytes"),
-      maxBytes: rawInput.max_bytes === undefined ? 16_384 : validateInteger(
-        rawInput.max_bytes, "max_bytes", 1, encoding === "base64" ? MAX_BASE64_PAGE_BYTES : MAX_PAGE_BYTES, "bytes",
-      ),
+      startByte:
+        rawInput.start_byte === undefined
+          ? 0
+          : validateInteger(rawInput.start_byte, "start_byte", 0, Number.MAX_SAFE_INTEGER, "bytes"),
+      maxBytes:
+        rawInput.max_bytes === undefined
+          ? 16_384
+          : validateInteger(
+              rawInput.max_bytes,
+              "max_bytes",
+              1,
+              encoding === "base64" ? MAX_BASE64_PAGE_BYTES : MAX_PAGE_BYTES,
+              "bytes",
+            ),
       encoding,
     };
   }
@@ -334,22 +461,38 @@ function normalizeInput(rawInput: unknown): NormalizedInput {
     throw new ArtifactReadError("INVALID_INPUT", "array_pointer must be a string on the json route", "json");
   }
   if (typeof rawInput.array_pointer === "string" && rawInput.array_pointer.length > 4096) {
-    throw new ArtifactReadError("INVALID_INPUT", "array_pointer must not exceed 4096 characters on the json route", "json");
+    throw new ArtifactReadError(
+      "INVALID_INPUT",
+      "array_pointer must not exceed 4096 characters on the json route",
+      "json",
+    );
   }
   if (typeof rawInput.object_pointer !== "undefined" && typeof rawInput.object_pointer !== "string") {
     throw new ArtifactReadError("INVALID_INPUT", "object_pointer must be a string on the json route", "json");
   }
   if (typeof rawInput.object_pointer === "string" && rawInput.object_pointer.length > 4096) {
-    throw new ArtifactReadError("INVALID_INPUT", "object_pointer must not exceed 4096 characters on the json route", "json");
+    throw new ArtifactReadError(
+      "INVALID_INPUT",
+      "object_pointer must not exceed 4096 characters on the json route",
+      "json",
+    );
   }
   if (rawInput.object_pointer !== undefined && rawInput.array_pointer !== undefined) {
-    throw new ArtifactReadError("INVALID_INPUT", "object_pointer and array_pointer are mutually exclusive on the json route", "json");
+    throw new ArtifactReadError(
+      "INVALID_INPUT",
+      "object_pointer and array_pointer are mutually exclusive on the json route",
+      "json",
+    );
   }
   if (rawInput.object_pointer !== undefined && (rawInput.offset !== undefined || rawInput.limit !== undefined)) {
     throw new ArtifactReadError("INVALID_INPUT", "offset and limit are valid only for JSON array projections", "json");
   }
   if (!isRecord(rawInput.fields)) {
-    throw new ArtifactReadError("INVALID_INPUT", "fields must be a record of aliases to RFC 6901 pointers on the json route", "json");
+    throw new ArtifactReadError(
+      "INVALID_INPUT",
+      "fields must be a record of aliases to RFC 6901 pointers on the json route",
+      "json",
+    );
   }
   const rawFieldEntries = Object.entries(rawInput.fields);
   if (rawFieldEntries.length === 0 || rawFieldEntries.length > 64) {
@@ -358,20 +501,30 @@ function normalizeInput(rawInput: unknown): NormalizedInput {
   const fieldEntries: Array<[string, string]> = [];
   for (const [alias, pointer] of rawFieldEntries) {
     if (alias.length === 0 || alias.length > 128) {
-      throw new ArtifactReadError("INVALID_INPUT", "field aliases must contain 1 through 128 characters on the json route", "json");
+      throw new ArtifactReadError(
+        "INVALID_INPUT",
+        "field aliases must contain 1 through 128 characters on the json route",
+        "json",
+      );
     }
     if (typeof pointer !== "string" || pointer.length > 4096) {
-      throw new ArtifactReadError("INVALID_INPUT", `fields[${JSON.stringify(alias)}] must be a pointer string on the json route`, "json");
+      throw new ArtifactReadError(
+        "INVALID_INPUT",
+        `fields[${JSON.stringify(alias)}] must be a pointer string on the json route`,
+        "json",
+      );
     }
     parsePointer(pointer, "json");
     fieldEntries.push([alias, pointer]);
   }
   const objectPointer = typeof rawInput.object_pointer === "string" ? rawInput.object_pointer : undefined;
-  const arrayPointer = objectPointer === undefined
-    ? rawInput.array_pointer === undefined ? "" : rawInput.array_pointer
-    : undefined;
+  const arrayPointer =
+    objectPointer === undefined ? (rawInput.array_pointer === undefined ? "" : rawInput.array_pointer) : undefined;
   parsePointer(objectPointer ?? arrayPointer!, "json");
-  const maxBytes = rawInput.max_bytes === undefined ? 16_384 : validateInteger(rawInput.max_bytes, "max_bytes", 2, MAX_PAGE_BYTES, "json");
+  const maxBytes =
+    rawInput.max_bytes === undefined
+      ? 16_384
+      : validateInteger(rawInput.max_bytes, "max_bytes", 2, MAX_PAGE_BYTES, "json");
   return {
     artifactId: rawInput.artifact_id,
     stream,
@@ -380,11 +533,16 @@ function normalizeInput(rawInput: unknown): NormalizedInput {
     ...(arrayPointer === undefined ? {} : { arrayPointer }),
     ...(objectPointer === undefined ? {} : { objectPointer }),
     fields: fieldEntries,
-    offset: rawInput.offset === undefined ? 0 : validateInteger(rawInput.offset, "offset", 0, Number.MAX_SAFE_INTEGER, "json"),
-    limit: rawInput.limit === undefined ? 100 : validateInteger(rawInput.limit, "limit", 1, MAX_JSON_PAGE_ITEMS, "json"),
-    jsonStartByte: rawInput.json_start_byte === undefined
-      ? 0
-      : validateInteger(rawInput.json_start_byte, "json_start_byte", 0, Number.MAX_SAFE_INTEGER, "json"),
+    offset:
+      rawInput.offset === undefined
+        ? 0
+        : validateInteger(rawInput.offset, "offset", 0, Number.MAX_SAFE_INTEGER, "json"),
+    limit:
+      rawInput.limit === undefined ? 100 : validateInteger(rawInput.limit, "limit", 1, MAX_JSON_PAGE_ITEMS, "json"),
+    jsonStartByte:
+      rawInput.json_start_byte === undefined
+        ? 0
+        : validateInteger(rawInput.json_start_byte, "json_start_byte", 0, Number.MAX_SAFE_INTEGER, "json"),
   };
 }
 
@@ -395,14 +553,25 @@ function prepareArguments(rawInput: unknown): ArtifactReadInput {
 function parsePointer(pointer: string, route: ArtifactReadRoute): string[] {
   if (pointer === "") return [];
   if (!pointer.startsWith("/")) {
-    throw new ArtifactReadError("INVALID_POINTER", `JSON Pointer must be empty or start with / on the ${route} route`, route);
+    throw new ArtifactReadError(
+      "INVALID_POINTER",
+      `JSON Pointer must be empty or start with / on the ${route} route`,
+      route,
+    );
   }
-  return pointer.slice(1).split("/").map((part) => {
-    if (/~(?![01])/.test(part)) {
-      throw new ArtifactReadError("INVALID_POINTER", `JSON Pointer has an invalid escape on the ${route} route`, route);
-    }
-    return part.replace(/~1/g, "/").replace(/~0/g, "~");
-  });
+  return pointer
+    .slice(1)
+    .split("/")
+    .map((part) => {
+      if (/~(?![01])/.test(part)) {
+        throw new ArtifactReadError(
+          "INVALID_POINTER",
+          `JSON Pointer has an invalid escape on the ${route} route`,
+          route,
+        );
+      }
+      return part.replace(/~1/g, "/").replace(/~0/g, "~");
+    });
 }
 
 function pointerValue(root: unknown, segments: string[]): unknown {
@@ -433,15 +602,25 @@ function snapshotFrom(statResult: Awaited<ReturnType<ArtifactReadFileHandle["sta
 }
 
 function sameSnapshot(left: FileSnapshot, right: FileSnapshot): boolean {
-  return left.dev === right.dev && left.ino === right.ino && left.size === right.size
-    && left.mtimeNs === right.mtimeNs && left.ctimeNs === right.ctimeNs;
+  return (
+    left.dev === right.dev &&
+    left.ino === right.ino &&
+    left.size === right.size &&
+    left.mtimeNs === right.mtimeNs &&
+    left.ctimeNs === right.ctimeNs
+  );
 }
 
 function checkCancelled(signal: AbortSignal | undefined, route: ArtifactReadRoute): void {
   if (signal?.aborted) throw new ArtifactReadError("CANCELLED", "Artifact read was cancelled", route);
 }
 
-async function openArtifactFile(path: string, cwd: string, signal: AbortSignal | undefined, opener: NonNullable<ArtifactReadToolOptions["openFile"]>): Promise<OpenArtifact> {
+async function openArtifactFile(
+  path: string,
+  cwd: string,
+  signal: AbortSignal | undefined,
+  opener: NonNullable<ArtifactReadToolOptions["openFile"]>,
+): Promise<OpenArtifact> {
   checkCancelled(signal, "input");
   if (typeof path !== "string" || path.length === 0 || path.includes("\0")) {
     throw new ArtifactReadError("ARTIFACT_NOT_FOUND", "The artifact is not available", "input");
@@ -452,12 +631,14 @@ async function openArtifactFile(path: string, cwd: string, signal: AbortSignal |
   try {
     const pathStat = await stat(requestedPath);
     checkCancelled(signal, "input");
-    if (!pathStat.isFile()) throw new ArtifactReadError("UNSUPPORTED_FILE_TYPE", "The artifact stream is not a regular file", "input");
+    if (!pathStat.isFile())
+      throw new ArtifactReadError("UNSUPPORTED_FILE_TYPE", "The artifact stream is not a regular file", "input");
     fileHandle = await opener(requestedPath, constants.O_RDONLY | constants.O_NONBLOCK);
     checkCancelled(signal, "input");
     const statResult = await fileHandle.stat({ bigint: true });
     checkCancelled(signal, "input");
-    if (!statResult.isFile()) throw new ArtifactReadError("UNSUPPORTED_FILE_TYPE", "The artifact stream is not a regular file", "input");
+    if (!statResult.isFile())
+      throw new ArtifactReadError("UNSUPPORTED_FILE_TYPE", "The artifact stream is not a regular file", "input");
     if (statResult.size < 0n || statResult.size > BigInt(Number.MAX_SAFE_INTEGER)) {
       throw new ArtifactReadError("RESOURCE_LIMIT", "The artifact stream size is not a safe integer", "input");
     }
@@ -475,16 +656,23 @@ async function openArtifactFile(path: string, cwd: string, signal: AbortSignal |
     checkCancelled(signal, "input");
     if (error instanceof ArtifactReadError) throw error;
     const errno = error instanceof Error && "code" in error ? (error as NodeJS.ErrnoException).code : undefined;
-    if (errno === "ENOENT" || errno === "ENOTDIR") throw new ArtifactReadError("ARTIFACT_NOT_FOUND", "The artifact stream is not available", "input");
-    if (errno === "EACCES" || errno === "EPERM") throw new ArtifactReadError("NOT_READABLE", "The artifact stream is not readable", "input");
-    if (errno === "EISDIR") throw new ArtifactReadError("UNSUPPORTED_FILE_TYPE", "The artifact stream is not a regular file", "input");
+    if (errno === "ENOENT" || errno === "ENOTDIR")
+      throw new ArtifactReadError("ARTIFACT_NOT_FOUND", "The artifact stream is not available", "input");
+    if (errno === "EACCES" || errno === "EPERM")
+      throw new ArtifactReadError("NOT_READABLE", "The artifact stream is not readable", "input");
+    if (errno === "EISDIR")
+      throw new ArtifactReadError("UNSUPPORTED_FILE_TYPE", "The artifact stream is not a regular file", "input");
     throw new ArtifactReadError("INTERNAL_ERROR", "Cannot open the artifact stream", "input");
   } finally {
     if (fileHandle && !opened) await fileHandle.close();
   }
 }
 
-async function verifySnapshot(file: OpenArtifact, signal: AbortSignal | undefined, route: ArtifactReadRoute): Promise<void> {
+async function verifySnapshot(
+  file: OpenArtifact,
+  signal: AbortSignal | undefined,
+  route: ArtifactReadRoute,
+): Promise<void> {
   checkCancelled(signal, route);
   const current = await file.handle.stat({ bigint: true });
   checkCancelled(signal, route);
@@ -515,7 +703,12 @@ async function readAll(file: OpenArtifact, signal: AbortSignal | undefined): Pro
   return data;
 }
 
-async function readBase64Page(file: OpenArtifact, startByte: number, maxBytes: number, signal: AbortSignal | undefined): Promise<{ bytes: Buffer; startByte: number; endByte: number }> {
+async function readBase64Page(
+  file: OpenArtifact,
+  startByte: number,
+  maxBytes: number,
+  signal: AbortSignal | undefined,
+): Promise<{ bytes: Buffer; startByte: number; endByte: number }> {
   const start = Math.min(startByte, file.totalBytes);
   const length = Math.min(maxBytes, file.totalBytes - start);
   const data = Buffer.allocUnsafe(length);
@@ -544,7 +737,10 @@ function decodeJson(data: Buffer, jsonStartByte: number): unknown {
     return JSON.parse(text) as unknown;
   } catch (error) {
     if (error instanceof ArtifactReadError) throw error;
-    const message = error instanceof SyntaxError ? "The selected bytes do not contain valid JSON" : "The selected bytes are not valid UTF-8 JSON";
+    const message =
+      error instanceof SyntaxError
+        ? "The selected bytes do not contain valid JSON"
+        : "The selected bytes are not valid UTF-8 JSON";
     throw new ArtifactReadError(error instanceof SyntaxError ? "INVALID_JSON" : "INVALID_ENCODING", message, "json");
   }
 }
@@ -670,7 +866,15 @@ function jsonStringBytesWithin(value: string, maximum: number): number | undefin
   let bytes = 2;
   for (let index = 0; index < value.length; index += 1) {
     const code = value.charCodeAt(index);
-    if (code === 0x22 || code === 0x5c || code === 0x08 || code === 0x09 || code === 0x0a || code === 0x0c || code === 0x0d) {
+    if (
+      code === 0x22 ||
+      code === 0x5c ||
+      code === 0x08 ||
+      code === 0x09 ||
+      code === 0x0a ||
+      code === 0x0c ||
+      code === 0x0d
+    ) {
       bytes += 2;
     } else if (code < 0x20) {
       bytes += 6;
@@ -724,9 +928,11 @@ function jsonEncodedBytesWithin(value: unknown, maximum: number): number | undef
       for (let index = 0; valid && index < current.length; index += 1) {
         if (index > 0) valid = add(1);
         const item = current[index];
-        valid = valid && (item === undefined || typeof item === "function" || typeof item === "symbol"
-          ? add(4)
-          : visit(item, depth + 1));
+        valid =
+          valid &&
+          (item === undefined || typeof item === "function" || typeof item === "symbol"
+            ? add(4)
+            : visit(item, depth + 1));
       }
     } else if (isRecord(current)) {
       const prototype = Object.getPrototypeOf(current);
@@ -773,16 +979,26 @@ function jsonObjectPage(
   const metadataBytes = jsonEncodedBytesWithin(emptyEnvelope, MAX_RESULT_BYTES);
   if (metadataBytes === undefined) {
     throw new ArtifactReadError(
-      "RESULT_BUDGET_TOO_SMALL", "Provenance and projection metadata exceed the 48-KiB result limit", "json",
+      "RESULT_BUDGET_TOO_SMALL",
+      "Provenance and projection metadata exceed the 48-KiB result limit",
+      "json",
     );
   }
   const objectBytes = Buffer.byteLength(projection.object);
   if (objectBytes > input.maxBytes || metadataBytes - 2 + objectBytes > MAX_RESULT_BYTES) {
     throw new ArtifactReadError(
-      "ROW_TOO_LARGE", "The complete projected object does not fit max_bytes or the 48-KiB result budget on the json route", "json",
+      "ROW_TOO_LARGE",
+      "The complete projected object does not fit max_bytes or the 48-KiB result budget on the json route",
+      "json",
     );
   }
-  return { ok: true, tool: "artifact_read", data: JSON.parse(projection.object) as Record<string, unknown>, page, provenance };
+  return {
+    ok: true,
+    tool: "artifact_read",
+    data: JSON.parse(projection.object) as Record<string, unknown>,
+    page,
+    provenance,
+  };
 }
 
 function jsonPage(
@@ -806,7 +1022,9 @@ function jsonPage(
   const metadataBytes = jsonEncodedBytesWithin(emptyEnvelope, MAX_RESULT_BYTES);
   if (metadataBytes === undefined) {
     throw new ArtifactReadError(
-      "RESULT_BUDGET_TOO_SMALL", "Provenance and page metadata exceed the 48-KiB result limit", "json",
+      "RESULT_BUDGET_TOO_SMALL",
+      "Provenance and page metadata exceed the 48-KiB result limit",
+      "json",
     );
   }
   const resultDataBudget = MAX_RESULT_BYTES - metadataBytes + 2;
@@ -820,7 +1038,9 @@ function jsonPage(
     if (candidateBytes > dataBudget) {
       if (selectedRows.length === 0) {
         throw new ArtifactReadError(
-          "ROW_TOO_LARGE", "The next complete row does not fit max_bytes or the 48-KiB result budget on the json route", "json",
+          "ROW_TOO_LARGE",
+          "The next complete row does not fit max_bytes or the 48-KiB result budget on the json route",
+          "json",
         );
       }
       break;
@@ -843,19 +1063,29 @@ function failure(code: ArtifactReadErrorCode, message: string, route: ArtifactRe
 function errorResult(error: unknown, fallbackRoute: ArtifactReadRoute): ArtifactReadFailure {
   if (error instanceof ArtifactReadError) return failure(error.code, error.message, error.route);
   if (error instanceof ReadToolError) {
-    const code: ArtifactReadErrorCode = error.code === "NOT_FOUND" ? "ARTIFACT_NOT_FOUND"
-      : error.code === "NOT_READABLE" || error.code === "UNSUPPORTED_FILE_TYPE" || error.code === "RESOURCE_LIMIT"
-        || error.code === "FILE_CHANGED" || error.code === "INVALID_ENCODING" || error.code === "INVALID_BYTE_BOUNDARY"
-        || error.code === "BYTE_PAGE_TOO_SMALL" || error.code === "CANCELLED" || error.code === "INVALID_INPUT"
-        || error.code === "INTERNAL_ERROR"
-        ? error.code
-        : "INTERNAL_ERROR";
+    const code: ArtifactReadErrorCode =
+      error.code === "NOT_FOUND"
+        ? "ARTIFACT_NOT_FOUND"
+        : error.code === "NOT_READABLE" ||
+            error.code === "UNSUPPORTED_FILE_TYPE" ||
+            error.code === "RESOURCE_LIMIT" ||
+            error.code === "FILE_CHANGED" ||
+            error.code === "INVALID_ENCODING" ||
+            error.code === "INVALID_BYTE_BOUNDARY" ||
+            error.code === "BYTE_PAGE_TOO_SMALL" ||
+            error.code === "CANCELLED" ||
+            error.code === "INVALID_INPUT" ||
+            error.code === "INTERNAL_ERROR"
+          ? error.code
+          : "INTERNAL_ERROR";
     return failure(code, error.message, fallbackRoute);
   }
   if (error instanceof Error && "code" in error) {
     const code = (error as NodeJS.ErrnoException).code;
-    if (code === "ENOENT" || code === "ENOTDIR") return failure("ARTIFACT_NOT_FOUND", "The artifact stream is not available", fallbackRoute);
-    if (code === "EACCES" || code === "EPERM") return failure("NOT_READABLE", "The artifact stream is not readable", fallbackRoute);
+    if (code === "ENOENT" || code === "ENOTDIR")
+      return failure("ARTIFACT_NOT_FOUND", "The artifact stream is not available", fallbackRoute);
+    if (code === "EACCES" || code === "EPERM")
+      return failure("NOT_READABLE", "The artifact stream is not readable", fallbackRoute);
   }
   return failure("INTERNAL_ERROR", "The artifact read failed", fallbackRoute);
 }
@@ -879,7 +1109,8 @@ async function executeRead(
     resolution = await options.resolveArtifact(input.artifactId, input.stream, ctx);
   } catch (error) {
     if (signal?.aborted) return { result: failure("CANCELLED", "Artifact read was cancelled", input.mode) };
-    if (error instanceof ArtifactResolutionError) return { result: failure(error.code, error.message, error.route ?? input.mode) };
+    if (error instanceof ArtifactResolutionError)
+      return { result: failure(error.code, error.message, error.route ?? input.mode) };
     return { result: failure("INTERNAL_ERROR", "The artifact resolver failed", input.mode) };
   }
   if (signal?.aborted) return { result: failure("CANCELLED", "Artifact read was cancelled", input.mode) };
@@ -946,18 +1177,27 @@ async function executeRead(
     let projection = cacheGet(cache, key);
     if (projection && !sameSnapshot(projection.snapshot, file.snapshot)) {
       cache.delete(key);
-      throw new ArtifactReadError("FILE_CHANGED", "The artifact stream changed since the JSON projection was cached", "json");
+      throw new ArtifactReadError(
+        "FILE_CHANGED",
+        "The artifact stream changed since the JSON projection was cached",
+        "json",
+      );
     }
     if (!projection) {
       const jsonStartByte = input.jsonStartByte!;
       if (jsonStartByte > file.totalBytes) {
-        throw new ArtifactReadError("INVALID_INPUT", "json_start_byte must not exceed source_bytes on the json route", "json");
+        throw new ArtifactReadError(
+          "INVALID_INPUT",
+          "json_start_byte must not exceed source_bytes on the json route",
+          "json",
+        );
       }
       const bytes = await readAll(file, signal);
       const parsed = decodeJson(bytes, jsonStartByte);
-      projection = input.objectPointer === undefined
-        ? projectRows(parsed, input, file.totalBytes)
-        : projectObject(parsed, input, file.totalBytes);
+      projection =
+        input.objectPointer === undefined
+          ? projectRows(parsed, input, file.totalBytes)
+          : projectObject(parsed, input, file.totalBytes);
       projection.key = key;
       projection.snapshot = file.snapshot;
       await verifySnapshot(file, signal, "json");
@@ -974,12 +1214,7 @@ async function executeRead(
   }
 }
 
-function bytePage(
-  encoding: ByteEncoding,
-  startByte: number,
-  endByte: number,
-  totalBytes: number,
-): ArtifactBytesPage {
+function bytePage(encoding: ByteEncoding, startByte: number, endByte: number, totalBytes: number): ArtifactBytesPage {
   const hasMore = endByte < totalBytes;
   return {
     encoding,
@@ -1043,19 +1278,28 @@ function shrinkByteResult(result: ArtifactReadSuccess, rawBytes: Buffer): Artifa
       return { ...result, data, page: bytePage(encoding, startByte, endByte, totalBytes) };
     }
     return failure(
-      "RESULT_BUDGET_TOO_SMALL", "Provenance and metadata leave no room for the next complete UTF-8 code point", "bytes",
+      "RESULT_BUDGET_TOO_SMALL",
+      "Provenance and metadata leave no room for the next complete UTF-8 code point",
+      "bytes",
     );
   }
 
   if (bestByteCount < 0 || (rawBytes.length > 0 && bestByteCount === 0)) {
-    return failure("RESULT_BUDGET_TOO_SMALL", "Provenance and metadata leave no room for the next complete byte", "bytes");
+    return failure(
+      "RESULT_BUDGET_TOO_SMALL",
+      "Provenance and metadata leave no room for the next complete byte",
+      "bytes",
+    );
   }
   const data = rawBytes.subarray(0, bestByteCount).toString("base64");
   const endByte = startByte + bestByteCount;
   return { ...result, data, page: bytePage(encoding, startByte, endByte, totalBytes) };
 }
 
-function boundedOutput(execution: ArtifactReadExecution): { result: ArtifactReadSuccess | ArtifactReadFailure; text: string } {
+function boundedOutput(execution: ArtifactReadExecution): {
+  result: ArtifactReadSuccess | ArtifactReadFailure;
+  text: string;
+} {
   let result = execution.result;
   const encode = (candidate: ArtifactReadSuccess | ArtifactReadFailure): string | undefined => {
     if (jsonEncodedBytesWithin(candidate, MAX_RESULT_BYTES) === undefined) return undefined;
@@ -1069,10 +1313,13 @@ function boundedOutput(execution: ArtifactReadExecution): { result: ArtifactRead
   }
   if (text !== undefined) return { result, text };
 
-  const route = result.ok ? typeof result.data === "string" ? "bytes" : "json" : result.error.route;
+  const route = result.ok ? (typeof result.data === "string" ? "bytes" : "json") : result.error.route;
   let message = "The structured result exceeds the 48-KiB result limit";
   if (result.ok) {
-    const emptyResult = { ...result, data: typeof result.data === "string" ? "" : Array.isArray(result.data) ? [] : {} } as ArtifactReadSuccess;
+    const emptyResult = {
+      ...result,
+      data: typeof result.data === "string" ? "" : Array.isArray(result.data) ? [] : {},
+    } as ArtifactReadSuccess;
     if (jsonEncodedBytesWithin(emptyResult, MAX_RESULT_BYTES) === undefined) {
       message = "Provenance and page metadata exceed the 48-KiB result limit";
     }
@@ -1081,12 +1328,15 @@ function boundedOutput(execution: ArtifactReadExecution): { result: ArtifactRead
   return { result: bounded, text: JSON.stringify(bounded) };
 }
 
-export function createArtifactReadTool(options: ArtifactReadToolOptions): ToolDefinition<typeof parameters, ArtifactReadToolDetails> {
+export function createArtifactReadTool(
+  options: ArtifactReadToolOptions,
+): ToolDefinition<typeof parameters, ArtifactReadToolDetails> {
   const cache = new Map<string, CachedProjection>();
   return {
     name: "artifact_read",
     label: "artifact_read",
-    description: "Read a resolver-granted artifact stream as structured byte pages, bounded JSON array pages, or a bounded JSON object field projection.",
+    description:
+      "Read a resolver-granted artifact stream as structured byte pages, bounded JSON array pages, or a bounded JSON object field projection.",
     promptSnippet: "Read granted artifact streams as bounded structured pages",
     promptGuidelines: [
       "Use bytes mode for exact stream bytes; use Base64 for binary data.",

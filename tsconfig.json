@@ -5,7 +5,7 @@
     "lib": ["ESNext"],
     "module": "ESNext",
     "moduleResolution": "bundler",
-    
+
     /* Type Checking */
     "strict": true,
     "noUnusedLocals": true,
@@ -14,12 +14,12 @@
     "noFallthroughCasesInSwitch": true,
     "noUncheckedIndexedAccess": true,
     "skipLibCheck": true,
-    
+
     /* Emit */
     "noEmit": true,
     "declaration": false,
     "sourceMap": false,
-    
+
     /* Interop Constraints */
     "esModuleInterop": true,
     "allowSyntheticDefaultImports": true,
@@ -28,11 +28,6 @@
     "isolatedModules": true,
     "allowImportingTsExtensions": true
   },
-  "include": [
-    "extensions/**/*.ts",
-    "skills/**/*.ts"
-  ],
-  "exclude": [
-    "node_modules"
-  ]
+  "include": ["extensions/**/*.ts", "skills/**/*.ts"],
+  "exclude": ["node_modules"]
 }

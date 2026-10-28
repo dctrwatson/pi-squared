@@ -36,10 +36,7 @@ function outcomeText(outcome: CommandOutcome): string {
 }
 
 export function shouldWaitForKey(outcome: CommandOutcome, durationMs: number): boolean {
-  return !outcome.error
-    && outcome.signal === null
-    && outcome.status !== null
-    && durationMs < QUICK_COMMAND_DURATION_MS;
+  return !outcome.error && outcome.signal === null && outcome.status !== null && durationMs < QUICK_COMMAND_DURATION_MS;
 }
 
 export function waitForTerminalKey(): void {
@@ -55,10 +52,7 @@ export function waitForTerminalKey(): void {
   }
 }
 
-export default function interactiveShell(
-  pi: ExtensionAPI,
-  options: InteractiveShellOptions = {},
-) {
+export default function interactiveShell(pi: ExtensionAPI, options: InteractiveShellOptions = {}) {
   const spawn = options.spawn ?? spawnSync;
   const writeTerminal = options.writeTerminal ?? ((text: string) => process.stdout.write(text));
   const now = options.now ?? Date.now;

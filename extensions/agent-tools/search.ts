@@ -1,29 +1,29 @@
-import { spawn, type ChildProcess } from "node:child_process";
+import { type ChildProcess, spawn } from "node:child_process";
 import { constants } from "node:fs";
 import { access, stat, writeFile } from "node:fs/promises";
 import path, { delimiter } from "node:path";
-import { Type, type Static } from "typebox";
 import type { JsonValue } from "@earendil-works/pi-ai";
-import { Text } from "@earendil-works/pi-tui";
-import { omitNullOptionalFields, prepareInputArguments } from "./optional-input.ts";
 import {
+  type AgentToolResult,
   createFindToolDefinition,
   createGrepToolDefinition,
-  getAgentDir,
-  truncateLine,
-  type AgentToolResult,
-  type ToolDefinition,
   type FindToolDetails,
   type FindToolOptions,
   type GrepToolDetails,
+  getAgentDir,
+  type ToolDefinition,
+  truncateLine,
 } from "@earendil-works/pi-coding-agent";
-import type { ToolFailureDetails, ToolSuccessDetails } from "./tool-result.ts";
+import { Text } from "@earendil-works/pi-tui";
+import { type Static, Type } from "typebox";
+import { omitNullOptionalFields, prepareInputArguments } from "./optional-input.ts";
 import {
   createProcessArtifact,
+  type ProcessArtifact,
   removeProcessArtifact,
   writeProcessArtifactMetadata,
-  type ProcessArtifact,
 } from "./process-artifacts.ts";
+import type { ToolFailureDetails, ToolSuccessDetails } from "./tool-result.ts";
 
 const MAX_SEARCH_TEXT_BYTES = 50 * 1024;
 const MAX_SEARCH_STRUCTURED_BYTES = 48 * 1024;
@@ -36,30 +36,60 @@ const MAX_GREP_CONTEXT = 200;
 const FIND_OPTIONAL_FIELDS = ["path", "include_ignored", "limit"];
 const GREP_OPTIONAL_FIELDS = ["path", "glob", "ignore_case", "literal", "context", "limit", "mode", "include_ignored"];
 
-const findParameters = Type.Object({
-  pattern: Type.String({ description: "Glob pattern, for example '*.ts', '**/*.json', or 'src/**/*.spec.ts'" }),
-  path: Type.Optional(Type.String({ description: "Search directory (default: current directory)" })),
-  include_ignored: Type.Optional(Type.Boolean({ description: "Include ignored files, except .git descendants (default false)" })),
-  limit: Type.Optional(Type.Integer({ minimum: 1, maximum: MAX_SEARCH_LIMIT, description: "Preview limit (default: 100)" })),
-}, { additionalProperties: false });
+const findParameters = Type.Object(
+  {
+    pattern: Type.String({ description: "Glob pattern, for example '*.ts', '**/*.json', or 'src/**/*.spec.ts'" }),
+    path: Type.Optional(Type.String({ description: "Search directory (default: current directory)" })),
+    include_ignored: Type.Optional(
+      Type.Boolean({ description: "Include ignored files, except .git descendants (default false)" }),
+    ),
+    limit: Type.Optional(
+      Type.Integer({ minimum: 1, maximum: MAX_SEARCH_LIMIT, description: "Preview limit (default: 100)" }),
+    ),
+  },
+  { additionalProperties: false },
+);
 
-const grepParameters = Type.Object({
-  pattern: Type.String({ description: "Regex by default; set literal=true for exact text" }),
-  path: Type.Optional(Type.String({ description: "Search file or directory (default: current directory)" })),
-  glob: Type.Optional(Type.String({ description: "File glob, for example '*.ts' or '**/*.spec.ts'" })),
-  ignore_case: Type.Optional(Type.Boolean({ description: "Case-insensitive search (default false)" })),
-  literal: Type.Optional(Type.Boolean({ description: "Exact text instead of regex (default false)" })),
-  mode: Type.Optional(Type.Union([Type.Literal("content"), Type.Literal("files"), Type.Literal("count"), Type.Literal("exists")], { description: "Output mode (default: content)" })),
-  include_ignored: Type.Optional(Type.Boolean({ description: "Include ignored files, except .git descendants (default false)" })),
-  context: Type.Optional(Type.Integer({ minimum: 0, maximum: MAX_GREP_CONTEXT, description: "Content lines before and after each match (default 0)" })),
-  limit: Type.Optional(Type.Integer({ minimum: 1, maximum: MAX_SEARCH_LIMIT, description: "Preview limit (content: 50; files/count: 100); not valid for exists" })),
-}, { additionalProperties: false });
+const grepParameters = Type.Object(
+  {
+    pattern: Type.String({ description: "Regex by default; set literal=true for exact text" }),
+    path: Type.Optional(Type.String({ description: "Search file or directory (default: current directory)" })),
+    glob: Type.Optional(Type.String({ description: "File glob, for example '*.ts' or '**/*.spec.ts'" })),
+    ignore_case: Type.Optional(Type.Boolean({ description: "Case-insensitive search (default false)" })),
+    literal: Type.Optional(Type.Boolean({ description: "Exact text instead of regex (default false)" })),
+    mode: Type.Optional(
+      Type.Union([Type.Literal("content"), Type.Literal("files"), Type.Literal("count"), Type.Literal("exists")], {
+        description: "Output mode (default: content)",
+      }),
+    ),
+    include_ignored: Type.Optional(
+      Type.Boolean({ description: "Include ignored files, except .git descendants (default false)" }),
+    ),
+    context: Type.Optional(
+      Type.Integer({
+        minimum: 0,
+        maximum: MAX_GREP_CONTEXT,
+        description: "Content lines before and after each match (default 0)",
+      }),
+    ),
+    limit: Type.Optional(
+      Type.Integer({
+        minimum: 1,
+        maximum: MAX_SEARCH_LIMIT,
+        description: "Preview limit (content: 50; files/count: 100); not valid for exists",
+      }),
+    ),
+  },
+  { additionalProperties: false },
+);
 
 export type AgentFindInput = Static<typeof findParameters>;
 export type AgentGrepInput = Static<typeof grepParameters>;
 
-const FIND_DESCRIPTION = "Find paths by glob. Regular-file results work with read. Respects .gitignore. Default: 100 paths. Preview cap: 50 KiB. Truncated results provide a complete plain-text artifact when capture succeeds.";
-const GREP_DESCRIPTION = "Search by regex or literal text. Modes: content, files, count (matching lines), exists. Results use paths usable by read. Respects ignore files; include_ignored excludes only .git descendants. Defaults: 50 content matches; 100 files/count records. Preview cap: 50 KiB; line cap: 500 characters. Truncated results provide a complete plain-text artifact when capture succeeds.";
+const FIND_DESCRIPTION =
+  "Find paths by glob. Regular-file results work with read. Respects .gitignore. Default: 100 paths. Preview cap: 50 KiB. Truncated results provide a complete plain-text artifact when capture succeeds.";
+const GREP_DESCRIPTION =
+  "Search by regex or literal text. Modes: content, files, count (matching lines), exists. Results use paths usable by read. Respects ignore files; include_ignored excludes only .git descendants. Defaults: 50 content matches; 100 files/count records. Preview cap: 50 KiB; line cap: 500 characters. Truncated results provide a complete plain-text artifact when capture succeeds.";
 
 type SearchCaptureState = "complete" | "incomplete";
 type SearchToolName = "find" | "grep";
@@ -108,54 +138,67 @@ export type AgentFindToolDetails = SearchSuccessDetails<"find"> & {
   result_limit?: number;
 };
 
-export type AgentGrepToolDetails = SearchSuccessDetails<"grep"> & (
-  | { mode: "content"; match_limit?: number; lines_truncated?: boolean }
-  | { mode: "files" }
-  | {
-    mode: "count";
-    counts: { path: string; matching_lines: number }[];
-    total_matching_lines: number | null;
-    captured_matching_lines: number;
-  }
-  | { mode: "exists"; exists: boolean; termination: "match" | "eof" }
-);
+export type AgentGrepToolDetails = SearchSuccessDetails<"grep"> &
+  (
+    | { mode: "content"; match_limit?: number; lines_truncated?: boolean }
+    | { mode: "files" }
+    | {
+        mode: "count";
+        counts: { path: string; matching_lines: number }[];
+        total_matching_lines: number | null;
+        captured_matching_lines: number;
+      }
+    | { mode: "exists"; exists: boolean; termination: "match" | "eof" }
+  );
 
 export type AgentFindResultDetails = AgentFindToolDetails | ToolFailureDetails<"find", SearchErrorCode>;
 export type AgentGrepResultDetails = AgentGrepToolDetails | ToolFailureDetails<"grep", SearchErrorCode>;
 
-const structuredArtifactSchema = Type.Object({
-  path: Type.String(),
-  metadata_path: Type.String(),
-  format: Type.Literal("text"),
-  capture: Type.Union([Type.Literal("complete"), Type.Literal("incomplete")]),
-  captured_records: Type.Integer({ minimum: 0 }),
-  captured_bytes: Type.Integer({ minimum: 0 }),
-  expires_at: Type.Number(),
-}, { additionalProperties: false });
+const structuredArtifactSchema = Type.Object(
+  {
+    path: Type.String(),
+    metadata_path: Type.String(),
+    format: Type.Literal("text"),
+    capture: Type.Union([Type.Literal("complete"), Type.Literal("incomplete")]),
+    captured_records: Type.Integer({ minimum: 0 }),
+    captured_bytes: Type.Integer({ minimum: 0 }),
+    expires_at: Type.Number(),
+  },
+  { additionalProperties: false },
+);
 
 const structuredPathRecordSchema = Type.Object({ path: Type.String() }, { additionalProperties: false });
-const structuredContentRecordSchema = Type.Object({
-  path: Type.String(),
-  line_number: Type.Integer({ minimum: 1 }),
-  text: Type.String(),
-  match: Type.Boolean(),
-}, { additionalProperties: false });
-const structuredCountRecordSchema = Type.Object({
-  path: Type.String(),
-  matching_lines: Type.Integer({ minimum: 1 }),
-}, { additionalProperties: false });
+const structuredContentRecordSchema = Type.Object(
+  {
+    path: Type.String(),
+    line_number: Type.Integer({ minimum: 1 }),
+    text: Type.String(),
+    match: Type.Boolean(),
+  },
+  { additionalProperties: false },
+);
+const structuredCountRecordSchema = Type.Object(
+  {
+    path: Type.String(),
+    matching_lines: Type.Integer({ minimum: 1 }),
+  },
+  { additionalProperties: false },
+);
 
-const structuredErrorSchema = Type.Object({
-  code: Type.Union([
-    Type.Literal("INVALID_INPUT"),
-    Type.Literal("CANCELLED"),
-    Type.Literal("EXECUTABLE_NOT_FOUND"),
-    Type.Literal("SEARCH_FAILED"),
-    Type.Literal("ARTIFACT_FAILED"),
-    Type.Literal("INTERNAL_ERROR"),
-  ]),
-  message: Type.String(),
-}, { additionalProperties: false });
+const structuredErrorSchema = Type.Object(
+  {
+    code: Type.Union([
+      Type.Literal("INVALID_INPUT"),
+      Type.Literal("CANCELLED"),
+      Type.Literal("EXECUTABLE_NOT_FOUND"),
+      Type.Literal("SEARCH_FAILED"),
+      Type.Literal("ARTIFACT_FAILED"),
+      Type.Literal("INTERNAL_ERROR"),
+    ]),
+    message: Type.String(),
+  },
+  { additionalProperties: false },
+);
 
 const structuredOutputFields = (tool: SearchToolName) => ({
   ok: Type.Boolean(),
@@ -170,27 +213,33 @@ const structuredOutputFields = (tool: SearchToolName) => ({
   structured_record_count: Type.Optional(Type.Integer({ minimum: 0 })),
 });
 
-const findOutputSchema = Type.Object({
-  ...structuredOutputFields("find"),
-  records: Type.Optional(Type.Array(structuredPathRecordSchema)),
-  result_limit: Type.Optional(Type.Integer({ minimum: 1 })),
-}, { additionalProperties: false });
+const findOutputSchema = Type.Object(
+  {
+    ...structuredOutputFields("find"),
+    records: Type.Optional(Type.Array(structuredPathRecordSchema)),
+    result_limit: Type.Optional(Type.Integer({ minimum: 1 })),
+  },
+  { additionalProperties: false },
+);
 
-const grepOutputSchema = Type.Object({
-  ...structuredOutputFields("grep"),
-  mode: Type.Optional(Type.Union([Type.Literal("content"), Type.Literal("files"), Type.Literal("count"), Type.Literal("exists")])),
-  records: Type.Optional(Type.Array(Type.Union([
-    structuredPathRecordSchema,
-    structuredContentRecordSchema,
-    structuredCountRecordSchema,
-  ]))),
-  match_limit: Type.Optional(Type.Integer({ minimum: 1 })),
-  lines_truncated: Type.Optional(Type.Boolean()),
-  total_matching_lines: Type.Optional(Type.Union([Type.Integer({ minimum: 0 }), Type.Null()])),
-  captured_matching_lines: Type.Optional(Type.Integer({ minimum: 0 })),
-  exists: Type.Optional(Type.Boolean()),
-  termination: Type.Optional(Type.Union([Type.Literal("match"), Type.Literal("eof")])),
-}, { additionalProperties: false });
+const grepOutputSchema = Type.Object(
+  {
+    ...structuredOutputFields("grep"),
+    mode: Type.Optional(
+      Type.Union([Type.Literal("content"), Type.Literal("files"), Type.Literal("count"), Type.Literal("exists")]),
+    ),
+    records: Type.Optional(
+      Type.Array(Type.Union([structuredPathRecordSchema, structuredContentRecordSchema, structuredCountRecordSchema])),
+    ),
+    match_limit: Type.Optional(Type.Integer({ minimum: 1 })),
+    lines_truncated: Type.Optional(Type.Boolean()),
+    total_matching_lines: Type.Optional(Type.Union([Type.Integer({ minimum: 0 }), Type.Null()])),
+    captured_matching_lines: Type.Optional(Type.Integer({ minimum: 0 })),
+    exists: Type.Optional(Type.Boolean()),
+    termination: Type.Optional(Type.Union([Type.Literal("match"), Type.Literal("eof")])),
+  },
+  { additionalProperties: false },
+);
 
 export type AgentFindStructuredContent = Static<typeof findOutputSchema>;
 export type AgentGrepStructuredContent = Static<typeof grepOutputSchema>;
@@ -329,7 +378,11 @@ function normalizeFindInput(rawInput: unknown): AgentFindInput {
   if (rawInput.include_ignored !== undefined && typeof rawInput.include_ignored !== "boolean") {
     throw new Error("include_ignored must be a boolean");
   }
-  return { ...rawInput, include_ignored: rawInput.include_ignored ?? false, limit: normalizeLimit(rawInput.limit, DEFAULT_FIND_LIMIT) } as AgentFindInput;
+  return {
+    ...rawInput,
+    include_ignored: rawInput.include_ignored ?? false,
+    limit: normalizeLimit(rawInput.limit, DEFAULT_FIND_LIMIT),
+  } as AgentFindInput;
 }
 
 function normalizeGrepInput(rawInput: unknown): AgentGrepInput {
@@ -350,10 +403,13 @@ function normalizeGrepInput(rawInput: unknown): AgentGrepInput {
   if (rawInput.ignore_case !== undefined && typeof rawInput.ignore_case !== "boolean") {
     throw new Error("ignore_case must be a boolean");
   }
-  if (rawInput.literal !== undefined && typeof rawInput.literal !== "boolean") throw new Error("literal must be a boolean");
+  if (rawInput.literal !== undefined && typeof rawInput.literal !== "boolean")
+    throw new Error("literal must be a boolean");
   if (
-    rawInput.context !== undefined
-    && (!Number.isSafeInteger(rawInput.context) || (rawInput.context as number) < 0 || (rawInput.context as number) > MAX_GREP_CONTEXT)
+    rawInput.context !== undefined &&
+    (!Number.isSafeInteger(rawInput.context) ||
+      (rawInput.context as number) < 0 ||
+      (rawInput.context as number) > MAX_GREP_CONTEXT)
   ) {
     throw new Error("context must be an integer from 0 through 200");
   }
@@ -373,7 +429,9 @@ function normalizeGrepInput(rawInput: unknown): AgentGrepInput {
     mode,
     include_ignored: rawInput.include_ignored ?? false,
     context: rawInput.context ?? 0,
-    ...(mode === "exists" ? {} : { limit: normalizeLimit(rawInput.limit, mode === "content" ? DEFAULT_GREP_LIMIT : DEFAULT_GREP_FILES_LIMIT) }),
+    ...(mode === "exists"
+      ? {}
+      : { limit: normalizeLimit(rawInput.limit, mode === "content" ? DEFAULT_GREP_LIMIT : DEFAULT_GREP_FILES_LIMIT) }),
   } as AgentGrepInput;
 }
 
@@ -382,11 +440,11 @@ function boundedErrorMessage(message: string): string {
   if (bytes.length <= 4_096) return message;
   let end = 4_093;
   while (end > 0 && decodeUtf8(bytes.subarray(0, end)) === undefined) end -= 1;
-  return bytes.subarray(0, end).toString("utf8") + "...";
+  return `${bytes.subarray(0, end).toString("utf8")}...`;
 }
 
 function singleLineErrorMessage(message: string): string {
-  return message.replace(/[\u0000-\u001f\u007f-\u009f\[\]]/g, (character) => {
+  return message.replace(/[\u0000-\u001f\u007f-\u009f[\]]/g, (character) => {
     if (character === "\n") return "\\n";
     if (character === "\r") return "\\r";
     if (character === "\t") return "\\t";
@@ -414,15 +472,18 @@ function searchFailure<ToolName extends SearchToolName>(
   structuredContent: JsonValue;
 } {
   const message = error instanceof Error ? error.message : String(error);
-  const code: SearchErrorCode = signal?.aborted || message === "Operation aborted"
-    ? "CANCELLED"
-    : /^(Input must|Unknown input field|Invalid regular expression|pattern must|path must|glob must|ignore_case must|literal must|context must|limit must|mode must|include_ignored must)/.test(message)
-      ? "INVALID_INPUT"
-      : /Cannot find/.test(message)
-        ? "EXECUTABLE_NOT_FOUND"
-        : /artifact/i.test(message)
-          ? "ARTIFACT_FAILED"
-          : "SEARCH_FAILED";
+  const code: SearchErrorCode =
+    signal?.aborted || message === "Operation aborted"
+      ? "CANCELLED"
+      : /^(Input must|Unknown input field|Invalid regular expression|pattern must|path must|glob must|ignore_case must|literal must|context must|limit must|mode must|include_ignored must)/.test(
+            message,
+          )
+        ? "INVALID_INPUT"
+        : /Cannot find/.test(message)
+          ? "EXECUTABLE_NOT_FOUND"
+          : /artifact/i.test(message)
+            ? "ARTIFACT_FAILED"
+            : "SEARCH_FAILED";
   const bounded = boundedErrorMessage(message);
   return {
     content: [{ type: "text", text: `[${tool} error: ${code}; ${singleLineErrorMessage(bounded)}]` }],
@@ -459,10 +520,8 @@ export function toSessionReadPath(resultPath: string, searchRoot: string, cwd: s
   const pathPart = trailingSeparator ? resultPath.slice(0, -1) : resultPath;
   const absolute = path.isAbsolute(pathPart) ? path.resolve(pathPart) : path.resolve(searchRoot, pathPart);
   const relative = path.relative(path.resolve(cwd), absolute);
-  const insideSession = relative !== ".."
-    && !relative.startsWith(`..${path.sep}`)
-    && !path.isAbsolute(relative);
-  let selected = insideSession ? (relative || ".") : absolute;
+  const insideSession = relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative);
+  let selected = insideSession ? relative || "." : absolute;
   selected = slashPath(selected);
   if (insideSession && selected.startsWith("@")) selected = `./${selected}`;
   return trailingSeparator && !selected.endsWith("/") ? `${selected}/` : selected;
@@ -470,12 +529,14 @@ export function toSessionReadPath(resultPath: string, searchRoot: string, cwd: s
 
 /** Return true when one plain-text artifact line can represent one path without loss. */
 export function isComposableFindPathRecord(record: string): boolean {
-  return record.length > 0
-    && !record.includes("\0")
-    && Buffer.from(record, "utf8").toString("utf8") === record
-    && !record.includes("\n")
-    && !record.includes("\r")
-    && record.trim() === record;
+  return (
+    record.length > 0 &&
+    !record.includes("\0") &&
+    Buffer.from(record, "utf8").toString("utf8") === record &&
+    !record.includes("\n") &&
+    !record.includes("\r") &&
+    record.trim() === record
+  );
 }
 
 function createSearchCapture(): SearchCapture {
@@ -507,7 +568,7 @@ function appendSearchRecord(capture: SearchCapture, record: SearchRecord): boole
 }
 
 async function removeSearchArtifact(directory: string): Promise<void> {
-  if (!await removeProcessArtifact(directory)) {
+  if (!(await removeProcessArtifact(directory))) {
     throw new Error(`Cannot remove search artifact: ${directory}`);
   }
 }
@@ -590,7 +651,8 @@ function footerFor(
   fields.push(`capture=${capture.complete ? "complete" : "incomplete"}`);
   if (!capture.complete) fields.push("counts=lower_bounds");
   if (artifact) fields.push(`artifact=${artifact.path}`);
-  if (capture.captureError) fields.push(`search_error=${singleLineErrorMessage(boundedErrorMessage(capture.captureError))}`);
+  if (capture.captureError)
+    fields.push(`search_error=${singleLineErrorMessage(boundedErrorMessage(capture.captureError))}`);
   return `[${tool}: ${fields.join("; ")}]`;
 }
 
@@ -644,9 +706,8 @@ function buildPreview(
     const truncated = truncateLine(record.sourceText);
     if (truncated.wasTruncated) lineTruncated = true;
     const line = `${record.lineNumber}${record.separator} ${truncated.text}`;
-    const heading = record.readPath === previousGrepPath
-      ? ""
-      : `${previousGrepPath === undefined ? "" : "\n"}${record.readPath}\n`;
+    const heading =
+      record.readPath === previousGrepPath ? "" : `${previousGrepPath === undefined ? "" : "\n"}${record.readPath}\n`;
     previousGrepPath = record.readPath;
     return { text: `${heading}${line}`, record };
   });
@@ -660,10 +721,16 @@ function buildPreview(
     return { text: rawText, outputRecords: limitedRecords, byteTruncated: false, lineTruncated: false };
   }
 
-  const makeFooter = (shown: number): string => footerFor(
-    mode, shown, totalMatches, byteTruncated, lineTruncated, capture,
-    previewLimited || byteTruncated || lineTruncated || !capture.complete ? artifact : undefined,
-  );
+  const makeFooter = (shown: number): string =>
+    footerFor(
+      mode,
+      shown,
+      totalMatches,
+      byteTruncated,
+      lineTruncated,
+      capture,
+      previewLimited || byteTruncated || lineTruncated || !capture.complete ? artifact : undefined,
+    );
   let shown = selectedMatches;
   let fitted = fitPreviewLines(rendered, makeFooter(shown));
   for (let pass = 0; pass < 4; pass += 1) {
@@ -679,19 +746,21 @@ function buildPreview(
   }
 
   const outputText = fitted.outputRecords.map((record) => renderedText.get(record) ?? record.text).join("\n");
-  const truncation = byteTruncated ? {
-    content: outputText,
-    truncated: true,
-    truncatedBy: "bytes" as const,
-    totalLines: rawText.length > 0 ? rawText.split("\n").length : 0,
-    totalBytes: Buffer.byteLength(rawText),
-    outputLines: outputText.length > 0 ? outputText.split("\n").length : 0,
-    outputBytes: Buffer.byteLength(outputText),
-    lastLinePartial: false,
-    firstLineExceedsLimit: rendered.length > 0 && fitted.outputRecords.length === 0,
-    maxLines: Number.MAX_SAFE_INTEGER,
-    maxBytes: MAX_SEARCH_TEXT_BYTES,
-  } : undefined;
+  const truncation = byteTruncated
+    ? {
+        content: outputText,
+        truncated: true,
+        truncatedBy: "bytes" as const,
+        totalLines: rawText.length > 0 ? rawText.split("\n").length : 0,
+        totalBytes: Buffer.byteLength(rawText),
+        outputLines: outputText.length > 0 ? outputText.split("\n").length : 0,
+        outputBytes: Buffer.byteLength(outputText),
+        lastLinePartial: false,
+        firstLineExceedsLimit: rendered.length > 0 && fitted.outputRecords.length === 0,
+        maxLines: Number.MAX_SAFE_INTEGER,
+        maxBytes: MAX_SEARCH_TEXT_BYTES,
+      }
+    : undefined;
   return {
     text: fitted.text,
     outputRecords: fitted.outputRecords,
@@ -713,11 +782,7 @@ function stopChild(child: ChildProcess): void {
   if (!child.killed) child.kill("SIGTERM");
 }
 
-async function resolveSearchExecutable(
-  configured: string | undefined,
-  names: string[],
-  cwd: string,
-): Promise<string> {
+async function resolveSearchExecutable(configured: string | undefined, names: string[], cwd: string): Promise<string> {
   if (process.platform === "win32") throw new Error("Agent search tools do not support Windows");
   if (configured) return configured;
   const primaryName = names[0] ?? "search-tool";
@@ -770,7 +835,7 @@ async function ensureSearchExecutable(
 }
 
 async function isInsideGitRepository(searchRoot: string): Promise<boolean> {
-  for (let current = searchRoot;;) {
+  for (let current = searchRoot; ; ) {
     try {
       await stat(path.join(current, ".git"));
       return true;
@@ -894,10 +959,13 @@ async function runSearchCapture(
     if (signal?.aborted) onAbort();
     child.stdout?.on("data", (chunk: Buffer) => {
       if (stoppedForLimit || aborted || !protocol) return;
-      const available = Math.max(0, Math.min(
-        MAX_SEARCH_CAPTURE_BYTES - rawBytes,
-        MAX_SEARCH_CAPTURE_BYTES - capture.bytes - protocol.pendingBytes(),
-      ));
+      const available = Math.max(
+        0,
+        Math.min(
+          MAX_SEARCH_CAPTURE_BYTES - rawBytes,
+          MAX_SEARCH_CAPTURE_BYTES - capture.bytes - protocol.pendingBytes(),
+        ),
+      );
       const selected = chunk.subarray(0, available);
       rawBytes += selected.length;
       if (!protocol.push(selected) || selected.length < chunk.length) limitStop();
@@ -906,7 +974,9 @@ async function runSearchCapture(
       const available = Math.max(0, 16_384 - stderr.length);
       if (available > 0) stderr = Buffer.concat([stderr, chunk.subarray(0, available)]);
     });
-    child.once("error", (error) => { spawnError = new Error(`Failed to run ${nativeTool}: ${error.message}`); });
+    child.once("error", (error) => {
+      spawnError = new Error(`Failed to run ${nativeTool}: ${error.message}`);
+    });
     child.once("close", (code, childSignal) => {
       if (killTimer) clearTimeout(killTimer);
       signal?.removeEventListener("abort", onAbort);
@@ -915,9 +985,10 @@ async function runSearchCapture(
       protocol?.finish();
       const validCode = code === 0 || (nativeTool === "ripgrep" && code === 1);
       if (!stoppedForLimit && (childSignal !== null || !validCode)) {
-        const message = stderr.toString("utf8").trim()
-          || (childSignal ? `${nativeTool} terminated by ${childSignal}` : `${nativeTool} exited with code ${code}`);
-        const diagnostic = nativeTool === "ripgrep" ? regexParseError(message) ?? message : message;
+        const message =
+          stderr.toString("utf8").trim() ||
+          (childSignal ? `${nativeTool} terminated by ${childSignal}` : `${nativeTool} exited with code ${code}`);
+        const diagnostic = nativeTool === "ripgrep" ? (regexParseError(message) ?? message) : message;
         if (!protocol || capture.records.length === 0) return rejectRun(new Error(diagnostic));
         capture.complete = false;
         capture.captureError = diagnostic;
@@ -944,7 +1015,7 @@ async function captureFindWithFd(
   const args = ["--glob", "--color=never", "--hidden", "--print0", "--exclude", ".git"];
   if (includeIgnored) args.push("--no-ignore");
   else args.push("--exclude", "node_modules");
-  if (!await isInsideGitRepository(searchRoot)) args.push("--no-require-git");
+  if (!(await isInsideGitRepository(searchRoot))) args.push("--no-require-git");
   let effectivePattern = pattern;
   if (pattern.includes("/")) {
     args.push("--full-path");
@@ -954,14 +1025,18 @@ async function captureFindWithFd(
   }
   args.push("--", effectivePattern, searchRoot);
   const executable = await resolveSearchExecutable(configuredExecutable, ["fd", "fdfind"], cwd);
-  const protocol = createByteProtocol(capture, () => 0, (frame) => {
-    if (frame.length === 0) {
-      malformedProtocol(capture, "empty path");
-      return true;
-    }
-    const readPath = normalizeRecordPath(decodeUtf8(frame), searchRoot, cwd, capture);
-    return readPath === undefined || appendSearchRecord(capture, { text: readPath, readPath, match: true });
-  });
+  const protocol = createByteProtocol(
+    capture,
+    () => 0,
+    (frame) => {
+      if (frame.length === 0) {
+        malformedProtocol(capture, "empty path");
+        return true;
+      }
+      const readPath = normalizeRecordPath(decodeUtf8(frame), searchRoot, cwd, capture);
+      return readPath === undefined || appendSearchRecord(capture, { text: readPath, readPath, match: true });
+    },
+  );
   await runSearchCapture(executable, args, searchRoot, capture, signal, protocol, "fd");
 }
 
@@ -974,10 +1049,18 @@ async function captureFind(
   signal: AbortSignal | undefined,
 ): Promise<void> {
   if (!options?.operations) {
-    await captureFindWithFd(input.pattern, searchRoot, cwd, capture, signal, options?.executable, input.include_ignored === true);
+    await captureFindWithFd(
+      input.pattern,
+      searchRoot,
+      cwd,
+      capture,
+      signal,
+      options?.executable,
+      input.include_ignored === true,
+    );
     return;
   }
-  if (!await options.operations.exists(searchRoot)) throw new Error(`Path not found: ${searchRoot}`);
+  if (!(await options.operations.exists(searchRoot))) throw new Error(`Path not found: ${searchRoot}`);
   const results = await options.operations.glob(input.pattern, searchRoot, {
     ignore: ["**/.git/**", ...(input.include_ignored ? [] : ["**/node_modules/**"])],
     limit: Number.MAX_SAFE_INTEGER,
@@ -1006,10 +1089,17 @@ function stripOneLineEnding(value: string): string {
 function buildGrepArgs(input: AgentGrepInput, directory: boolean, target: string): string[] {
   const args = ["--no-config", "--color=never", "--hidden"];
   switch (input.mode) {
-    case "files": args.push("--files-with-matches", "--null", "--with-filename"); break;
-    case "count": args.push("--count", "--null", "--with-filename"); break;
-    case "exists": args.push("--quiet"); break;
-    default: args.push("--json", "--line-number");
+    case "files":
+      args.push("--files-with-matches", "--null", "--with-filename");
+      break;
+    case "count":
+      args.push("--count", "--null", "--with-filename");
+      break;
+    case "exists":
+      args.push("--quiet");
+      break;
+    default:
+      args.push("--json", "--line-number");
   }
   if (input.ignore_case) args.push("--ignore-case");
   if (input.literal) args.push("--fixed-strings");
@@ -1025,101 +1115,120 @@ function buildGrepArgs(input: AgentGrepInput, directory: boolean, target: string
 }
 
 function captureGrepContent(capture: SearchCapture, executionCwd: string, cwd: string): SearchByteProtocol {
-  return createByteProtocol(capture, () => 10, (frame) => {
-    let event: unknown;
-    try {
-      const text = decodeUtf8(frame);
-      if (text === undefined) throw new Error("invalid UTF-8");
-      event = JSON.parse(text);
-    } catch {
-      malformedProtocol(capture, "invalid JSON event");
-      return true;
-    }
-    if (!isRecord(event) || typeof event.type !== "string") {
-      malformedProtocol(capture, "invalid event");
-      return true;
-    }
-    if (["begin", "end", "summary"].includes(event.type)) return true;
-    if ((event.type !== "match" && event.type !== "context") || !isRecord(event.data)) {
-      malformedProtocol(capture, "invalid match/context event");
-      return true;
-    }
-    const data = event.data;
-    if (!Number.isSafeInteger(data.line_number) || (data.line_number as number) < 1) {
-      malformedProtocol(capture, "invalid line number");
-      return true;
-    }
-    const readPath = normalizeRecordPath(eventText(data.path), executionCwd, cwd, capture);
-    const lineText = eventText(data.lines);
-    if (lineText === undefined) {
-      unsupportedPath(capture);
-      return true;
-    }
-    if (readPath === undefined) return true;
-    const sourceText = stripOneLineEnding(lineText);
-    const separator = event.type === "match" ? ":" : "-";
-    const lineNumber = data.line_number as number;
-    return appendSearchRecord(capture, {
-      text: `${readPath}${separator}${lineNumber}${separator} ${sourceText}`,
-      readPath,
-      match: event.type === "match",
-      sourceText,
-      lineNumber,
-      separator,
-    });
-  });
+  return createByteProtocol(
+    capture,
+    () => 10,
+    (frame) => {
+      let event: unknown;
+      try {
+        const text = decodeUtf8(frame);
+        if (text === undefined) throw new Error("invalid UTF-8");
+        event = JSON.parse(text);
+      } catch {
+        malformedProtocol(capture, "invalid JSON event");
+        return true;
+      }
+      if (!isRecord(event) || typeof event.type !== "string") {
+        malformedProtocol(capture, "invalid event");
+        return true;
+      }
+      if (["begin", "end", "summary"].includes(event.type)) return true;
+      if ((event.type !== "match" && event.type !== "context") || !isRecord(event.data)) {
+        malformedProtocol(capture, "invalid match/context event");
+        return true;
+      }
+      const data = event.data;
+      if (!Number.isSafeInteger(data.line_number) || (data.line_number as number) < 1) {
+        malformedProtocol(capture, "invalid line number");
+        return true;
+      }
+      const readPath = normalizeRecordPath(eventText(data.path), executionCwd, cwd, capture);
+      const lineText = eventText(data.lines);
+      if (lineText === undefined) {
+        unsupportedPath(capture);
+        return true;
+      }
+      if (readPath === undefined) return true;
+      const sourceText = stripOneLineEnding(lineText);
+      const separator = event.type === "match" ? ":" : "-";
+      const lineNumber = data.line_number as number;
+      return appendSearchRecord(capture, {
+        text: `${readPath}${separator}${lineNumber}${separator} ${sourceText}`,
+        readPath,
+        match: event.type === "match",
+        sourceText,
+        lineNumber,
+        separator,
+      });
+    },
+  );
 }
 
 function captureGrepFiles(capture: SearchCapture, executionCwd: string, cwd: string): SearchByteProtocol {
   const seen = new Set<string>();
-  return createByteProtocol(capture, () => 0, (frame) => {
-    if (frame.length === 0) {
-      malformedProtocol(capture, "empty path");
+  return createByteProtocol(
+    capture,
+    () => 0,
+    (frame) => {
+      if (frame.length === 0) {
+        malformedProtocol(capture, "empty path");
+        return true;
+      }
+      const readPath = normalizeRecordPath(decodeUtf8(frame), executionCwd, cwd, capture);
+      if (readPath === undefined || seen.has(readPath)) return true;
+      if (!appendSearchRecord(capture, { text: readPath, readPath, match: true })) return false;
+      seen.add(readPath);
       return true;
-    }
-    const readPath = normalizeRecordPath(decodeUtf8(frame), executionCwd, cwd, capture);
-    if (readPath === undefined || seen.has(readPath)) return true;
-    if (!appendSearchRecord(capture, { text: readPath, readPath, match: true })) return false;
-    seen.add(readPath);
-    return true;
-  });
+    },
+  );
 }
 
 function captureGrepCounts(capture: SearchCapture, executionCwd: string, cwd: string): SearchByteProtocol {
   const seen = new Set<string>();
   let pendingPath: { readPath: string | undefined; bytes: number } | undefined;
   let total = 0;
-  return createByteProtocol(capture, () => pendingPath ? 10 : 0, (frame) => {
-    if (!pendingPath) {
-      if (frame.length === 0) malformedProtocol(capture, "empty count path");
-      pendingPath = {
-        readPath: frame.length === 0 ? undefined : normalizeRecordPath(decodeUtf8(frame), executionCwd, cwd, capture),
-        bytes: frame.length + 1,
-      };
+  return createByteProtocol(
+    capture,
+    () => (pendingPath ? 10 : 0),
+    (frame) => {
+      if (!pendingPath) {
+        if (frame.length === 0) malformedProtocol(capture, "empty count path");
+        pendingPath = {
+          readPath: frame.length === 0 ? undefined : normalizeRecordPath(decodeUtf8(frame), executionCwd, cwd, capture),
+          bytes: frame.length + 1,
+        };
+        return true;
+      }
+      const readPath = pendingPath.readPath;
+      pendingPath = undefined;
+      const countText = frame.toString("ascii");
+      const count = Number(countText);
+      if (
+        !frame.every((byte) => byte >= 48 && byte <= 57) ||
+        countText.length === 0 ||
+        !Number.isSafeInteger(count) ||
+        count < 1
+      ) {
+        malformedProtocol(capture, "invalid matching-line count");
+        return true;
+      }
+      if (readPath === undefined) return true;
+      if (seen.has(readPath)) {
+        malformedProtocol(capture, "duplicate count path");
+        return true;
+      }
+      if (!Number.isSafeInteger(total + count)) {
+        malformedProtocol(capture, "matching-line total exceeds safe integer");
+        return true;
+      }
+      if (!appendSearchRecord(capture, { text: `${count}\t${readPath}`, readPath, match: true, matchingLines: count }))
+        return false;
+      seen.add(readPath);
+      total += count;
       return true;
-    }
-    const readPath = pendingPath.readPath;
-    pendingPath = undefined;
-    const countText = frame.toString("ascii");
-    const count = Number(countText);
-    if (!frame.every((byte) => byte >= 48 && byte <= 57) || countText.length === 0 || !Number.isSafeInteger(count) || count < 1) {
-      malformedProtocol(capture, "invalid matching-line count");
-      return true;
-    }
-    if (readPath === undefined) return true;
-    if (seen.has(readPath)) {
-      malformedProtocol(capture, "duplicate count path");
-      return true;
-    }
-    if (!Number.isSafeInteger(total + count)) {
-      malformedProtocol(capture, "matching-line total exceeds safe integer");
-      return true;
-    }
-    if (!appendSearchRecord(capture, { text: `${count}\t${readPath}`, readPath, match: true, matchingLines: count })) return false;
-    seen.add(readPath);
-    total += count;
-    return true;
-  }, () => pendingPath?.bytes ?? 0);
+    },
+    () => pendingPath?.bytes ?? 0,
+  );
 }
 
 async function captureGrepExists(
@@ -1128,7 +1237,15 @@ async function captureGrepExists(
   executionCwd: string,
   signal: AbortSignal | undefined,
 ): Promise<boolean> {
-  const code = await runSearchCapture(executable, args, executionCwd, createSearchCapture(), signal, undefined, "ripgrep");
+  const code = await runSearchCapture(
+    executable,
+    args,
+    executionCwd,
+    createSearchCapture(),
+    signal,
+    undefined,
+    "ripgrep",
+  );
   return code === 0;
 }
 
@@ -1140,18 +1257,25 @@ async function captureGrep(
   capture: SearchCapture,
   signal: AbortSignal | undefined,
 ): Promise<boolean | undefined> {
-  const info = await stat(searchRoot).catch(() => { throw new Error(`Path not found: ${searchRoot}`); });
+  const info = await stat(searchRoot).catch(() => {
+    throw new Error(`Path not found: ${searchRoot}`);
+  });
   const directory = info.isDirectory();
   const executionCwd = directory ? searchRoot : path.dirname(searchRoot);
   const target = directory ? "." : path.basename(searchRoot);
   const args = buildGrepArgs(input, directory, target);
   if (input.mode === "exists") return captureGrepExists(executable, args, executionCwd, signal);
-  const protocol = input.mode === "files" ? captureGrepFiles(capture, executionCwd, cwd)
-    : input.mode === "count" ? captureGrepCounts(capture, executionCwd, cwd)
-      : captureGrepContent(capture, executionCwd, cwd);
+  const protocol =
+    input.mode === "files"
+      ? captureGrepFiles(capture, executionCwd, cwd)
+      : input.mode === "count"
+        ? captureGrepCounts(capture, executionCwd, cwd)
+        : captureGrepContent(capture, executionCwd, cwd);
   await runSearchCapture(executable, args, executionCwd, capture, signal, protocol, "ripgrep");
   if (input.mode === "files" || input.mode === "count") {
-    capture.records.sort((left, right) => left.readPath < right.readPath ? -1 : left.readPath > right.readPath ? 1 : 0);
+    capture.records.sort((left, right) =>
+      left.readPath < right.readPath ? -1 : left.readPath > right.readPath ? 1 : 0,
+    );
   }
   return undefined;
 }
@@ -1186,23 +1310,30 @@ export function createAgentFindTool(
             options?.executable,
             ["fd", "fdfind"],
             ctx.cwd,
-            () => base.execute(
-              _toolCallId,
-              { ...input, limit: 1 },
-              signal,
-              _onUpdate as Parameters<typeof base.execute>[3],
-              ctx,
-            ),
+            () =>
+              base.execute(
+                _toolCallId,
+                { ...input, limit: 1 },
+                signal,
+                _onUpdate as Parameters<typeof base.execute>[3],
+                ctx,
+              ),
             signal,
           );
           runOptions = { ...options, executable };
         }
         await captureFind(input, searchRoot, ctx.cwd, runOptions, capture, signal);
-        const artifactDetails = await writeSearchArtifact(artifact, "find", capture, {
-          search_root: searchRoot,
-          pattern: input.pattern,
-          include_ignored: input.include_ignored,
-        }, signal);
+        const artifactDetails = await writeSearchArtifact(
+          artifact,
+          "find",
+          capture,
+          {
+            search_root: searchRoot,
+            pattern: input.pattern,
+            include_ignored: input.include_ignored,
+          },
+          signal,
+        );
         if (capture.records.length === 0 && capture.complete) {
           await removeSearchArtifact(artifact.directory);
           return {
@@ -1216,14 +1347,17 @@ export function createAgentFindTool(
               capture: "complete",
               read_paths: [],
             },
-            structuredContent: fitStructuredContent({
-              ok: true,
-              tool: "find",
-              result_count: 0,
-              shown_count: 0,
-              preview: "complete",
-              capture: "complete",
-            }, []).content,
+            structuredContent: fitStructuredContent(
+              {
+                ok: true,
+                tool: "find",
+                result_count: 0,
+                shown_count: 0,
+                preview: "complete",
+                capture: "complete",
+              },
+              [],
+            ).content,
           };
         }
         const preview = buildPreview("find", capture, limit, capture.records.length, artifactDetails);
@@ -1275,22 +1409,23 @@ export function createAgentFindTool(
         return searchFailure("find", error, signal);
       }
     },
-    renderCall: base.renderCall
-      ? (args, theme, context) => base.renderCall!(args, theme, context)
-      : undefined,
+    renderCall: base.renderCall ? (args, theme, context) => base.renderCall!(args, theme, context) : undefined,
     renderResult: base.renderResult
       ? (result, options, theme, context) => {
-        const details = result.details;
-        const compatible = details?.ok
-          ? { ...details, ...(details.result_limit === undefined ? {} : { resultLimitReached: details.result_limit }) }
-          : details;
-        return base.renderResult!(
-          { ...result, details: compatible } as unknown as AgentToolResult<FindToolDetails | undefined>,
-          options,
-          theme,
-          context,
-        );
-      }
+          const details = result.details;
+          const compatible = details?.ok
+            ? {
+                ...details,
+                ...(details.result_limit === undefined ? {} : { resultLimitReached: details.result_limit }),
+              }
+            : details;
+          return base.renderResult!(
+            { ...result, details: compatible } as unknown as AgentToolResult<FindToolDetails | undefined>,
+            options,
+            theme,
+            context,
+          );
+        }
       : undefined,
   };
 }
@@ -1321,27 +1456,34 @@ export function createAgentGrepTool(
         if (mode !== "exists") artifact = await createSearchArtifact(options?.onArtifactCreated);
         const capture = createSearchCapture();
         const { ignore_case, mode: _mode, include_ignored: _includeIgnored, ...baseInput } = input;
-        const executable = mode === "content"
-          ? await ensureSearchExecutable(
-            options?.executable,
-            ["rg"],
-            ctx.cwd,
-            () => base.execute(
-              _toolCallId,
-              { ...baseInput, ...(ignore_case === undefined ? {} : { ignoreCase: ignore_case }), limit: 1 },
-              signal,
-              _onUpdate as Parameters<typeof base.execute>[3],
-              ctx,
-            ),
-            signal,
-          )
-          : await resolveSearchExecutable(options?.executable, ["rg"], ctx.cwd);
+        const executable =
+          mode === "content"
+            ? await ensureSearchExecutable(
+                options?.executable,
+                ["rg"],
+                ctx.cwd,
+                () =>
+                  base.execute(
+                    _toolCallId,
+                    { ...baseInput, ...(ignore_case === undefined ? {} : { ignoreCase: ignore_case }), limit: 1 },
+                    signal,
+                    _onUpdate as Parameters<typeof base.execute>[3],
+                    ctx,
+                  ),
+                signal,
+              )
+            : await resolveSearchExecutable(options?.executable, ["rg"], ctx.cwd);
         const exists = await captureGrep(input, searchRoot, ctx.cwd, executable, capture, signal);
         if (mode === "exists") {
           const witness = exists === true;
           const termination = witness ? "match" : "eof";
           return {
-            content: [{ type: "text", text: `[grep: mode=exists; exists=${witness}; termination=${termination}; capture=complete]` }],
+            content: [
+              {
+                type: "text",
+                text: `[grep: mode=exists; exists=${witness}; termination=${termination}; capture=complete]`,
+              },
+            ],
             details: {
               ok: true,
               tool: "grep",
@@ -1354,33 +1496,44 @@ export function createAgentGrepTool(
               capture: "complete",
               read_paths: [],
             },
-            structuredContent: fitStructuredContent({
-              ok: true,
-              tool: "grep",
-              mode,
-              exists: witness,
-              termination,
-              result_count: witness ? 1 : 0,
-              shown_count: witness ? 1 : 0,
-              preview: "complete",
-              capture: "complete",
-            }, []).content,
+            structuredContent: fitStructuredContent(
+              {
+                ok: true,
+                tool: "grep",
+                mode,
+                exists: witness,
+                termination,
+                result_count: witness ? 1 : 0,
+                shown_count: witness ? 1 : 0,
+                preview: "complete",
+                capture: "complete",
+              },
+              [],
+            ).content,
           };
         }
         if (!artifact) throw new Error("Search artifact is not available");
         const totalMatches = countShown(mode, capture.records);
         const matchingLines = capturedMatchingLines(capture);
-        const artifactDetails = await writeSearchArtifact(artifact, "grep", capture, {
-          search_root: searchRoot,
-          pattern: input.pattern,
-          mode,
-          include_ignored: input.include_ignored,
-          result_count: totalMatches,
-          ...(mode === "count" ? {
-            total_matching_lines: capture.complete ? matchingLines : null,
-            captured_matching_lines: matchingLines,
-          } : {}),
-        }, signal);
+        const artifactDetails = await writeSearchArtifact(
+          artifact,
+          "grep",
+          capture,
+          {
+            search_root: searchRoot,
+            pattern: input.pattern,
+            mode,
+            include_ignored: input.include_ignored,
+            result_count: totalMatches,
+            ...(mode === "count"
+              ? {
+                  total_matching_lines: capture.complete ? matchingLines : null,
+                  captured_matching_lines: matchingLines,
+                }
+              : {}),
+          },
+          signal,
+        );
         if (totalMatches === 0 && capture.complete && mode !== "count") {
           await removeSearchArtifact(artifact.directory);
           return {
@@ -1395,15 +1548,18 @@ export function createAgentGrepTool(
               capture: "complete",
               read_paths: [],
             },
-            structuredContent: fitStructuredContent({
-              ok: true,
-              tool: "grep",
-              mode,
-              result_count: 0,
-              shown_count: 0,
-              preview: "complete",
-              capture: "complete",
-            }, []).content,
+            structuredContent: fitStructuredContent(
+              {
+                ok: true,
+                tool: "grep",
+                mode,
+                result_count: 0,
+                shown_count: 0,
+                preview: "complete",
+                capture: "complete",
+              },
+              [],
+            ).content,
           };
         }
         const limit = normalizeLimit(input.limit, mode === "content" ? DEFAULT_GREP_LIMIT : DEFAULT_GREP_FILES_LIMIT);
@@ -1422,16 +1578,23 @@ export function createAgentGrepTool(
           read_paths: readPaths,
           ...(preview.truncation ? { truncation: preview.truncation } : {}),
           ...(needsArtifact ? { artifact: artifactDetails } : {}),
-          ...(mode === "count" ? {
-            mode,
-            counts: preview.outputRecords.map((record) => ({ path: record.readPath, matching_lines: record.matchingLines! })),
-            total_matching_lines: capture.complete ? matchingLines : null,
-            captured_matching_lines: matchingLines,
-          } : mode === "content" ? {
-            mode,
-            ...(countLimited ? { match_limit: limit } : {}),
-            ...(preview.lineTruncated ? { lines_truncated: true } : {}),
-          } : { mode }),
+          ...(mode === "count"
+            ? {
+                mode,
+                counts: preview.outputRecords.map((record) => ({
+                  path: record.readPath,
+                  matching_lines: record.matchingLines!,
+                })),
+                total_matching_lines: capture.complete ? matchingLines : null,
+                captured_matching_lines: matchingLines,
+              }
+            : mode === "content"
+              ? {
+                  mode,
+                  ...(countLimited ? { match_limit: limit } : {}),
+                  ...(preview.lineTruncated ? { lines_truncated: true } : {}),
+                }
+              : { mode }),
         };
         const structuredCommon = {
           ok: true,
@@ -1441,20 +1604,25 @@ export function createAgentGrepTool(
           preview: details.preview,
           capture: details.capture,
         };
-        const structuredBase = details.mode === "content" ? {
-          ...structuredCommon,
-          mode: "content",
-          ...(details.match_limit === undefined ? {} : { match_limit: details.match_limit }),
-          ...(details.lines_truncated ? { lines_truncated: true } : {}),
-        } : details.mode === "count" ? {
-          ...structuredCommon,
-          mode: "count",
-          total_matching_lines: details.total_matching_lines,
-          captured_matching_lines: details.captured_matching_lines,
-        } : {
-          ...structuredCommon,
-          mode: "files",
-        };
+        const structuredBase =
+          details.mode === "content"
+            ? {
+                ...structuredCommon,
+                mode: "content",
+                ...(details.match_limit === undefined ? {} : { match_limit: details.match_limit }),
+                ...(details.lines_truncated ? { lines_truncated: true } : {}),
+              }
+            : details.mode === "count"
+              ? {
+                  ...structuredCommon,
+                  mode: "count",
+                  total_matching_lines: details.total_matching_lines,
+                  captured_matching_lines: details.captured_matching_lines,
+                }
+              : {
+                  ...structuredCommon,
+                  mode: "files",
+                };
         let structured = fitStructuredContent(
           structuredBase,
           structuredGrepRecords(mode, preview.outputRecords),
@@ -1477,35 +1645,38 @@ export function createAgentGrepTool(
     },
     renderCall: base.renderCall
       ? (args, theme, context) => {
-        const { ignore_case, mode: _mode, include_ignored: _includeIgnored, ...baseArgs } = args;
-        return base.renderCall!(
-          { ...baseArgs, ...(ignore_case === undefined ? {} : { ignoreCase: ignore_case }) },
-          theme,
-          context as never,
-        );
-      }
+          const { ignore_case, mode: _mode, include_ignored: _includeIgnored, ...baseArgs } = args;
+          return base.renderCall!(
+            { ...baseArgs, ...(ignore_case === undefined ? {} : { ignoreCase: ignore_case }) },
+            theme,
+            context as never,
+          );
+        }
       : undefined,
     renderResult: base.renderResult
       ? (result, options, theme, context) => {
-        const details = result.details;
-        if (details?.ok && details.mode !== "content") {
-          const text = result.content.filter((item) => item.type === "text").map((item) => item.text).join("\n");
-          return new Text(text, 0, 0);
-        }
-        const compatible = details?.ok
-          ? {
-            ...details,
-            ...(details.match_limit === undefined ? {} : { matchLimitReached: details.match_limit }),
-            ...(details.lines_truncated === undefined ? {} : { linesTruncated: details.lines_truncated }),
+          const details = result.details;
+          if (details?.ok && details.mode !== "content") {
+            const text = result.content
+              .filter((item) => item.type === "text")
+              .map((item) => item.text)
+              .join("\n");
+            return new Text(text, 0, 0);
           }
-          : details;
-        return base.renderResult!(
-          { ...result, details: compatible } as unknown as AgentToolResult<GrepToolDetails | undefined>,
-          options,
-          theme,
-          context as never,
-        );
-      }
+          const compatible = details?.ok
+            ? {
+                ...details,
+                ...(details.match_limit === undefined ? {} : { matchLimitReached: details.match_limit }),
+                ...(details.lines_truncated === undefined ? {} : { linesTruncated: details.lines_truncated }),
+              }
+            : details;
+          return base.renderResult!(
+            { ...result, details: compatible } as unknown as AgentToolResult<GrepToolDetails | undefined>,
+            options,
+            theme,
+            context as never,
+          );
+        }
       : undefined,
   };
 }

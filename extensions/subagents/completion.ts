@@ -13,7 +13,7 @@ export const SUBAGENT_COMPLETION_REMINDER = `Preserve exact formats/citations; a
 
 /** Only a leading report marker requests follow-up retention. */
 export function hasSubagentDetailsAvailable(text: string): boolean {
-    const header = text.replace(/\r\n?/g, "\n").trimStart();
-    const afterBlocker = header.replace(/^BLOCKED:[^\n]+\n\s*NEEDS:[^\n]+\n\s*/i, "");
-    return /^DETAILS_AVAILABLE:[^\S\n]*\S[^\n]*(?:\n|$)/.test(afterBlocker);
+  const header = text.replace(/\r\n?/g, "\n").trimStart();
+  const afterBlocker = header.replace(/^BLOCKED:[^\n]+\n\s*NEEDS:[^\n]+\n\s*/i, "");
+  return /^DETAILS_AVAILABLE:[^\S\n]*\S[^\n]*(?:\n|$)/.test(afterBlocker);
 }

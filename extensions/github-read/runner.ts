@@ -16,12 +16,20 @@ export class GitHubRequestError extends Error {
 }
 
 /** Run gh without a shell, with a timeout and output limit. */
-export function runGh(args: string[], signal: AbortSignal | undefined, maxOutputBytes = MAX_COMMAND_OUTPUT_BYTES): Promise<string> {
+export function runGh(
+  args: string[],
+  signal: AbortSignal | undefined,
+  maxOutputBytes = MAX_COMMAND_OUTPUT_BYTES,
+): Promise<string> {
   throwIfAborted(signal);
   if (!Array.isArray(args) || args.some((argument) => typeof argument !== "string" || argument.includes("\0"))) {
     return Promise.reject(new TypeError("GitHub CLI arguments must be strings without NUL."));
   }
-  if (!Number.isSafeInteger(maxOutputBytes) || maxOutputBytes < MAX_COMMAND_OUTPUT_BYTES || maxOutputBytes > MAX_BOUNDED_COMMAND_OUTPUT_BYTES) {
+  if (
+    !Number.isSafeInteger(maxOutputBytes) ||
+    maxOutputBytes < MAX_COMMAND_OUTPUT_BYTES ||
+    maxOutputBytes > MAX_BOUNDED_COMMAND_OUTPUT_BYTES
+  ) {
     return Promise.reject(new TypeError("GitHub CLI output limit must be from 256 KiB through 1 MiB."));
   }
 
@@ -43,9 +51,16 @@ export function runGh(args: string[], signal: AbortSignal | undefined, maxOutput
             reject(abortError());
             return;
           }
-          const status = !error.killed && error.code !== "ERR_CHILD_PROCESS_STDIO_MAXBUFFER"
-            ? /^HTTP\/[0-9.]+ ([345][0-9]{2})(?: |\r?$)/.exec(stdout) : null;
-          reject(new GitHubRequestError(`GitHub CLI read failed: ${commandFailureMessage(error, stderr)}`, status ? Number(status[1]) : undefined));
+          const status =
+            !error.killed && error.code !== "ERR_CHILD_PROCESS_STDIO_MAXBUFFER"
+              ? /^HTTP\/[0-9.]+ ([345][0-9]{2})(?: |\r?$)/.exec(stdout)
+              : null;
+          reject(
+            new GitHubRequestError(
+              `GitHub CLI read failed: ${commandFailureMessage(error, stderr)}`,
+              status ? Number(status[1]) : undefined,
+            ),
+          );
           return;
         }
 
@@ -59,7 +74,10 @@ export function runGh(args: string[], signal: AbortSignal | undefined, maxOutput
   });
 }
 
-function commandFailureMessage(error: Error & { killed?: boolean; signal?: string | null }, stderr: string | Buffer): string {
+function commandFailureMessage(
+  error: Error & { killed?: boolean; signal?: string | null },
+  stderr: string | Buffer,
+): string {
   if (error.killed) return `timed out after ${COMMAND_TIMEOUT_MS}ms or exceeded the output limit`;
   const details = typeof stderr === "string" ? stderr : stderr.toString("utf8");
   const compact = details.replace(/\s+/g, " ").trim().slice(0, 400);

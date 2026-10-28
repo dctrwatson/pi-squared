@@ -47,7 +47,10 @@ function readRegularFile(path: string, label: string): string {
 
 function checkFields(value: Record<string, unknown>, allowed: readonly string[], label: string): void {
   const unknown = Object.keys(value).filter((key) => !allowed.includes(key));
-  if (unknown.length > 0) throw new BundleContractError(`${label} has unknown field${unknown.length === 1 ? "" : "s"}: ${unknown.join(", ")}`);
+  if (unknown.length > 0)
+    throw new BundleContractError(
+      `${label} has unknown field${unknown.length === 1 ? "" : "s"}: ${unknown.join(", ")}`,
+    );
 }
 
 /** Read the registry once and resolve each manifest path from the registry directory. */
@@ -112,7 +115,9 @@ export function validateSkills(skills: readonly Skill[], existingSkills: readonl
   const uniqueSkills = [...selectedByPath.values()];
   const metadataChars = formatSkillsForPrompt(uniqueSkills).length;
   if (metadataChars > MAX_BUNDLE_SKILL_METADATA_CHARS) {
-    throw new BundleContractError(`Selected skill metadata uses ${metadataChars} characters; limit is ${MAX_BUNDLE_SKILL_METADATA_CHARS}`);
+    throw new BundleContractError(
+      `Selected skill metadata uses ${metadataChars} characters; limit is ${MAX_BUNDLE_SKILL_METADATA_CHARS}`,
+    );
   }
   return uniqueSkills;
 }
@@ -128,7 +133,8 @@ export function loadManifest(path: string): BundleManifest {
   }
   if (!isRecord(parsed)) throw new BundleContractError("Manifest must be an object");
   checkFields(parsed, ["version", "adapter", "skills"], "Manifest");
-  if (parsed.version !== MANIFEST_VERSION) throw new BundleContractError(`Manifest version must be ${MANIFEST_VERSION}`);
+  if (parsed.version !== MANIFEST_VERSION)
+    throw new BundleContractError(`Manifest version must be ${MANIFEST_VERSION}`);
 
   let adapter: string | undefined;
   if (parsed.adapter !== undefined) {
@@ -139,20 +145,27 @@ export function loadManifest(path: string): BundleManifest {
   }
 
   const configuredSkills = parsed.skills === undefined ? [] : parsed.skills;
-  if (!Array.isArray(configuredSkills) || !configuredSkills.every((skillPath) => typeof skillPath === "string" && skillPath.trim())) {
+  if (
+    !Array.isArray(configuredSkills) ||
+    !configuredSkills.every((skillPath) => typeof skillPath === "string" && skillPath.trim())
+  ) {
     throw new BundleContractError('Manifest field "skills" must be an array of non-empty paths');
   }
-  const skillPaths = [...new Set(configuredSkills.map((skillPath) => {
-    const resolvedSkillPath = expandPath(skillPath, dirname(manifestPath));
-    if (basename(resolvedSkillPath) !== "SKILL.md") {
-      throw new BundleContractError(`Skill path must end with SKILL.md: ${skillPath}`);
-    }
-    const canonicalPath = readRegularFile(resolvedSkillPath, "Skill");
-    if (basename(canonicalPath) !== "SKILL.md") {
-      throw new BundleContractError(`Skill path must resolve to SKILL.md: ${skillPath}`);
-    }
-    return canonicalPath;
-  }))];
+  const skillPaths = [
+    ...new Set(
+      configuredSkills.map((skillPath) => {
+        const resolvedSkillPath = expandPath(skillPath, dirname(manifestPath));
+        if (basename(resolvedSkillPath) !== "SKILL.md") {
+          throw new BundleContractError(`Skill path must end with SKILL.md: ${skillPath}`);
+        }
+        const canonicalPath = readRegularFile(resolvedSkillPath, "Skill");
+        if (basename(canonicalPath) !== "SKILL.md") {
+          throw new BundleContractError(`Skill path must resolve to SKILL.md: ${skillPath}`);
+        }
+        return canonicalPath;
+      }),
+    ),
+  ];
 
   let skills: Skill[] = [];
   if (skillPaths.length > 0) {

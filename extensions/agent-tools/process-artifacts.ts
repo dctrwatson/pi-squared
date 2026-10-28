@@ -49,26 +49,28 @@ export async function removeExpiredArtifacts(nowMs = Date.now(), root = ARTIFACT
   try {
     const entries = await readdir(root, { withFileTypes: true });
     const cutoff = nowMs - ARTIFACT_RETENTION_MS;
-    await Promise.all(entries.map(async (entry) => {
-      if (!entry.isDirectory()) return;
-      const directory = join(root, entry.name);
-      if (pinnedDirectories.has(directory)) return;
-      try {
-        const info = await stat(directory);
-        if (info.mtimeMs < cutoff && !pinnedDirectories.has(directory)) {
-          await removeProcessArtifact(directory);
+    await Promise.all(
+      entries.map(async (entry) => {
+        if (!entry.isDirectory()) return;
+        const directory = join(root, entry.name);
+        if (pinnedDirectories.has(directory)) return;
+        try {
+          const info = await stat(directory);
+          if (info.mtimeMs < cutoff && !pinnedDirectories.has(directory)) {
+            await removeProcessArtifact(directory);
+          }
+        } catch {
+          // Artifact cleanup is best effort.
         }
-      } catch {
-        // Artifact cleanup is best effort.
-      }
-    }));
+      }),
+    );
   } catch {
     // The root can be absent before the first process call.
   }
 }
 
 function validateArtifactRoot(root: string): void {
-  if (/[\r\n;\[\]]/.test(root)) {
+  if (/[\r\n;[\]]/.test(root)) {
     throw new Error("The artifact root cannot be represented in a process header");
   }
 }
@@ -97,10 +99,7 @@ export async function createProcessArtifact(root = ARTIFACT_ROOT): Promise<Proce
       writeFile(artifact.stdout_path, "", { flag: "wx", mode: 0o600 }),
       writeFile(artifact.stderr_path, "", { flag: "wx", mode: 0o600 }),
     ]);
-    await Promise.all([
-      chmod(artifact.stdout_path, 0o600),
-      chmod(artifact.stderr_path, 0o600),
-    ]);
+    await Promise.all([chmod(artifact.stdout_path, 0o600), chmod(artifact.stderr_path, 0o600)]);
     return artifact;
   } catch (error) {
     await removeProcessArtifact(directory);
@@ -144,7 +143,7 @@ export async function finalizeProcessArtifact(
   needed: boolean,
 ): Promise<boolean> {
   if (retention === "always" || needed) return true;
-  if (!await removeProcessArtifact(artifact.directory)) {
+  if (!(await removeProcessArtifact(artifact.directory))) {
     throw new Error("Cannot remove the unneeded output artifact");
   }
   return false;

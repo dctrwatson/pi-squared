@@ -1,5 +1,5 @@
-import type { ExtensionAPI, ExtensionContext, ToolResultEvent } from "@earendil-works/pi-coding-agent";
 import type { JsonValue } from "@earendil-works/pi-ai";
+import type { ExtensionAPI, ExtensionContext, ToolResultEvent } from "@earendil-works/pi-coding-agent";
 
 export const COMPLETED_CALL_REFERENCES_DETAILS_KEY = "completed_call_references";
 export const DEFAULT_COMPLETED_CALL_REFERENCE_LIMITS = {
@@ -108,7 +108,8 @@ function cloneBoundedJson(value: unknown, maxBytes: number): JsonValue | undefin
 
   const clone = (item: unknown, depth: number): JsonValue => {
     nodes += 1;
-    if (nodes > MAX_PROJECTION_NODES || depth > MAX_PROJECTION_DEPTH) throw new RangeError("Reference exceeds its JSON bounds");
+    if (nodes > MAX_PROJECTION_NODES || depth > MAX_PROJECTION_DEPTH)
+      throw new RangeError("Reference exceeds its JSON bounds");
     if (item === null || typeof item === "boolean") return item;
     if (typeof item === "number") {
       if (!Number.isFinite(item)) throw new TypeError("Reference is not JSON data");
@@ -132,7 +133,8 @@ function cloneBoundedJson(value: unknown, maxBytes: number): JsonValue | undefin
         return result;
       }
       const prototype = Object.getPrototypeOf(item);
-      if (prototype !== Object.prototype && prototype !== null) throw new TypeError("Reference is not a plain JSON object");
+      if (prototype !== Object.prototype && prototype !== null)
+        throw new TypeError("Reference is not a plain JSON object");
       const result: Record<string, JsonValue> = {};
       for (const key in item) {
         if (!Object.hasOwn(item, key)) continue;
@@ -212,12 +214,20 @@ export function registerCompletedCallReferences(
   const findParent = (nestedToolCallId: string): ParentBuffer | undefined => {
     let match: ParentBuffer | undefined;
     for (const parent of openParents.values()) {
-      if (nestedToolCallId.startsWith(`${parent.toolCallId}/`)
-        && (!match || parent.toolCallId.length > match.toolCallId.length)) match = parent;
+      if (
+        nestedToolCallId.startsWith(`${parent.toolCallId}/`) &&
+        (!match || parent.toolCallId.length > match.toolCallId.length)
+      )
+        match = parent;
     }
     return match;
   };
-  const serializeIndex = (parent: ParentBuffer, calls: CompletedCallReference[], timestamp: string, reserveTruncation = false) => {
+  const serializeIndex = (
+    parent: ParentBuffer,
+    calls: CompletedCallReference[],
+    timestamp: string,
+    reserveTruncation = false,
+  ) => {
     const truncated = parent.truncated || calls.length < parent.completedObservedCount;
     const index = indexFor(parent, calls, timestamp, reserveTruncation || truncated);
     const json = JSON.stringify(index);
@@ -276,7 +286,9 @@ export function registerCompletedCallReferences(
     }
   };
 
-  const finishParent = (event: ToolResultEvent): { content: ToolResultEvent["content"]; details: unknown } | undefined => {
+  const finishParent = (
+    event: ToolResultEvent,
+  ): { content: ToolResultEvent["content"]; details: unknown } | undefined => {
     const parent = openParents.get(event.toolCallId);
     if (!parent) return undefined;
     openParents.delete(parent.toolCallId);
@@ -298,9 +310,9 @@ export function registerCompletedCallReferences(
     const details = isRecord(priorDetails)
       ? { ...priorDetails, [COMPLETED_CALL_REFERENCES_DETAILS_KEY]: index }
       : {
-        ...(priorDetails === undefined ? {} : { original_details: priorDetails }),
-        [COMPLETED_CALL_REFERENCES_DETAILS_KEY]: index,
-      };
+          ...(priorDetails === undefined ? {} : { original_details: priorDetails }),
+          [COMPLETED_CALL_REFERENCES_DETAILS_KEY]: index,
+        };
     return {
       content: [...event.content, { type: "text", text: appendix }],
       details,
@@ -308,10 +320,15 @@ export function registerCompletedCallReferences(
   };
 
   pi.on("tool_call", (event) => {
-    if (event.toolName !== "codemode" || event.toolCallId.length === 0
-      || event.toolCallId.length > MAX_PARENT_ID_CHARS || Buffer.byteLength(event.toolCallId, "utf8") > 128
-      || /[\u0000-\u001f\u007f-\u009f]/u.test(event.toolCallId)
-      || openParents.size >= limits.maxConcurrentParents) return;
+    if (
+      event.toolName !== "codemode" ||
+      event.toolCallId.length === 0 ||
+      event.toolCallId.length > MAX_PARENT_ID_CHARS ||
+      Buffer.byteLength(event.toolCallId, "utf8") > 128 ||
+      /[\u0000-\u001f\u007f-\u009f]/u.test(event.toolCallId) ||
+      openParents.size >= limits.maxConcurrentParents
+    )
+      return;
     openParents.set(event.toolCallId, {
       toolCallId: event.toolCallId,
       calls: [],

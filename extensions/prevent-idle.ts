@@ -6,7 +6,7 @@
  * process is terminated after Pi settles or shuts down.
  */
 
-import { spawn, type ChildProcess } from "node:child_process";
+import { type ChildProcess, spawn } from "node:child_process";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 
 const OSASCRIPT_PATH = "/usr/bin/osascript";
@@ -17,7 +17,7 @@ const ASSERTION_STOP_TIMEOUT_MS = 1000;
  * JXA's bridge exposes IOKit string constants as JavaScript strings. Convert
  * them back to CFStrings before passing them to the C API.
  */
-export const PREVENT_IDLE_JXA = String.raw`
+export const PREVENT_IDLE_JXA = `
 ObjC.import("Foundation");
 ObjC.import("CoreFoundation");
 ObjC.import("IOKit");

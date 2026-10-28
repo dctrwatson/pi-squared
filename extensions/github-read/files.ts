@@ -1,5 +1,5 @@
-import { parseGitHubItemUrl, type GitHubItemReference } from "./reference.ts";
 import { readGitHubJson } from "./http.ts";
+import { type GitHubItemReference, parseGitHubItemUrl } from "./reference.ts";
 
 export interface GitHubPullFile {
   path: string;
@@ -15,11 +15,19 @@ export interface GitHubPullFile {
   patchTruncated: boolean;
 }
 
-export type GitHubPullFilesGapReason = "github_file_limit" | "page_limit" | "path_truncated" | "previous_path_missing" | "previous_path_truncated" | "metadata_mismatch";
+export type GitHubPullFilesGapReason =
+  | "github_file_limit"
+  | "page_limit"
+  | "path_truncated"
+  | "previous_path_missing"
+  | "previous_path_truncated"
+  | "metadata_mismatch";
 
 export class GitHubPullRequestRevisionError extends TypeError {
   constructor(revision: "base" | "head") {
-    super(`GitHub pull request metadata does not include a valid ${revision} SHA. Exact changed-file coverage cannot be reported. Verify that both PR refs are available and retry.`);
+    super(
+      `GitHub pull request metadata does not include a valid ${revision} SHA. Exact changed-file coverage cannot be reported. Verify that both PR refs are available and retry.`,
+    );
     this.name = "GitHubPullRequestRevisionError";
   }
 }
@@ -93,7 +101,11 @@ function status(value: unknown): GitHubPullFile["status"] {
 }
 
 function validateOptions(value: unknown): asserts value is GitHubPullFilesOptions {
-  requireValue(record(value) && Object.keys(value).every((key) => ["page", "perPage", "itemOffset", "patchLimit", "signal"].includes(key)), "options");
+  requireValue(
+    record(value) &&
+      Object.keys(value).every((key) => ["page", "perPage", "itemOffset", "patchLimit", "signal"].includes(key)),
+    "options",
+  );
   if (value.page !== undefined) positive(value.page, "page", MAX_PAGE);
   if (value.perPage !== undefined) positive(value.perPage, "perPage", MAX_PER_PAGE);
   const perPage = (value.perPage as number | undefined) ?? DEFAULT_PER_PAGE;
@@ -101,11 +113,20 @@ function validateOptions(value: unknown): asserts value is GitHubPullFilesOption
   if (value.patchLimit !== undefined) nonnegative(value.patchLimit, "patchLimit", MAX_PATCH_CODE_POINTS);
   if (value.signal !== undefined) {
     const signal = value.signal as AbortSignal;
-    requireValue(typeof signal === "object" && signal !== null && typeof signal.aborted === "boolean" && typeof signal.addEventListener === "function", "abort signal");
+    requireValue(
+      typeof signal === "object" &&
+        signal !== null &&
+        typeof signal.aborted === "boolean" &&
+        typeof signal.addEventListener === "function",
+      "abort signal",
+    );
   }
 }
 
-function pullMetadata(value: unknown, item: GitHubItemReference): { baseSha: string; headSha: string; totalChangedFiles: number } {
+function pullMetadata(
+  value: unknown,
+  item: GitHubItemReference,
+): { baseSha: string; headSha: string; totalChangedFiles: number } {
   requireValue(record(value) && value.number === item.number, "pull request identity");
   if (!record(value.base)) throw new GitHubPullRequestRevisionError("base");
   if (!record(value.head)) throw new GitHubPullRequestRevisionError("head");
@@ -118,23 +139,31 @@ function pullMetadata(value: unknown, item: GitHubItemReference): { baseSha: str
 
 function boundedFile(value: unknown, patchLimit: number): GitHubPullFile {
   requireValue(record(value) && typeof value.filename === "string", "file path");
-  if (value.pathTruncated !== undefined) requireValue(typeof value.pathTruncated === "boolean", "file path truncation flag");
+  if (value.pathTruncated !== undefined)
+    requireValue(typeof value.pathTruncated === "boolean", "file path truncation flag");
   const pathPoints = [...value.filename];
   const pathTruncated = value.pathTruncated === true || pathPoints.length > MAX_PATH_CODE_POINTS;
   const path = pathPoints.slice(0, MAX_PATH_CODE_POINTS).join("");
   const fileStatus = status(value.status);
   const previousPathValue = value.previousPath === undefined ? value.previous_filename : value.previousPath;
-  if (value.previousPathTruncated !== undefined) requireValue(typeof value.previousPathTruncated === "boolean", "previous file path truncation flag");
+  if (value.previousPathTruncated !== undefined)
+    requireValue(typeof value.previousPathTruncated === "boolean", "previous file path truncation flag");
   const previousPathPoints = typeof previousPathValue === "string" ? [...previousPathValue] : [];
-  const previousPathTruncated = fileStatus === "renamed"
-    && (value.previousPathTruncated === true || previousPathPoints.length > MAX_PATH_CODE_POINTS);
-  const previousPath = fileStatus === "renamed" && typeof previousPathValue === "string" && previousPathValue.length > 0
-    ? previousPathPoints.slice(0, MAX_PATH_CODE_POINTS).join("")
-    : undefined;
+  const previousPathTruncated =
+    fileStatus === "renamed" &&
+    (value.previousPathTruncated === true || previousPathPoints.length > MAX_PATH_CODE_POINTS);
+  const previousPath =
+    fileStatus === "renamed" && typeof previousPathValue === "string" && previousPathValue.length > 0
+      ? previousPathPoints.slice(0, MAX_PATH_CODE_POINTS).join("")
+      : undefined;
   const additions = nonnegative(value.additions, "file additions");
   const deletions = nonnegative(value.deletions, "file deletions");
   const changes = nonnegative(value.changes, "file changes");
-  requireValue((value.patchAvailable === undefined || typeof value.patchAvailable === "boolean") && (value.patch === null || value.patch === undefined || typeof value.patch === "string"), "file patch");
+  requireValue(
+    (value.patchAvailable === undefined || typeof value.patchAvailable === "boolean") &&
+      (value.patch === null || value.patch === undefined || typeof value.patch === "string"),
+    "file patch",
+  );
   const patchAvailable = value.patchAvailable === undefined ? typeof value.patch === "string" : value.patchAvailable;
   const patchPoints = typeof value.patch === "string" ? [...value.patch] : [];
   const patchTruncated = patchAvailable && patchPoints.length > patchLimit;
@@ -169,7 +198,7 @@ function filePage(
 ): GitHubPullFilesPage {
   requireValue(Array.isArray(value) && value.length <= perPage, "page");
   const pageItems = value.map((entry) => boundedFile(entry, patchLimit));
-  requireValue(itemOffset < pageItems.length || pageItems.length === 0 && itemOffset === 0, "item offset");
+  requireValue(itemOffset < pageItems.length || (pageItems.length === 0 && itemOffset === 0), "item offset");
   const paths = new Set<string>();
   for (const entry of pageItems) {
     if (entry.pathTruncated) continue;
@@ -184,8 +213,10 @@ function filePage(
   if (metadata.totalChangedFiles > GITHUB_FILES_LIMIT) gapReasons.add("github_file_limit");
   if (!snapshotStable) gapReasons.add("metadata_mismatch");
   if (pageItems.some((entry) => entry.pathTruncated)) gapReasons.add("path_truncated");
-  if (pageItems.some((entry) => entry.status === "renamed" && entry.previousPath === undefined)) gapReasons.add("previous_path_missing");
-  if (pageItems.some((entry) => entry.status === "renamed" && entry.previousPathTruncated)) gapReasons.add("previous_path_truncated");
+  if (pageItems.some((entry) => entry.status === "renamed" && entry.previousPath === undefined))
+    gapReasons.add("previous_path_missing");
+  if (pageItems.some((entry) => entry.status === "renamed" && entry.previousPathTruncated))
+    gapReasons.add("previous_path_truncated");
   if (pageItems.length !== expectedOnPage) gapReasons.add("metadata_mismatch");
 
   const reachedAvailableLimit = start + pageItems.length >= availableFileCount;
@@ -198,11 +229,12 @@ function filePage(
     const endOffset = itemOffset + windowSize;
     const windowConsumed = endOffset >= pageItems.length;
     const eof = windowConsumed && apiEof;
-    const coverage = gapReasons.size > 0
-      ? "gap"
-      : page === 1 && itemOffset === 0 && windowConsumed && eof && metadata.totalChangedFiles === pageItems.length
-        ? "source_complete"
-        : "page";
+    const coverage =
+      gapReasons.size > 0
+        ? "gap"
+        : page === 1 && itemOffset === 0 && windowConsumed && eof && metadata.totalChangedFiles === pageItems.length
+          ? "source_complete"
+          : "page";
     const reportPageLimit = windowConsumed && pageLimitReached;
     return {
       url: item.url,
@@ -242,7 +274,10 @@ function filePage(
 }
 
 /** Read one bounded, read-only page of a pull request's changed files. */
-async function readPullMetadata(item: GitHubItemReference, signal?: AbortSignal): Promise<ReturnType<typeof pullMetadata>> {
+async function readPullMetadata(
+  item: GitHubItemReference,
+  signal?: AbortSignal,
+): Promise<ReturnType<typeof pullMetadata>> {
   const response = await readGitHubJson(`/repos/${item.repository}/pulls/${item.number}`, {
     signal,
     projection: "{number,base:{sha:.base.sha},head:{sha:.head.sha},changed_files}",
@@ -251,7 +286,10 @@ async function readPullMetadata(item: GitHubItemReference, signal?: AbortSignal)
   return pullMetadata(response.value, item);
 }
 
-export async function readGitHubPullFiles(url: string, options: GitHubPullFilesOptions = {}): Promise<GitHubPullFilesPage> {
+export async function readGitHubPullFiles(
+  url: string,
+  options: GitHubPullFilesOptions = {},
+): Promise<GitHubPullFilesPage> {
   validateOptions(options);
   const item = parseGitHubItemUrl(url);
   requireValue(item.kind === "pr", "pull request URL");
@@ -268,10 +306,15 @@ export async function readGitHubPullFiles(url: string, options: GitHubPullFilesO
   });
   requireValue(filesResponse.status === "ok", "file page response");
   const confirmation = await readPullMetadata(item, options.signal);
-  const snapshotStable = metadata.baseSha === confirmation.baseSha
-    && metadata.headSha === confirmation.headSha
-    && metadata.totalChangedFiles === confirmation.totalChangedFiles;
+  const snapshotStable =
+    metadata.baseSha === confirmation.baseSha &&
+    metadata.headSha === confirmation.headSha &&
+    metadata.totalChangedFiles === confirmation.totalChangedFiles;
   return filePage(filesResponse.value, item, metadata, page, perPage, itemOffset, patchLimit, snapshotStable);
 }
 
-export { MAX_PAGE as MAX_GITHUB_PULL_FILES_PAGE, MAX_PER_PAGE as MAX_GITHUB_PULL_FILES_PER_PAGE, MAX_PATCH_CODE_POINTS as MAX_GITHUB_PULL_FILE_PATCH_CODE_POINTS };
+export {
+  MAX_PAGE as MAX_GITHUB_PULL_FILES_PAGE,
+  MAX_PER_PAGE as MAX_GITHUB_PULL_FILES_PER_PAGE,
+  MAX_PATCH_CODE_POINTS as MAX_GITHUB_PULL_FILE_PATCH_CODE_POINTS,
+};

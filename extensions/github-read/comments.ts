@@ -1,5 +1,5 @@
-import { parseGitHubItemUrl, type GitHubItemReference } from "./reference.ts";
-import { readGitHubJson, type GitHubRemoteRead, type GitHubValidators } from "./http.ts";
+import { type GitHubRemoteRead, type GitHubValidators, readGitHubJson } from "./http.ts";
+import { type GitHubItemReference, parseGitHubItemUrl } from "./reference.ts";
 
 export type GitHubDiscussionSource = "comments" | "reviews" | "threads" | "thread_comments";
 
@@ -74,18 +74,42 @@ function record(value: unknown): value is Record<string, unknown> {
 }
 
 function optionsObject(value: unknown): asserts value is GitHubDiscussionOptions {
-  requireValue(record(value) && Object.keys(value).every((key) => ["source", "page", "perPage", "cursor", "threadId", "signal", "validators"].includes(key)), "discussion options");
+  requireValue(
+    record(value) &&
+      Object.keys(value).every((key) =>
+        ["source", "page", "perPage", "cursor", "threadId", "signal", "validators"].includes(key),
+      ),
+    "discussion options",
+  );
 }
 
 function validateValidators(value: unknown): void {
-  requireValue(record(value) && Object.keys(value).every((key) => key === "etag" || key === "lastModified"), "discussion validators");
+  requireValue(
+    record(value) && Object.keys(value).every((key) => key === "etag" || key === "lastModified"),
+    "discussion validators",
+  );
   if (value.etag !== undefined) {
-    requireValue(typeof value.etag === "string" && value.etag.length <= 512 && !/[\u0000-\u001f\u007f]/.test(value.etag) && /^(?:W\/)?"[\x21\x23-\x7e\u0080-\u00ff]*"$/.test(value.etag), "discussion ETag");
+    requireValue(
+      typeof value.etag === "string" &&
+        value.etag.length <= 512 &&
+        !/[\u0000-\u001f\u007f]/.test(value.etag) &&
+        /^(?:W\/)?"[\x21\x23-\x7e\u0080-\u00ff]*"$/.test(value.etag),
+      "discussion ETag",
+    );
   }
   if (value.lastModified !== undefined) {
-    requireValue(typeof value.lastModified === "string" && /^(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun), (?:0[1-9]|[12][0-9]|3[01]) (?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) [0-9]{4} (?:[01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9] GMT$/.test(value.lastModified), "discussion Last-Modified");
+    requireValue(
+      typeof value.lastModified === "string" &&
+        /^(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun), (?:0[1-9]|[12][0-9]|3[01]) (?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) [0-9]{4} (?:[01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9] GMT$/.test(
+          value.lastModified,
+        ),
+      "discussion Last-Modified",
+    );
     const date = new Date(value.lastModified);
-    requireValue(Number.isFinite(date.getTime()) && date.toUTCString() === value.lastModified, "discussion Last-Modified");
+    requireValue(
+      Number.isFinite(date.getTime()) && date.toUTCString() === value.lastModified,
+      "discussion Last-Modified",
+    );
   }
 }
 
@@ -95,12 +119,21 @@ function positive(value: unknown, description: string, maximum = Number.MAX_SAFE
 }
 
 function cursor(value: unknown, description: string): string {
-  requireValue(typeof value === "string" && value.length > 0 && value.length <= MAX_CURSOR_LENGTH && CURSOR_PATTERN.test(value), description);
+  requireValue(
+    typeof value === "string" && value.length > 0 && value.length <= MAX_CURSOR_LENGTH && CURSOR_PATTERN.test(value),
+    description,
+  );
   return value;
 }
 
 function threadId(value: unknown): string {
-  requireValue(typeof value === "string" && value.length > 0 && value.length <= MAX_THREAD_ID_LENGTH && THREAD_ID_PATTERN.test(value), "review thread ID");
+  requireValue(
+    typeof value === "string" &&
+      value.length > 0 &&
+      value.length <= MAX_THREAD_ID_LENGTH &&
+      THREAD_ID_PATTERN.test(value),
+    "review thread ID",
+  );
   return value;
 }
 
@@ -124,8 +157,16 @@ function body(value: unknown, description: string): { body: string; bodyTruncate
 function timestamp(value: unknown, description: string, optional = false): string | undefined {
   if (optional && (value === undefined || value === null)) return undefined;
   requireValue(typeof value === "string" && value.length <= 64, description);
-  const parts = /^(\d{4}-\d{2}-\d{2})T([0-9]{2}):([0-9]{2}):([0-9]{2})(?:\.[0-9]{1,9})?(?:Z|[+-][0-9]{2}:[0-9]{2})$/.exec(value);
-  requireValue(parts && Number(parts[2]) < 24 && Number(parts[3]) < 60 && Number(parts[4]) < 60 && Number.isFinite(Date.parse(value)), description);
+  const parts =
+    /^(\d{4}-\d{2}-\d{2})T([0-9]{2}):([0-9]{2}):([0-9]{2})(?:\.[0-9]{1,9})?(?:Z|[+-][0-9]{2}:[0-9]{2})$/.exec(value);
+  requireValue(
+    parts &&
+      Number(parts[2]) < 24 &&
+      Number(parts[3]) < 60 &&
+      Number(parts[4]) < 60 &&
+      Number.isFinite(Date.parse(value)),
+    description,
+  );
   requireValue(new Date(`${parts[1]}T00:00:00Z`).toISOString().slice(0, 10) === parts[1], description);
   return value;
 }
@@ -148,7 +189,13 @@ function identifier(value: unknown, description: string): string {
 }
 
 function graphNodeId(value: unknown, description: string): string {
-  requireValue(typeof value === "string" && value.length > 0 && value.length <= MAX_THREAD_ID_LENGTH && /^[A-Za-z0-9_+/=-]+$/.test(value), description);
+  requireValue(
+    typeof value === "string" &&
+      value.length > 0 &&
+      value.length <= MAX_THREAD_ID_LENGTH &&
+      /^[A-Za-z0-9_+/=-]+$/.test(value),
+    description,
+  );
   return value;
 }
 
@@ -157,14 +204,31 @@ function databaseId(value: unknown, description: string): string {
   return identifier(value, description);
 }
 
-function discussionUrl(value: unknown, item: GitHubItemReference, id: string, anchor: "issuecomment" | "pullrequestreview" | "discussion_r"): string {
+function discussionUrl(
+  value: unknown,
+  item: GitHubItemReference,
+  id: string,
+  anchor: "issuecomment" | "pullrequestreview" | "discussion_r",
+): string {
   requireValue(typeof value === "string" && value.length <= 768, "comment URL");
   let url: URL;
-  try { url = new URL(value); }
-  catch { throw new TypeError("Invalid GitHub comment URL."); }
+  try {
+    url = new URL(value);
+  } catch {
+    throw new TypeError("Invalid GitHub comment URL.");
+  }
   const route = item.kind === "pr" ? "pull" : "issues";
   const expectedPath = `/${item.repository}/${route}/${item.number}`;
-  requireValue(url.protocol === "https:" && url.hostname === "github.com" && !url.port && !url.username && !url.password && !url.search && url.pathname.toLowerCase() === expectedPath.toLowerCase(), "comment URL identity");
+  requireValue(
+    url.protocol === "https:" &&
+      url.hostname === "github.com" &&
+      !url.port &&
+      !url.username &&
+      !url.password &&
+      !url.search &&
+      url.pathname.toLowerCase() === expectedPath.toLowerCase(),
+    "comment URL identity",
+  );
   const fragment = anchor === "discussion_r" ? `#discussion_r${id}` : `#${anchor}-${id}`;
   requireValue(url.hash === fragment, "comment URL identity");
   return value;
@@ -175,7 +239,11 @@ function restEntry(value: unknown, item: GitHubItemReference, source: "comments"
   const id = identifier(value.id, "comment ID");
   const url = discussionUrl(value.html_url, item, id, source === "comments" ? "issuecomment" : "pullrequestreview");
   const authorName = author(value.user);
-  const createdAt = timestamp(source === "comments" ? value.created_at : value.submitted_at, "comment createdAt", source === "reviews");
+  const createdAt = timestamp(
+    source === "comments" ? value.created_at : value.submitted_at,
+    "comment createdAt",
+    source === "reviews",
+  );
   const updatedAt = source === "comments" ? timestamp(value.updated_at, "comment updatedAt") : undefined;
   const selectedBody = body(value.body, "comment body");
   const result: GitHubDiscussionEntry = { id, url, ...selectedBody };
@@ -194,14 +262,25 @@ function pageNumber(options: GitHubDiscussionOptions): number {
 }
 
 function pageSize(options: GitHubDiscussionOptions): number {
-  return options.perPage === undefined ? DEFAULT_PER_PAGE : positive(options.perPage, "discussion perPage", MAX_PER_PAGE);
+  return options.perPage === undefined
+    ? DEFAULT_PER_PAGE
+    : positive(options.perPage, "discussion perPage", MAX_PER_PAGE);
 }
 
 /** Validate and normalize a discussion request without starting a GitHub read. */
-export function validateGitHubDiscussionRequest(url: string, options: GitHubDiscussionOptions = {}): GitHubDiscussionRequest {
+export function validateGitHubDiscussionRequest(
+  url: string,
+  options: GitHubDiscussionOptions = {},
+): GitHubDiscussionRequest {
   optionsObject(options);
   if (options.signal !== undefined) {
-    requireValue(typeof options.signal === "object" && options.signal !== null && typeof options.signal.aborted === "boolean" && typeof options.signal.addEventListener === "function", "discussion abort signal");
+    requireValue(
+      typeof options.signal === "object" &&
+        options.signal !== null &&
+        typeof options.signal.aborted === "boolean" &&
+        typeof options.signal.addEventListener === "function",
+      "discussion abort signal",
+    );
   }
   if (options.validators !== undefined) validateValidators(options.validators);
   const item = parseGitHubItemUrl(url);
@@ -212,7 +291,8 @@ export function validateGitHubDiscussionRequest(url: string, options: GitHubDisc
   const selectedCursor = options.cursor === undefined ? undefined : cursor(options.cursor, "discussion cursor");
   const selectedThread = options.threadId === undefined ? undefined : threadId(options.threadId);
 
-  if (source === "reviews" || source === "threads" || source === "thread_comments") requireValue(item.kind === "pr", "pull request discussion URL");
+  if (source === "reviews" || source === "threads" || source === "thread_comments")
+    requireValue(item.kind === "pr", "pull request discussion URL");
   if (source === "comments" || source === "reviews") {
     requireValue(selectedCursor === undefined && selectedThread === undefined, "REST discussion cursor or thread ID");
   } else {
@@ -234,7 +314,8 @@ export function validateGitHubDiscussionRequest(url: string, options: GitHubDisc
 
 function restProjection(source: "comments" | "reviews"): string {
   const bodyProjection = "body:(if .body == null then null else .body[0:8001] end)";
-  if (source === "comments") return `map({id:(.id|tostring),html_url,user:(.user|if . == null then null else {login} end),created_at,updated_at,${bodyProjection}})`;
+  if (source === "comments")
+    return `map({id:(.id|tostring),html_url,user:(.user|if . == null then null else {login} end),created_at,updated_at,${bodyProjection}})`;
   return `map({id:(.id|tostring),html_url,user:(.user|if . == null then null else {login} end),submitted_at,state,${bodyProjection}})`;
 }
 
@@ -245,7 +326,8 @@ function graphqlValue(value: unknown): Record<string, unknown> {
   requireValue(record(value), "GraphQL response");
   if (value.errors !== undefined && value.errors !== null) {
     requireValue(Array.isArray(value.errors), "GraphQL errors");
-    if (value.errors.length > 0) throw new Error("GitHub returned GraphQL errors; no complete discussion page is available.");
+    if (value.errors.length > 0)
+      throw new Error("GitHub returned GraphQL errors; no complete discussion page is available.");
   }
   requireValue(record(value.data), "GraphQL data");
   return value.data;
@@ -254,7 +336,8 @@ function graphqlValue(value: unknown): Record<string, unknown> {
 function pageInfo(value: unknown): { hasNextPage: boolean; endCursor?: string } {
   requireValue(record(value) && typeof value.hasNextPage === "boolean", "GraphQL page information");
   const result: { hasNextPage: boolean; endCursor?: string } = { hasNextPage: value.hasNextPage };
-  if (value.endCursor !== null && value.endCursor !== undefined) result.endCursor = cursor(value.endCursor, "GraphQL continuation cursor");
+  if (value.endCursor !== null && value.endCursor !== undefined)
+    result.endCursor = cursor(value.endCursor, "GraphQL continuation cursor");
   requireValue(!result.hasNextPage || result.endCursor !== undefined, "GraphQL continuation cursor");
   return result;
 }
@@ -277,7 +360,10 @@ function restPage(
 ): GitHubDiscussionPage {
   requireValue(Array.isArray(value), "discussion page");
   requireValue(value.length <= perPage, "discussion page size");
-  const items = uniqueItems(value.map((entry) => restEntry(entry, item, source)), "discussion entry");
+  const items = uniqueItems(
+    value.map((entry) => restEntry(entry, item, source)),
+    "discussion entry",
+  );
   const eof = items.length < perPage;
   const pageLimitReached = !eof && page === MAX_PAGE;
   return {
@@ -295,19 +381,40 @@ function restPage(
 
 function graphFields(item: GitHubItemReference, perPage: number, after?: string): string[] {
   const [owner, name] = item.repository.split("/");
-  return [`owner=${owner}`, `name=${name}`, `number=${item.number}`, `first=${perPage}`, ...(after === undefined ? [] : [`after=${after}`])];
+  return [
+    `owner=${owner}`,
+    `name=${name}`,
+    `number=${item.number}`,
+    `first=${perPage}`,
+    ...(after === undefined ? [] : [`after=${after}`]),
+  ];
 }
 
-const THREADS_QUERY = "query($owner:String!,$name:String!,$number:Int!,$first:Int!,$after:String){repository(owner:$owner,name:$name){pullRequest(number:$number){url reviewThreads(first:$first,after:$after){nodes{id isResolved isOutdated path comments(first:1){totalCount nodes{id databaseId url author{login} createdAt updatedAt body} pageInfo{hasNextPage endCursor}}} pageInfo{hasNextPage endCursor}}}}}";
-const THREAD_COMMENTS_QUERY = "query($threadId:ID!,$first:Int!,$after:String){node(id:$threadId){id ... on PullRequestReviewThread {pullRequest {url} comments(first:$first,after:$after){nodes{id databaseId url author{login} createdAt updatedAt body} pageInfo{hasNextPage endCursor}}}}}";
+const THREADS_QUERY =
+  "query($owner:String!,$name:String!,$number:Int!,$first:Int!,$after:String){repository(owner:$owner,name:$name){pullRequest(number:$number){url reviewThreads(first:$first,after:$after){nodes{id isResolved isOutdated path comments(first:1){totalCount nodes{id databaseId url author{login} createdAt updatedAt body} pageInfo{hasNextPage endCursor}}} pageInfo{hasNextPage endCursor}}}}}";
+const THREAD_COMMENTS_QUERY =
+  "query($threadId:ID!,$first:Int!,$after:String){node(id:$threadId){id ... on PullRequestReviewThread {pullRequest {url} comments(first:$first,after:$after){nodes{id databaseId url author{login} createdAt updatedAt body} pageInfo{hasNextPage endCursor}}}}}";
 
 function expectedPullRequest(value: unknown, item: GitHubItemReference): Record<string, unknown> {
   requireValue(record(value) && typeof value.url === "string", "pull request identity");
   const expected = `https://github.com/${item.repository}/pull/${item.number}`;
   let returned: URL;
-  try { returned = new URL(value.url); }
-  catch { throw new TypeError("Invalid GitHub pull request identity."); }
-  requireValue(returned.protocol === "https:" && returned.hostname === "github.com" && !returned.port && !returned.username && !returned.password && !returned.search && !returned.hash && returned.href.toLowerCase() === expected.toLowerCase(), "pull request identity");
+  try {
+    returned = new URL(value.url);
+  } catch {
+    throw new TypeError("Invalid GitHub pull request identity.");
+  }
+  requireValue(
+    returned.protocol === "https:" &&
+      returned.hostname === "github.com" &&
+      !returned.port &&
+      !returned.username &&
+      !returned.password &&
+      !returned.search &&
+      !returned.hash &&
+      returned.href.toLowerCase() === expected.toLowerCase(),
+    "pull request identity",
+  );
   return value;
 }
 
@@ -332,10 +439,22 @@ function threadEntry(value: unknown, item: GitHubItemReference): GitHubDiscussio
   requireValue(record(value), "review thread");
   const id = threadId(value.id);
   requireValue(typeof value.isResolved === "boolean" && typeof value.isOutdated === "boolean", "review thread state");
-  requireValue(typeof value.path === "string" && value.path.length > 0 && value.path.length <= 1_024 && !/[\u0000-\u001f\u007f]/.test(value.path), "review thread path");
-  requireValue(record(value.comments) && Array.isArray(value.comments.nodes) && value.comments.nodes.length === 1, "review thread preview");
+  requireValue(
+    typeof value.path === "string" &&
+      value.path.length > 0 &&
+      value.path.length <= 1_024 &&
+      !/[\u0000-\u001f\u007f]/.test(value.path),
+    "review thread path",
+  );
+  requireValue(
+    record(value.comments) && Array.isArray(value.comments.nodes) && value.comments.nodes.length === 1,
+    "review thread preview",
+  );
   const commentCount = value.comments.totalCount;
-  requireValue(typeof commentCount === "number" && Number.isSafeInteger(commentCount) && commentCount > 0, "review thread comment count");
+  requireValue(
+    typeof commentCount === "number" && Number.isSafeInteger(commentCount) && commentCount > 0,
+    "review thread comment count",
+  );
   const first = value.comments.nodes[0];
   requireValue(record(first), "review thread preview");
   const preview = graphComment(first, item);
@@ -353,12 +472,25 @@ function threadEntry(value: unknown, item: GitHubItemReference): GitHubDiscussio
   };
 }
 
-function threadsPage(value: unknown, item: GitHubItemReference, perPage: number, selectedCursor?: string): GitHubDiscussionPage {
+function threadsPage(
+  value: unknown,
+  item: GitHubItemReference,
+  perPage: number,
+  selectedCursor?: string,
+): GitHubDiscussionPage {
   const data = graphqlValue(value);
   requireValue(record(data.repository), "repository in GraphQL response");
   const pullRequest = expectedPullRequest(data.repository.pullRequest, item);
-  requireValue(record(pullRequest.reviewThreads) && Array.isArray(pullRequest.reviewThreads.nodes) && pullRequest.reviewThreads.nodes.length <= perPage, "review thread page");
-  const items = uniqueItems(pullRequest.reviewThreads.nodes.map((entry) => threadEntry(entry, item)), "review thread");
+  requireValue(
+    record(pullRequest.reviewThreads) &&
+      Array.isArray(pullRequest.reviewThreads.nodes) &&
+      pullRequest.reviewThreads.nodes.length <= perPage,
+    "review thread page",
+  );
+  const items = uniqueItems(
+    pullRequest.reviewThreads.nodes.map((entry) => threadEntry(entry, item)),
+    "review thread",
+  );
   const info = pageInfo(pullRequest.reviewThreads.pageInfo);
   return {
     url: item.url,
@@ -372,12 +504,24 @@ function threadsPage(value: unknown, item: GitHubItemReference, perPage: number,
   };
 }
 
-function threadCommentsPage(value: unknown, item: GitHubItemReference, thread: string, perPage: number, selectedCursor?: string): GitHubDiscussionPage {
+function threadCommentsPage(
+  value: unknown,
+  item: GitHubItemReference,
+  thread: string,
+  perPage: number,
+  selectedCursor?: string,
+): GitHubDiscussionPage {
   const data = graphqlValue(value);
   requireValue(record(data.node) && data.node.id === thread, "review thread identity");
   expectedPullRequest(data.node.pullRequest, item);
-  requireValue(record(data.node.comments) && Array.isArray(data.node.comments.nodes) && data.node.comments.nodes.length <= perPage, "review thread comments");
-  const comments = uniqueItems(data.node.comments.nodes.map((entry) => graphComment(entry, item)), "review thread comment");
+  requireValue(
+    record(data.node.comments) && Array.isArray(data.node.comments.nodes) && data.node.comments.nodes.length <= perPage,
+    "review thread comments",
+  );
+  const comments = uniqueItems(
+    data.node.comments.nodes.map((entry) => graphComment(entry, item)),
+    "review thread comment",
+  );
   const info = pageInfo(data.node.comments.pageInfo);
   return {
     url: item.url,
@@ -393,7 +537,10 @@ function threadCommentsPage(value: unknown, item: GitHubItemReference, thread: s
 }
 
 /** Read one bounded page of issue or pull-request discussion. */
-export async function readGitHubDiscussion(url: string, options: GitHubDiscussionOptions = {}): Promise<GitHubRemoteRead<GitHubDiscussionPage>> {
+export async function readGitHubDiscussion(
+  url: string,
+  options: GitHubDiscussionOptions = {},
+): Promise<GitHubRemoteRead<GitHubDiscussionPage>> {
   const request = validateGitHubDiscussionRequest(url, options);
   const item = parseGitHubItemUrl(request.url);
   const { source, page, perPage, cursor: selectedCursor, threadId: selectedThread } = request;
@@ -407,7 +554,11 @@ export async function readGitHubDiscussion(url: string, options: GitHubDiscussio
       ...(options.validators === undefined ? {} : { validators: options.validators }),
     });
     if (response.status === "not_modified") return response;
-    return { status: "ok", value: restPage(response.value, item, source, page, perPage), validators: response.validators };
+    return {
+      status: "ok",
+      value: restPage(response.value, item, source, page, perPage),
+      validators: response.validators,
+    };
   }
 
   if (source === "threads") {
@@ -418,16 +569,28 @@ export async function readGitHubDiscussion(url: string, options: GitHubDiscussio
       projection: THREADS_PROJECTION,
     });
     if (response.status !== "ok") throw new Error("GitHub returned an invalid GraphQL conditional response.");
-    return { status: "ok", value: threadsPage(response.value, item, perPage, selectedCursor), validators: response.validators };
+    return {
+      status: "ok",
+      value: threadsPage(response.value, item, perPage, selectedCursor),
+      validators: response.validators,
+    };
   }
 
   requireValue(selectedThread !== undefined, "review thread ID");
   const response = await readGitHubJson("/graphql", {
     signal: options.signal,
-    fields: [`threadId=${selectedThread}`, `first=${perPage}`, ...(selectedCursor === undefined ? [] : [`after=${selectedCursor}`])],
+    fields: [
+      `threadId=${selectedThread}`,
+      `first=${perPage}`,
+      ...(selectedCursor === undefined ? [] : [`after=${selectedCursor}`]),
+    ],
     query: THREAD_COMMENTS_QUERY,
     projection: THREAD_COMMENTS_PROJECTION,
   });
   if (response.status !== "ok") throw new Error("GitHub returned an invalid GraphQL conditional response.");
-  return { status: "ok", value: threadCommentsPage(response.value, item, selectedThread, perPage, selectedCursor), validators: response.validators };
+  return {
+    status: "ok",
+    value: threadCommentsPage(response.value, item, selectedThread, perPage, selectedCursor),
+    validators: response.validators,
+  };
 }

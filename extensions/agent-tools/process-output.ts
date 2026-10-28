@@ -1,5 +1,5 @@
-import type { ToolFailureDetails, ToolSuccessDetails } from "./tool-result.ts";
 import type { ProcessArtifact } from "./process-artifacts.ts";
+import type { ToolFailureDetails, ToolSuccessDetails } from "./tool-result.ts";
 
 export const MAX_PROCESS_STREAM_BYTES = 67_108_864;
 export const MAX_PROCESS_TOTAL_BYTES = 134_217_728;
@@ -38,8 +38,15 @@ export interface CapturedProcessStream {
   tail: Buffer<ArrayBufferLike>;
 }
 
-export type ProcessStopReason = null | "timeout" | "cancelled" | "output_limit" |
-  "capture_failed" | "artifact_failed" | "cleanup_failed" | "shutdown";
+export type ProcessStopReason =
+  | null
+  | "timeout"
+  | "cancelled"
+  | "output_limit"
+  | "capture_failed"
+  | "artifact_failed"
+  | "cleanup_failed"
+  | "shutdown";
 
 export interface ProcessStatus {
   exit_code: number | null;
@@ -145,9 +152,10 @@ export function appendCapturedProcessStream(capture: CapturedProcessStream, data
     capture.head = Buffer.concat([capture.head, data.subarray(0, remaining)]);
   }
   const nextTail = Buffer.concat([capture.tail, data]);
-  capture.tail = nextTail.length <= PROCESS_PREVIEW_FRAGMENT_BYTES
-    ? nextTail
-    : nextTail.subarray(nextTail.length - PROCESS_PREVIEW_FRAGMENT_BYTES);
+  capture.tail =
+    nextTail.length <= PROCESS_PREVIEW_FRAGMENT_BYTES
+      ? nextTail
+      : nextTail.subarray(nextTail.length - PROCESS_PREVIEW_FRAGMENT_BYTES);
 }
 
 /** Count decoded lines from raw LF records. */
@@ -236,13 +244,15 @@ export function buildPreview(
   const headShare = unsuccessful ? Math.floor(sourceSpace / 3) : Math.floor(sourceSpace / 2);
   const head = markerBytes <= limit ? fittingPrefix(capture.head, headShare) : Buffer.alloc(0);
   const tailLength = Math.min(capture.tail.length, Math.max(0, capture.totalBytes - head.length));
-  const tail = markerBytes <= limit
-    ? fittingSuffix(capture.tail.subarray(capture.tail.length - tailLength), sourceSpace - headShare)
-    : Buffer.alloc(0);
+  const tail =
+    markerBytes <= limit
+      ? fittingSuffix(capture.tail.subarray(capture.tail.length - tailLength), sourceSpace - headShare)
+      : Buffer.alloc(0);
   const omitted = Math.max(0, capture.totalBytes - head.length - tail.length);
-  const text = markerBytes <= limit
-    ? [head.toString("utf8"), marker(omitted), tail.toString("utf8")].filter((part) => part.length > 0).join("\n")
-    : "";
+  const text =
+    markerBytes <= limit
+      ? [head.toString("utf8"), marker(omitted), tail.toString("utf8")].filter((part) => part.length > 0).join("\n")
+      : "";
   if (Buffer.byteLength(text) > limit) throw new ProcessResultBudgetError();
   return {
     text,
@@ -290,16 +300,30 @@ export function reserveProcessMetadataBytes(
     cleanup: "complete",
   };
   const statusText = formatStatusHeader(tool, status, false);
-  const heading = (name: "stdout" | "stderr", path: string): string => formatStreamHeader(name, {
-    capture: "incomplete", preview: "truncated", captured_raw_bytes: 67108864,
-    saved_raw_bytes: 67108864, captured_lines: 0, preview_bytes: 0, artifact: path,
-  }, false);
-  return Buffer.byteLength([
-    `[${tool} error: RESULT_BUDGET_TOO_SMALL; ${"x".repeat(MAX_ERROR_MESSAGE_BYTES)}]`,
-    statusText,
-    heading("stdout", paths.stdout_path),
-    heading("stderr", paths.stderr_path),
-  ].join("\n")) + 2;
+  const heading = (name: "stdout" | "stderr", path: string): string =>
+    formatStreamHeader(
+      name,
+      {
+        capture: "incomplete",
+        preview: "truncated",
+        captured_raw_bytes: 67108864,
+        saved_raw_bytes: 67108864,
+        captured_lines: 0,
+        preview_bytes: 0,
+        artifact: path,
+      },
+      false,
+    );
+  return (
+    Buffer.byteLength(
+      [
+        `[${tool} error: RESULT_BUDGET_TOO_SMALL; ${"x".repeat(MAX_ERROR_MESSAGE_BYTES)}]`,
+        statusText,
+        heading("stdout", paths.stdout_path),
+        heading("stderr", paths.stderr_path),
+      ].join("\n"),
+    ) + 2
+  );
 }
 
 function includedStream(preview: PreviewResult): boolean {
@@ -315,7 +339,10 @@ function renderProcessText(
   wrapperError?: string,
 ): string {
   const sections = [wrapperError, formatStatusHeader(tool, status, compact)];
-  for (const [name, preview] of [["stdout", stdout], ["stderr", stderr]] as const) {
+  for (const [name, preview] of [
+    ["stdout", stdout],
+    ["stderr", stderr],
+  ] as const) {
     if (!includedStream(preview)) continue;
     const header = formatStreamHeader(name, preview.details, compact);
     sections.push(preview.text.length > 0 ? `${header}\n${preview.text}` : header);
@@ -324,31 +351,48 @@ function renderProcessText(
 }
 
 function processResult(
-  tool: ProcessToolName, status: ProcessStatus, artifact: ProcessArtifact | undefined,
-  stdout: PreviewResult, stderr: PreviewResult, text: string, budget: number,
+  tool: ProcessToolName,
+  status: ProcessStatus,
+  artifact: ProcessArtifact | undefined,
+  stdout: PreviewResult,
+  stderr: PreviewResult,
+  text: string,
+  budget: number,
 ): FormattedProcessResult {
   if (Buffer.byteLength(text) > budget || Buffer.byteLength(text) > MAX_PROCESS_RESULT_BYTES) {
     throw new ProcessResultBudgetError();
   }
   const stdoutTextBytes = Buffer.byteLength(stdout.text, "utf8");
-  const encodedStdoutText = stdoutTextBytes <= MAX_PROCESS_STRUCTURED_STDOUT_JSON_BYTES
-    ? JSON.stringify(stdout.text) : undefined;
-  const stdoutTextCanBeInline = status.cleanup === "complete"
-    && status.stop_reason === null && !status.timed_out
-    && stdout.details.artifact === undefined && stderr.details.artifact === undefined
-    && stdout.details.capture === "complete" && stdout.details.preview === "complete"
-    && stdout.details.captured_raw_bytes === stdoutTextBytes
-    && stderr.details.capture === "complete" && stderr.details.preview === "complete"
-    && typeof encodedStdoutText === "string"
-    && Buffer.byteLength(encodedStdoutText, "utf8") <= MAX_PROCESS_STRUCTURED_STDOUT_JSON_BYTES;
-  const needsArtifact = stdout.details.capture === "incomplete" || stderr.details.capture === "incomplete"
-    || stdout.details.preview === "truncated" || stderr.details.preview === "truncated"
-    || (stdoutTextBytes > 0 && !stdoutTextCanBeInline);
+  const encodedStdoutText =
+    stdoutTextBytes <= MAX_PROCESS_STRUCTURED_STDOUT_JSON_BYTES ? JSON.stringify(stdout.text) : undefined;
+  const stdoutTextCanBeInline =
+    status.cleanup === "complete" &&
+    status.stop_reason === null &&
+    !status.timed_out &&
+    stdout.details.artifact === undefined &&
+    stderr.details.artifact === undefined &&
+    stdout.details.capture === "complete" &&
+    stdout.details.preview === "complete" &&
+    stdout.details.captured_raw_bytes === stdoutTextBytes &&
+    stderr.details.capture === "complete" &&
+    stderr.details.preview === "complete" &&
+    typeof encodedStdoutText === "string" &&
+    Buffer.byteLength(encodedStdoutText, "utf8") <= MAX_PROCESS_STRUCTURED_STDOUT_JSON_BYTES;
+  const needsArtifact =
+    stdout.details.capture === "incomplete" ||
+    stderr.details.capture === "incomplete" ||
+    stdout.details.preview === "truncated" ||
+    stderr.details.preview === "truncated" ||
+    (stdoutTextBytes > 0 && !stdoutTextCanBeInline);
   const stdoutTextIsSafe = !artifact && !needsArtifact && stdoutTextCanBeInline;
   return {
     text,
     details: {
-      ok: true, tool, ...status, stdout: stdout.details, stderr: stderr.details,
+      ok: true,
+      tool,
+      ...status,
+      stdout: stdout.details,
+      stderr: stderr.details,
       ...(artifact && status.cleanup === "complete" ? { artifact: { ...artifact } } : {}),
     },
     needsArtifact,
@@ -368,8 +412,12 @@ export function formatProcessResult(
   wrapperError?: string,
 ): FormattedProcessResult {
   validateOutputBudget(maxOutputBytes);
-  const unsuccessful = !!wrapperError || (typeof status.exit_code === "number" && status.exit_code !== 0)
-    || status.signal !== null || status.timed_out || status.stop_reason !== null;
+  const unsuccessful =
+    !!wrapperError ||
+    (typeof status.exit_code === "number" && status.exit_code !== 0) ||
+    status.signal !== null ||
+    status.timed_out ||
+    status.stop_reason !== null;
   const publishPaths = !!wrapperError || status.cleanup === "pending";
   const previews = (stdoutShare: number, stderrShare: number): [PreviewResult, PreviewResult] => {
     const out = buildPreview(stdout, capture.stdout, stdoutShare, unsuccessful);
@@ -382,8 +430,12 @@ export function formatProcessResult(
   };
   const [fullOut, fullErr] = previews(maxOutputBytes, maxOutputBytes);
   if (fullOut.details.preview === "complete" && fullErr.details.preview === "complete") {
-    const compact = !unsuccessful && status.cleanup === "complete" && status.stop_reason === null
-      && capture.stdout === "complete" && capture.stderr === "complete";
+    const compact =
+      !unsuccessful &&
+      status.cleanup === "complete" &&
+      status.stop_reason === null &&
+      capture.stdout === "complete" &&
+      capture.stderr === "complete";
     const candidate = renderProcessText(tool, status, fullOut, fullErr, compact, wrapperError);
     if (Buffer.byteLength(candidate) <= maxOutputBytes) {
       return processResult(tool, status, artifact, fullOut, fullErr, candidate, maxOutputBytes);
@@ -391,15 +443,28 @@ export function formatProcessResult(
   }
 
   const reservations = [
-    { ...streamDetails(stdout, capture.stdout), preview: "truncated" as const, ...(stdout.path ? { artifact: stdout.path } : {}) },
-    { ...streamDetails(stderr, capture.stderr), preview: "truncated" as const, ...(stderr.path ? { artifact: stderr.path } : {}) },
+    {
+      ...streamDetails(stdout, capture.stdout),
+      preview: "truncated" as const,
+      ...(stdout.path ? { artifact: stdout.path } : {}),
+    },
+    {
+      ...streamDetails(stderr, capture.stderr),
+      preview: "truncated" as const,
+      ...(stderr.path ? { artifact: stderr.path } : {}),
+    },
   ];
-  const included = [stdout.totalBytes > 0 || capture.stdout === "incomplete", stderr.totalBytes > 0 || capture.stderr === "incomplete"];
+  const included = [
+    stdout.totalBytes > 0 || capture.stdout === "incomplete",
+    stderr.totalBytes > 0 || capture.stderr === "incomplete",
+  ];
   const headers = [wrapperError, formatStatusHeader(tool, status, false)];
   if (included[0]) headers.push(formatStreamHeader("stdout", reservations[0]!, false));
   if (included[1]) headers.push(formatStreamHeader("stderr", reservations[1]!, false));
-  const overhead = Buffer.byteLength(headers.filter((header): header is string => header !== undefined).join("\n"))
-    + Number(stdout.totalBytes > 0) + Number(stderr.totalBytes > 0);
+  const overhead =
+    Buffer.byteLength(headers.filter((header): header is string => header !== undefined).join("\n")) +
+    Number(stdout.totalBytes > 0) +
+    Number(stderr.totalBytes > 0);
   if (overhead > maxOutputBytes) throw new ProcessResultBudgetError();
   const available = maxOutputBytes - overhead;
   const outNonempty = stdout.totalBytes > 0;
@@ -418,16 +483,30 @@ export function formatProcessResult(
     }
   }
   const [out, err] = previews(outShare, errShare);
-  for (const [index, name, preview] of [[0, "stdout", out], [1, "stderr", err]] as const) {
-    if (included[index] && Buffer.byteLength(formatStreamHeader(name, preview.details, false))
-      > Buffer.byteLength(formatStreamHeader(name, reservations[index]!, false))) throw new ProcessResultBudgetError();
+  for (const [index, name, preview] of [
+    [0, "stdout", out],
+    [1, "stderr", err],
+  ] as const) {
+    if (
+      included[index] &&
+      Buffer.byteLength(formatStreamHeader(name, preview.details, false)) >
+        Buffer.byteLength(formatStreamHeader(name, reservations[index]!, false))
+    )
+      throw new ProcessResultBudgetError();
   }
-  return processResult(tool, status, artifact, out, err,
-    renderProcessText(tool, status, out, err, false, wrapperError), maxOutputBytes);
+  return processResult(
+    tool,
+    status,
+    artifact,
+    out,
+    err,
+    renderProcessText(tool, status, out, err, false, wrapperError),
+    maxOutputBytes,
+  );
 }
 
 function singleLineErrorMessage(message: string): string {
-  return message.replace(/[\u0000-\u001f\u007f-\u009f\[\]]/g, (character) => {
+  return message.replace(/[\u0000-\u001f\u007f-\u009f[\]]/g, (character) => {
     if (character === "\n") return "\\n";
     if (character === "\r") return "\\r";
     if (character === "\t") return "\\t";
@@ -458,19 +537,26 @@ export function formatProcessBudgetFailure(
   tool: ProcessToolName,
   process: ProcessEvidence,
 ): { text: string; details: ProcessFailureDetails } {
-  const message = "The process did run, but its preview exceeds max_output_bytes. Read its saved output. Do not rerun the command.";
+  const message =
+    "The process did run, but its preview exceeds max_output_bytes. Read its saved output. Do not rerun the command.";
   const stream = (capture: CapturedProcessStream, state: ProcessCaptureState): ProcessStreamDetails => ({
     ...streamDetails(capture, state),
-    ...(capture.totalBytes > 0 ? {
-      preview: "truncated", head_preview_bytes: 0, tail_preview_bytes: 0,
-      omitted_captured_raw_bytes: capture.totalBytes,
-    } : {}),
+    ...(capture.totalBytes > 0
+      ? {
+          preview: "truncated",
+          head_preview_bytes: 0,
+          tail_preview_bytes: 0,
+          omitted_captured_raw_bytes: capture.totalBytes,
+        }
+      : {}),
     ...(capture.path ? { artifact: capture.path } : {}),
   });
   return {
     text: `[${tool} error: RESULT_BUDGET_TOO_SMALL; ${message}]`,
     details: {
-      ok: false, tool, error: { code: "RESULT_BUDGET_TOO_SMALL", message },
+      ok: false,
+      tool,
+      error: { code: "RESULT_BUDGET_TOO_SMALL", message },
       process: {
         ...process.status,
         stdout: stream(process.stdout, process.capture.stdout),
@@ -495,11 +581,23 @@ export function formatProcessFailure(
   if (process) {
     try {
       const formatted = formatProcessResult(
-        tool, process.status, process.artifact, process.stdout, process.stderr, process.capture, maxOutputBytes, errorText,
+        tool,
+        process.status,
+        process.artifact,
+        process.stdout,
+        process.stderr,
+        process.capture,
+        maxOutputBytes,
+        errorText,
       );
       return {
         text: formatted.text,
-        details: { ok: false, tool, error: { code, message: boundedMessage }, process: nestedProcessSnapshot(formatted.details) },
+        details: {
+          ok: false,
+          tool,
+          error: { code, message: boundedMessage },
+          process: nestedProcessSnapshot(formatted.details),
+        },
         ...(formatted.stdout_text !== undefined ? { stdout_text: formatted.stdout_text } : {}),
       };
     } catch {
@@ -512,9 +610,7 @@ export function formatProcessFailure(
 
 /** Test whether process details report a wrapper failure. */
 export function isProcessFailureDetails(details: unknown): details is ProcessFailureDetails {
-  return typeof details === "object"
-    && details !== null
-    && "ok" in details
-    && details.ok === false
-    && "error" in details;
+  return (
+    typeof details === "object" && details !== null && "ok" in details && details.ok === false && "error" in details
+  );
 }

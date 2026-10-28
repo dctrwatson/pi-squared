@@ -1,21 +1,17 @@
-import type {
-  ExtensionAPI,
-  ExtensionContext,
-  ToolDefinition,
-} from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext, ToolDefinition } from "@earendil-works/pi-coding-agent";
 import {
+  type Component,
   Editor,
+  type EditorTheme,
+  type Focusable,
   Key,
+  type Keybinding,
+  type KeybindingsManager,
   matchesKey,
   truncateToWidth,
   wrapTextWithAnsi,
-  type Component,
-  type EditorTheme,
-  type Focusable,
-  type Keybinding,
-  type KeybindingsManager,
 } from "@earendil-works/pi-tui";
-import { Type, type Static } from "typebox";
+import { type Static, Type } from "typebox";
 import { omitNullOptionalFields, prepareInputArguments } from "./optional-input.ts";
 import type { ToolFailureDetails, ToolSuccessDetails } from "./tool-result.ts";
 
@@ -29,30 +25,40 @@ const MAX_TEXT_CODE_POINTS = 16_384;
 const OPTION_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const ASK_USER_OPTIONAL_FIELDS = ["options", "multiple", "allow_other", "placeholder"];
 
-const askUserOptionParameters = Type.Object({
-  id: Type.String({ description: "Stable option identifier" }),
-  label: Type.String({ description: "Option text shown to the user" }),
-  description: Type.Optional(Type.String({ description: "Optional supporting text for the option" })),
-}, { additionalProperties: false });
+const askUserOptionParameters = Type.Object(
+  {
+    id: Type.String({ description: "Stable option identifier" }),
+    label: Type.String({ description: "Option text shown to the user" }),
+    description: Type.Optional(Type.String({ description: "Optional supporting text for the option" })),
+  },
+  { additionalProperties: false },
+);
 
-const askUserParameters = Type.Object({
-  prompt: Type.String({ description: "Complete plain-text question to show to the user" }),
-  options: Type.Optional(Type.Array(askUserOptionParameters, { description: "Optional answer options with id, label, and optional description" })),
-  multiple: Type.Optional(Type.Boolean({ description: "Permit more than one option; valid only with options" })),
-  allow_other: Type.Optional(Type.Boolean({ description: "Permit a free-text answer with options; valid only with options" })),
-  placeholder: Type.Optional(Type.String({ description: "Hint for an available free-text input" })),
-}, { additionalProperties: false });
+const askUserParameters = Type.Object(
+  {
+    prompt: Type.String({ description: "Complete plain-text question to show to the user" }),
+    options: Type.Optional(
+      Type.Array(askUserOptionParameters, {
+        description: "Optional answer options with id, label, and optional description",
+      }),
+    ),
+    multiple: Type.Optional(Type.Boolean({ description: "Permit more than one option; valid only with options" })),
+    allow_other: Type.Optional(
+      Type.Boolean({ description: "Permit a free-text answer with options; valid only with options" }),
+    ),
+    placeholder: Type.Optional(Type.String({ description: "Hint for an available free-text input" })),
+  },
+  { additionalProperties: false },
+);
 
 export type AskUserToolInput = Static<typeof askUserParameters>;
 
 export function prepareAskUserArguments(rawInput: unknown): AskUserToolInput {
   const prepared = omitNullOptionalFields(rawInput, ASK_USER_OPTIONAL_FIELDS);
   if (isRecord(prepared) && Array.isArray(prepared.options)) {
-    prepared.options = prepared.options.map((option, index) => prepareInputArguments<AskUserOption>(
-      option,
-      ["description"],
-      (value) => normalizeOption(value, index),
-    ));
+    prepared.options = prepared.options.map((option, index) =>
+      prepareInputArguments<AskUserOption>(option, ["description"], (value) => normalizeOption(value, index)),
+    );
   }
   return prepareInputArguments(prepared, ASK_USER_OPTIONAL_FIELDS, normalizeAskUserInput);
 }
@@ -257,9 +263,7 @@ export function resolveAskUserAnswer(
   const options = input.options;
   if (!options) {
     const feedback = textFeedback(text);
-    return feedback
-      ? { feedback }
-      : { result: { ok: true, status: "answered", selected_ids: [], text: text! } };
+    return feedback ? { feedback } : { result: { ok: true, status: "answered", selected_ids: [], text: text! } };
   }
 
   const selectedIds = options.filter((option) => selected.has(option.id)).map((option) => option.id);
@@ -281,7 +285,9 @@ export function resolveAskUserAnswer(
     return { feedback: `Keep the answer within ${MAX_TEXT_CODE_POINTS} code points.` };
   }
   if (selectedIds.length === 0 && answerText === undefined) {
-    return { feedback: input.allowOther ? "Select an option or enter a nonblank answer." : "Select at least one option." };
+    return {
+      feedback: input.allowOther ? "Select an option or enter a nonblank answer." : "Select at least one option.",
+    };
   }
   return {
     result: {
@@ -303,8 +309,9 @@ function displayText(value: string): string {
 
 function wrapDisplayText(value: string, width: number): string[] {
   const safeWidth = Math.max(1, width);
-  return displayText(value).split("\n").flatMap((line) =>
-    line.length === 0 ? [""] : wrapTextWithAnsi(line, safeWidth));
+  return displayText(value)
+    .split("\n")
+    .flatMap((line) => (line.length === 0 ? [""] : wrapTextWithAnsi(line, safeWidth)));
 }
 
 function wrapPrefixedText(value: string, prefix: string, width: number): string[] {
@@ -518,7 +525,9 @@ class AskUserPromptComponent implements Component, Focusable {
       const style = active ? (text: string) => this.theme.fg("accent", text) : (text: string) => text;
       lines.push(...wrapPrefixedText(option.label, prefix, width).map(style));
       if (option.description) {
-        lines.push(...wrapPrefixedText(option.description, "      ", width).map((line) => this.theme.fg("muted", line)));
+        lines.push(
+          ...wrapPrefixedText(option.description, "      ", width).map((line) => this.theme.fg("muted", line)),
+        );
       }
     }
     return lines;
@@ -528,8 +537,9 @@ class AskUserPromptComponent implements Component, Focusable {
     const heading = this.focus === "text" ? this.theme.fg("accent", "Other answer:") : "Other answer:";
     const lines = [truncateToWidth(heading, width, "")];
     if (!this.editor.getExpandedText()) {
-      lines.push(...wrapDisplayText(this.input.placeholder ?? "Type an answer", width)
-        .map((line) => this.theme.fg("dim", line)));
+      lines.push(
+        ...wrapDisplayText(this.input.placeholder ?? "Type an answer", width).map((line) => this.theme.fg("dim", line)),
+      );
     }
     lines.push(...this.editor.render(Math.max(3, width)).map((line) => truncateToWidth(line, width, "")));
     return lines;
@@ -540,23 +550,34 @@ class AskUserPromptComponent implements Component, Focusable {
   }
 
   private textCancelLabel(): string {
-    const normalize = (key: string) => key.toLowerCase().split("+")
-      .map((part) => part === "return" ? "enter" : part === "esc" ? "escape" : part).sort().join("+");
+    const normalize = (key: string) =>
+      key
+        .toLowerCase()
+        .split("+")
+        .map((part) => (part === "return" ? "enter" : part === "esc" ? "escape" : part))
+        .sort()
+        .join("+");
     const actions: Keybinding[] = ["tui.input.copy", "tui.input.newLine", "tui.input.submit"];
     if (this.input.options) actions.push("tui.input.tab");
     const claimed = new Set(actions.flatMap((action) => this.keybindings.getKeys(action).map(normalize)));
-    return this.keybindings.getKeys("tui.select.cancel").filter((key) => !claimed.has(normalize(key))).join("/") || "unbound";
+    return (
+      this.keybindings
+        .getKeys("tui.select.cancel")
+        .filter((key) => !claimed.has(normalize(key)))
+        .join("/") || "unbound"
+    );
   }
 
   private renderControls(): string {
-    const controls = this.focus === "text"
-      ? [`${this.keyLabel("tui.input.submit")} submit`, `${this.keyLabel("tui.input.newLine")} newline`]
-      : [
-        `${this.keyLabel("tui.select.up")}/${this.keyLabel("tui.select.down")} move`,
-        `space ${this.input.multiple ? "toggle" : "select"}`,
-        `${this.keyLabel("tui.select.confirm")} ${this.input.multiple ? "submit" : "select"}`,
-        `${this.keyLabel("tui.input.submit")} submit`,
-      ];
+    const controls =
+      this.focus === "text"
+        ? [`${this.keyLabel("tui.input.submit")} submit`, `${this.keyLabel("tui.input.newLine")} newline`]
+        : [
+            `${this.keyLabel("tui.select.up")}/${this.keyLabel("tui.select.down")} move`,
+            `space ${this.input.multiple ? "toggle" : "select"}`,
+            `${this.keyLabel("tui.select.confirm")} ${this.input.multiple ? "submit" : "select"}`,
+            `${this.keyLabel("tui.input.submit")} submit`,
+          ];
     if (this.input.options && this.canEnterText) controls.push(`${this.keyLabel("tui.input.tab")} switch`);
     controls.push(`${this.focus === "text" ? this.textCancelLabel() : this.keyLabel("tui.select.cancel")} cancel`);
     return controls.join(" • ");

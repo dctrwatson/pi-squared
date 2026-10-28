@@ -6,8 +6,11 @@ Requires Pi 1.4.0 or newer and Node.js 22.19.0 or newer.
 
 ## Validation
 
-Run `npm run check` to check TypeScript. Run `npm run test:quick` for the
-extension quick suite. Run `npm test` for all extension and skill tests.
+Run `npm run check` to apply safe Biome fixes, reject lint warnings and errors,
+and check TypeScript. Biome checks `extensions/**/*.ts`, `skills/**/*.ts`,
+`biome.json`, `package.json`, and `tsconfig.json`.
+Run `npm run test:quick` for the extension quick suite. Run `npm test` for all
+extension and skill tests.
 
 See the [production audit gate](docs/production-audit.md),
 [model context map](docs/model-context.md), and

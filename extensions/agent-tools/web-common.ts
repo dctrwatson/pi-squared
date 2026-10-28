@@ -1,7 +1,11 @@
 import { writeFile } from "node:fs/promises";
 import {
-  createProcessArtifact, removeProcessArtifact, writeProcessArtifactMetadata,
-  pinProcessArtifact, unpinProcessArtifact, type ProcessArtifact,
+  createProcessArtifact,
+  type ProcessArtifact,
+  pinProcessArtifact,
+  removeProcessArtifact,
+  unpinProcessArtifact,
+  writeProcessArtifactMetadata,
 } from "./process-artifacts.ts";
 
 export const WEB_ARTIFACT_LIMIT = 2_097_152;
@@ -66,22 +70,44 @@ export function jsonBytes(value: unknown, limit: number): number {
       const code = text.charCodeAt(i);
       if (code === 34 || code === 92 || [8, 9, 10, 12, 13].includes(code)) add(2);
       else if (code < 32) add(6);
-      else if (code >= 0xd800 && code <= 0xdbff && i + 1 < text.length && text.charCodeAt(i + 1) >= 0xdc00 && text.charCodeAt(i + 1) <= 0xdfff) { add(4); i++; }
-      else if (code >= 0xd800 && code <= 0xdfff) add(6);
+      else if (
+        code >= 0xd800 &&
+        code <= 0xdbff &&
+        i + 1 < text.length &&
+        text.charCodeAt(i + 1) >= 0xdc00 &&
+        text.charCodeAt(i + 1) <= 0xdfff
+      ) {
+        add(4);
+        i++;
+      } else if (code >= 0xd800 && code <= 0xdfff) add(6);
       else add(code < 128 ? 1 : code < 2048 ? 2 : 3);
     }
   };
   const visit = (entry: unknown): void => {
-    if (entry === null) { add(4); return; }
-    if (typeof entry === "string") { quoted(entry); return; }
-    if (typeof entry === "boolean") { add(entry ? 4 : 5); return; }
-    if (typeof entry === "number" && Number.isFinite(entry)) { add(String(entry).length); return; }
+    if (entry === null) {
+      add(4);
+      return;
+    }
+    if (typeof entry === "string") {
+      quoted(entry);
+      return;
+    }
+    if (typeof entry === "boolean") {
+      add(entry ? 4 : 5);
+      return;
+    }
+    if (typeof entry === "number" && Number.isFinite(entry)) {
+      add(String(entry).length);
+      return;
+    }
     if (typeof entry !== "object" || !entry) throw new TypeError("Not JSON data");
     if (ancestors.has(entry)) throw new TypeError("Cyclic JSON data");
     const array = Array.isArray(entry);
-    if (!array && Object.getPrototypeOf(entry) !== Object.prototype && Object.getPrototypeOf(entry) !== null) throw new TypeError("Not a plain record");
+    if (!array && Object.getPrototypeOf(entry) !== Object.prototype && Object.getPrototypeOf(entry) !== null)
+      throw new TypeError("Not a plain record");
     const conversion = Object.getOwnPropertyDescriptor(entry, "toJSON");
-    if (conversion && (!("value" in conversion) || typeof conversion.value === "function")) throw new TypeError("Custom JSON conversion is not allowed");
+    if (conversion && (!("value" in conversion) || typeof conversion.value === "function"))
+      throw new TypeError("Custom JSON conversion is not allowed");
     ancestors.add(entry);
     add(2);
     let first = true;
@@ -90,7 +116,10 @@ export function jsonBytes(value: unknown, limit: number): number {
       if (!descriptor || !("value" in descriptor)) throw new TypeError("Not a JSON value");
       if (!first) add(1);
       first = false;
-      if (!omitKey) { quoted(key); add(1); }
+      if (!omitKey) {
+        quoted(key);
+        add(1);
+      }
       visit(descriptor.value);
     };
     if (array) for (let i = 0; i < entry.length; i++) child(String(i), true);
@@ -109,9 +138,18 @@ export function errorText(tool: string, code: string, message: string): string {
   let bytes = Buffer.byteLength(prefix) + 1;
   for (const point of message) {
     const codePoint = point.codePointAt(0)!;
-    const escaped = point === "\n" ? "\\n" : point === "\r" ? "\\r" : point === "\t" ? "\\t"
-      : point === "[" || point === "]" ? `\\${point}`
-      : codePoint < 32 || (codePoint >= 127 && codePoint <= 159) ? `\\u${codePoint.toString(16).padStart(4, "0")}` : point;
+    const escaped =
+      point === "\n"
+        ? "\\n"
+        : point === "\r"
+          ? "\\r"
+          : point === "\t"
+            ? "\\t"
+            : point === "[" || point === "]"
+              ? `\\${point}`
+              : codePoint < 32 || (codePoint >= 127 && codePoint <= 159)
+                ? `\\u${codePoint.toString(16).padStart(4, "0")}`
+                : point;
     const size = Buffer.byteLength(escaped);
     if (bytes + size > 16_384) break;
     bytes += size;
@@ -132,15 +170,18 @@ export async function writeWebTextArtifact(
   let artifact: ProcessArtifact | undefined;
   try {
     checkCallerAbort(signal);
-    if (Buffer.byteLength(text) > WEB_ARTIFACT_LIMIT) throw new WebArtifactLimitError("The complete text exceeds the artifact limit");
+    if (Buffer.byteLength(text) > WEB_ARTIFACT_LIMIT)
+      throw new WebArtifactLimitError("The complete text exceeds the artifact limit");
     artifact = await createProcessArtifact();
     pinProcessArtifact(artifact.directory);
     onArtifactCreated?.(artifact);
     checkCallerAbort(signal);
     const record = metadata(artifact);
-    try { jsonBytes(record, WEB_ARTIFACT_LIMIT - 1); }
-    catch (error) {
-      if (error instanceof RangeError) throw new WebArtifactLimitError("The complete metadata exceeds the artifact limit");
+    try {
+      jsonBytes(record, WEB_ARTIFACT_LIMIT - 1);
+    } catch (error) {
+      if (error instanceof RangeError)
+        throw new WebArtifactLimitError("The complete metadata exceeds the artifact limit");
       throw error;
     }
     await writeFile(artifact.stdout_path, text, signal ? { signal } : undefined);
@@ -149,11 +190,17 @@ export async function writeWebTextArtifact(
     checkCallerAbort(signal);
     unpinProcessArtifact(artifact.directory);
     return {
-      path: artifact.stdout_path, metadata_path: artifact.metadata_path, format: "text", capture: "complete",
-      captured_bytes: Buffer.byteLength(text), captured_lines: textLines(text), expires_at: artifact.expires_at,
+      path: artifact.stdout_path,
+      metadata_path: artifact.metadata_path,
+      format: "text",
+      capture: "complete",
+      captured_bytes: Buffer.byteLength(text),
+      captured_lines: textLines(text),
+      expires_at: artifact.expires_at,
     };
   } catch (error) {
-    if (artifact && !await removeProcessArtifact(artifact.directory)) throw failure("Cannot remove the incomplete web artifact", false);
+    if (artifact && !(await removeProcessArtifact(artifact.directory)))
+      throw failure("Cannot remove the incomplete web artifact", false);
     if (error instanceof WebArtifactLimitError) throw error;
     throw failure(`Cannot write web artifact: ${errorMessage(error)}`, signal?.aborted === true);
   }

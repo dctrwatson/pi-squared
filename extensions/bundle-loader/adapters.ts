@@ -1,19 +1,19 @@
 import { readFileSync, statSync } from "node:fs";
 import { extname, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
-import { createJiti } from "jiti";
 import * as piAgentCore from "@earendil-works/pi-agent-core";
 import * as piAi from "@earendil-works/pi-ai";
 import * as piAiCompat from "@earendil-works/pi-ai/compat";
 import * as piAiModels from "@earendil-works/pi-ai/models";
 import * as piAiOauth from "@earendil-works/pi-ai/oauth";
 import * as piAiProvidersAll from "@earendil-works/pi-ai/providers/all";
+import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
 import * as piCodingAgent from "@earendil-works/pi-coding-agent";
 import * as piTui from "@earendil-works/pi-tui";
+import { createJiti } from "jiti";
 import * as typebox from "typebox";
 import * as typeboxCompile from "typebox/compile";
 import * as typeboxValue from "typebox/value";
-import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { BundleContractError } from "./config.ts";
 
 const HOST_PACKAGE_ROOTS = [
@@ -122,7 +122,9 @@ function isPromiseLike(value: unknown): value is PromiseLike<unknown> {
 function checkObjectFields(value: Record<string, unknown>, allowed: readonly string[], label: string): void {
   const unknown = Reflect.ownKeys(value).filter((key) => typeof key !== "string" || !allowed.includes(key));
   if (unknown.length > 0) {
-    throw new BundleContractError(`${label} has unknown field${unknown.length === 1 ? "" : "s"}: ${unknown.map(String).join(", ")}`);
+    throw new BundleContractError(
+      `${label} has unknown field${unknown.length === 1 ? "" : "s"}: ${unknown.map(String).join(", ")}`,
+    );
   }
 }
 
@@ -133,9 +135,12 @@ function nonEmptyString(value: unknown): value is string {
 function validateNamespace(toolName: string, value: unknown): void {
   if (!isRecord(value)) throw new BundleContractError(`Tool "${toolName}" namespace must be an object`);
   checkObjectFields(value, ["name", "aliases", "description", "instructions"], `Tool "${toolName}" namespace`);
-  if (!nonEmptyString(value.name)) throw new BundleContractError(`Tool "${toolName}" namespace must have a non-empty name`);
-  if (value.aliases !== undefined && (!Array.isArray(value.aliases)
-    || ![...value.aliases].every((alias) => typeof alias === "string"))) {
+  if (!nonEmptyString(value.name))
+    throw new BundleContractError(`Tool "${toolName}" namespace must have a non-empty name`);
+  if (
+    value.aliases !== undefined &&
+    (!Array.isArray(value.aliases) || ![...value.aliases].every((alias) => typeof alias === "string"))
+  ) {
     throw new BundleContractError(`Tool "${toolName}" namespace aliases must be an array of strings`);
   }
   for (const field of ["description", "instructions"] as const) {
@@ -158,7 +163,8 @@ function validateAnnotations(toolName: string, value: unknown): void {
 
 function validateConstrainedSampling(toolName: string, value: unknown): void {
   if (value === false) return;
-  if (!isRecord(value)) throw new BundleContractError(`Tool "${toolName}" constrainedSampling must be false or an object`);
+  if (!isRecord(value))
+    throw new BundleContractError(`Tool "${toolName}" constrainedSampling must be false or an object`);
   if (value.type === "json_schema") {
     checkObjectFields(value, ["type", "strict"], `Tool "${toolName}" constrainedSampling`);
     if (value.strict !== "prefer" && value.strict !== "require") {
@@ -210,8 +216,10 @@ function validateToolDefinition(value: unknown, index: number): asserts value is
   }
   const toolName = value.name;
   if (!nonEmptyString(value.label)) throw new BundleContractError(`Tool "${toolName}" must have a non-empty label`);
-  if (!nonEmptyString(value.description)) throw new BundleContractError(`Tool "${toolName}" must have a non-empty description`);
-  if (typeof value.execute !== "function") throw new BundleContractError(`Tool "${toolName}" must have an execute function`);
+  if (!nonEmptyString(value.description))
+    throw new BundleContractError(`Tool "${toolName}" must have a non-empty description`);
+  if (typeof value.execute !== "function")
+    throw new BundleContractError(`Tool "${toolName}" must have an execute function`);
 
   if (!isRecord(value.parameters) || !typebox.IsSchema(value.parameters)) {
     throw new BundleContractError(`Tool "${toolName}" must have an object TypeBox parameter schema`);
@@ -245,15 +253,23 @@ function validateToolDefinition(value: unknown, index: number): asserts value is
   if (value.promptSnippet !== undefined && !nonEmptyString(value.promptSnippet)) {
     throw new BundleContractError(`Tool "${toolName}" promptSnippet must be a non-empty string`);
   }
-  if (value.promptGuidelines !== undefined && (!Array.isArray(value.promptGuidelines)
-    || !value.promptGuidelines.every(nonEmptyString))) {
+  if (
+    value.promptGuidelines !== undefined &&
+    (!Array.isArray(value.promptGuidelines) || !value.promptGuidelines.every(nonEmptyString))
+  ) {
     throw new BundleContractError(`Tool "${toolName}" promptGuidelines must be an array of non-empty strings`);
   }
   if (value.namespace !== undefined) validateNamespace(toolName, value.namespace);
   if (value.annotations !== undefined) validateAnnotations(toolName, value.annotations);
   if (value.constrainedSampling !== undefined) validateConstrainedSampling(toolName, value.constrainedSampling);
 
-  for (const callback of ["renderCall", "renderResult", "prepareArguments", "prepareLoadout", "reachesTools"] as const) {
+  for (const callback of [
+    "renderCall",
+    "renderResult",
+    "prepareArguments",
+    "prepareLoadout",
+    "reachesTools",
+  ] as const) {
     if (value[callback] !== undefined && typeof value[callback] !== "function") {
       throw new BundleContractError(`Tool "${toolName}" field "${callback}" must be a function`);
     }
@@ -261,10 +277,7 @@ function validateToolDefinition(value: unknown, index: number): asserts value is
 }
 
 /** Reject names which conflict with the host or another tool in this adapter. */
-export function validateToolNames(
-  tools: readonly ToolDefinition[],
-  existingNames: Iterable<string> = [],
-): void {
+export function validateToolNames(tools: readonly ToolDefinition[], existingNames: Iterable<string> = []): void {
   const names = new Set(existingNames);
   for (const tool of tools) {
     if (names.has(tool.name)) throw new BundleContractError(`Tool name "${tool.name}" is already registered`);
@@ -304,10 +317,16 @@ export async function importBundleTools(adapterPath: string): Promise<ToolDefini
   } catch (error) {
     const unsupportedSpecifier = unsupportedHostSpecifier(error);
     if (unsupportedSpecifier) {
-      throw new BundleContractError(`Unsupported Pi or TypeBox module import: ${unsupportedSpecifier}`, { cause: error });
+      throw new BundleContractError(`Unsupported Pi or TypeBox module import: ${unsupportedSpecifier}`, {
+        cause: error,
+      });
     }
-    if (error instanceof BundleContractError && error.message.startsWith("Unsupported Pi or TypeBox module import:")) throw error;
-    throw new BundleContractError(`Could not import adapter ${resolvedPath}: ${error instanceof Error ? error.message : String(error)}`, { cause: error });
+    if (error instanceof BundleContractError && error.message.startsWith("Unsupported Pi or TypeBox module import:"))
+      throw error;
+    throw new BundleContractError(
+      `Could not import adapter ${resolvedPath}: ${error instanceof Error ? error.message : String(error)}`,
+      { cause: error },
+    );
   }
   if (typeof module.createBundle !== "function") {
     throw new BundleContractError(`Adapter ${resolvedPath} must export createBundle()`);
@@ -320,14 +339,19 @@ export async function importBundleTools(adapterPath: string): Promise<ToolDefini
     result = await pendingResult;
   } catch (error) {
     if (error instanceof BundleContractError) throw error;
-    throw new BundleContractError(`Adapter ${resolvedPath} failed while creating its tools: ${error instanceof Error ? error.message : String(error)}`, { cause: error });
+    throw new BundleContractError(
+      `Adapter ${resolvedPath} failed while creating its tools: ${error instanceof Error ? error.message : String(error)}`,
+      { cause: error },
+    );
   }
-  if (!isRecord(result)) throw new BundleContractError("Adapter createBundle() must return an object with a tools array");
+  if (!isRecord(result))
+    throw new BundleContractError("Adapter createBundle() must return an object with a tools array");
   checkObjectFields(result, ["tools"], "Adapter result");
-  if (!Object.hasOwn(result, "tools")) throw new BundleContractError('Adapter createBundle() result must define "tools"');
+  if (!Object.hasOwn(result, "tools"))
+    throw new BundleContractError('Adapter createBundle() result must define "tools"');
   const returnedTools = result.tools;
   if (!Array.isArray(returnedTools)) {
-    throw new BundleContractError("Adapter createBundle() result field \"tools\" must be an array");
+    throw new BundleContractError('Adapter createBundle() result field "tools" must be an array');
   }
 
   const tools: ToolDefinition[] = [];

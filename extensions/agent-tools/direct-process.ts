@@ -1,34 +1,34 @@
-import { spawn, type ChildProcess } from "node:child_process";
+import { type ChildProcess, spawn } from "node:child_process";
 import type { WriteStream } from "node:fs";
 import { finished } from "node:stream/promises";
 import type { AgentToolUpdateCallback } from "@earendil-works/pi-coding-agent";
 import {
   completeProcessArtifact,
   createProcessArtifact,
-  pinProcessArtifact,
-  verifiedProcessStreamBytes,
   finalizeProcessArtifact,
   openProcessArtifactStreams,
-  removeProcessArtifact,
   type ProcessArtifact,
   type ProcessArtifactRetention,
+  pinProcessArtifact,
+  removeProcessArtifact,
+  verifiedProcessStreamBytes,
 } from "./process-artifacts.ts";
 import {
   appendCapturedProcessStream,
   capturedProcessLines,
   createCapturedProcessStream,
   DEFAULT_PROCESS_OUTPUT_BYTES,
+  type FormattedProcessResult,
+  formatProcessBudgetFailure,
   formatProcessFailure,
   formatProcessResult,
-  formatProcessBudgetFailure,
-  ProcessResultBudgetError,
-  reserveProcessMetadataBytes,
   MAX_PROCESS_STREAM_BYTES,
   MAX_PROCESS_TOTAL_BYTES,
-  type FormattedProcessResult,
   type ProcessEvidence,
+  ProcessResultBudgetError,
   type ProcessStopReason,
   type ProcessToolDetails,
+  reserveProcessMetadataBytes,
 } from "./process-output.ts";
 
 const TERMINATE_GRACE_MS = 2_000;
@@ -118,7 +118,10 @@ async function waitForPromise(promise: Promise<unknown>, milliseconds: number): 
   let timeoutHandle: NodeJS.Timeout | undefined;
   try {
     return await Promise.race([
-      promise.then(() => true, () => true),
+      promise.then(
+        () => true,
+        () => true,
+      ),
       new Promise<false>((resolveTimeout) => {
         timeoutHandle = setTimeout(() => resolveTimeout(false), milliseconds);
       }),
@@ -155,24 +158,20 @@ async function waitForGroupExit(child: ChildProcess, deadline: number): Promise<
   return true;
 }
 
-async function terminateProcessGroup(
-  child: ChildProcess,
-  deadline: number,
-  displayName: string,
-): Promise<void> {
+async function terminateProcessGroup(child: ChildProcess, deadline: number, displayName: string): Promise<void> {
   if (!child.pid || !processGroupExists(child)) return;
   const graceDeadline = Math.min(deadline, Date.now() + TERMINATE_GRACE_MS);
   try {
     signalProcessGroup(child, "SIGTERM");
   } catch (error) {
-    if (isErrno(error, "EPERM") && await waitForGroupExit(child, graceDeadline)) return;
+    if (isErrno(error, "EPERM") && (await waitForGroupExit(child, graceDeadline))) return;
     throw new DirectProcessError("PROCESS_CONTROL_FAILED", `Cannot terminate ${displayName}: ${String(error)}`);
   }
   if (await waitForGroupExit(child, graceDeadline)) return;
   try {
     signalProcessGroup(child, "SIGKILL");
   } catch (error) {
-    if (isErrno(error, "EPERM") && await waitForGroupExit(child, deadline)) return;
+    if (isErrno(error, "EPERM") && (await waitForGroupExit(child, deadline))) return;
     throw new DirectProcessError("PROCESS_CONTROL_FAILED", `Cannot force terminate ${displayName}: ${String(error)}`);
   }
 }
@@ -211,7 +210,9 @@ async function createDirectArtifact(root?: string): Promise<ProcessArtifact> {
 }
 
 /** Run a typed CLI process with exact capture and bounded partial evidence. */
-export async function runDirectProcess(options: DirectProcessOptions): Promise<FormattedProcessResult | ReturnType<typeof formatProcessFailure>> {
+export async function runDirectProcess(
+  options: DirectProcessOptions,
+): Promise<FormattedProcessResult | ReturnType<typeof formatProcessFailure>> {
   const signal = options.signal;
   const onUpdate = options.onUpdate;
   const cwd = options.cwd;
@@ -250,7 +251,9 @@ export async function runDirectProcess(options: DirectProcessOptions): Promise<F
   let progressFailed = false;
   let updatesClosed = false;
   let resolveStop: () => void = () => undefined;
-  const stopRequested = new Promise<void>((resolve) => { resolveStop = resolve; });
+  const stopRequested = new Promise<void>((resolve) => {
+    resolveStop = resolve;
+  });
   const requestStop = (reason: Exclude<ProcessStopReason, null>, failure?: DirectProcessError): void => {
     if (stopReason !== null) return;
     stopReason = reason;
@@ -265,8 +268,9 @@ export async function runDirectProcess(options: DirectProcessOptions): Promise<F
   };
   const evidence = (completedArtifact?: ProcessArtifact): ProcessEvidence => ({
     status: {
-      exit_code: cleanup === "pending" || stopReason === "timeout" || observedExit?.signal ? null : observedExit?.code ?? null,
-      signal: cleanup === "pending" ? null : observedExit?.signal ?? null,
+      exit_code:
+        cleanup === "pending" || stopReason === "timeout" || observedExit?.signal ? null : (observedExit?.code ?? null),
+      signal: cleanup === "pending" ? null : (observedExit?.signal ?? null),
       timed_out: stopReason === "timeout",
       duration_ms: Math.max(0, Date.now() - startedAt),
       stop_reason: stopReason,
@@ -282,18 +286,32 @@ export async function runDirectProcess(options: DirectProcessOptions): Promise<F
   });
   const format = (completedArtifact?: ProcessArtifact): FormattedProcessResult => {
     const snapshot = evidence(completedArtifact);
-    return formatProcessResult(options.tool, snapshot.status, snapshot.artifact, stdout, stderr, snapshot.capture, maxOutputBytes);
+    return formatProcessResult(
+      options.tool,
+      snapshot.status,
+      snapshot.artifact,
+      stdout,
+      stderr,
+      snapshot.capture,
+      maxOutputBytes,
+    );
   };
   const recordProgressError = (error: unknown): void => {
     if (updatesClosed || progressFailed) return;
     progressFailed = true;
     clearUpdates();
     if (error instanceof ProcessResultBudgetError) {
-      budgetError ??= new DirectProcessError("RESULT_BUDGET_TOO_SMALL", "The process did run, but its preview exceeds max_output_bytes. Read its saved output. Do not rerun the command.");
+      budgetError ??= new DirectProcessError(
+        "RESULT_BUDGET_TOO_SMALL",
+        "The process did run, but its preview exceeds max_output_bytes. Read its saved output. Do not rerun the command.",
+      );
       requestStop("capture_failed", budgetError);
       return;
     }
-    captureError ??= new DirectProcessError("CAPTURE_FAILED", `Cannot publish ${options.displayName} progress: ${String(error)}`);
+    captureError ??= new DirectProcessError(
+      "CAPTURE_FAILED",
+      `Cannot publish ${options.displayName} progress: ${String(error)}`,
+    );
     requestStop("capture_failed", captureError);
   };
   const emitUpdate = (): void => {
@@ -323,16 +341,25 @@ export async function runDirectProcess(options: DirectProcessOptions): Promise<F
       updateHandle = undefined;
       emitUpdate();
     } else {
-      updateHandle ??= setTimeout(() => { updateHandle = undefined; emitUpdate(); }, delay);
+      updateHandle ??= setTimeout(() => {
+        updateHandle = undefined;
+        emitUpdate();
+      }, delay);
     }
   };
   const recordOutput = (
-    name: "stdout" | "stderr", data: Buffer, file: WriteStream, source: NodeJS.ReadableStream,
+    name: "stdout" | "stderr",
+    data: Buffer,
+    file: WriteStream,
+    source: NodeJS.ReadableStream,
   ): void => {
     const capture = name === "stdout" ? stdout : stderr;
     const other = name === "stdout" ? stderr : stdout;
-    const length = Math.min(data.length, MAX_PROCESS_STREAM_BYTES - capture.totalBytes,
-      MAX_PROCESS_TOTAL_BYTES - capture.totalBytes - other.totalBytes);
+    const length = Math.min(
+      data.length,
+      MAX_PROCESS_STREAM_BYTES - capture.totalBytes,
+      MAX_PROCESS_TOTAL_BYTES - capture.totalBytes - other.totalBytes,
+    );
     if (length > 0 && stopReason !== "output_limit") {
       const captured = data.subarray(0, length);
       appendCapturedProcessStream(capture, captured);
@@ -342,14 +369,21 @@ export async function runDirectProcess(options: DirectProcessOptions): Promise<F
             source.pause();
             file.once("drain", () => source.resume());
           }
-        } catch (error) { recordArtifactError(name, error); }
+        } catch (error) {
+          recordArtifactError(name, error);
+        }
       }
       scheduleUpdate();
     } else if (data.length > 0) interrupted[name] = true;
     if (length < data.length) {
       interrupted[name] = true;
-      requestStop("output_limit", new DirectProcessError("OUTPUT_LIMIT",
-        `standard ${name === "stdout" ? "output" : "error"} exceeded the full-capture limit`));
+      requestStop(
+        "output_limit",
+        new DirectProcessError(
+          "OUTPUT_LIMIT",
+          `standard ${name === "stdout" ? "output" : "error"} exceeded the full-capture limit`,
+        ),
+      );
     }
   };
 
@@ -362,8 +396,9 @@ export async function runDirectProcess(options: DirectProcessOptions): Promise<F
     const activeStderrFile = stderrFile;
     try {
       await terminateProcessGroup(activeChild, deadline, options.displayName);
-      if (!await waitForGroupExit(activeChild, deadline)) throw new Error("Process group did not exit during cleanup");
-      if (!await waitForPromise(processWait.exit, Math.max(0, deadline - Date.now())) || !observedExit) {
+      if (!(await waitForGroupExit(activeChild, deadline)))
+        throw new Error("Process group did not exit during cleanup");
+      if (!(await waitForPromise(processWait.exit, Math.max(0, deadline - Date.now()))) || !observedExit) {
         throw new Error(`${options.displayName} did not exit during cleanup.`);
       }
     } catch (error) {
@@ -371,28 +406,35 @@ export async function runDirectProcess(options: DirectProcessOptions): Promise<F
       requestStop("cleanup_failed", controlError);
     }
     const drain = Promise.allSettled([processWait.close, stdoutDone, stderrDone]);
-    if (controlError || !await waitForPromise(drain, Math.max(0, deadline - FORCED_CLOSE_RESERVE_MS - Date.now()))) {
+    if (controlError || !(await waitForPromise(drain, Math.max(0, deadline - FORCED_CLOSE_RESERVE_MS - Date.now())))) {
       if (!eof.stdout) interrupted.stdout = true;
       if (!eof.stderr) interrupted.stderr = true;
       activeChild.stdout?.destroy();
       activeChild.stderr?.destroy();
       activeStdoutFile.end();
       activeStderrFile.end();
-      if (!await waitForPromise(Promise.all([stdoutDone, stderrDone]), Math.max(0, deadline - Date.now()))) {
+      if (!(await waitForPromise(Promise.all([stdoutDone, stderrDone]), Math.max(0, deadline - Date.now())))) {
         activeStdoutFile.destroy();
         activeStderrFile.destroy();
-        if (!await waitForPromise(Promise.all([stdoutDone, stderrDone]), Math.max(0, deadline - Date.now()))) {
+        if (!(await waitForPromise(Promise.all([stdoutDone, stderrDone]), Math.max(0, deadline - Date.now())))) {
           controlError ??= new DirectProcessError("PROCESS_CONTROL_FAILED", "Could not close output artifact streams");
           requestStop("cleanup_failed", controlError);
         }
       }
-      if (!controlError && !await waitForPromise(processWait.close, Math.max(0, deadline - Date.now()))) {
-        controlError = new DirectProcessError("PROCESS_CONTROL_FAILED", `${options.displayName} could not close output streams.`);
+      if (!controlError && !(await waitForPromise(processWait.close, Math.max(0, deadline - Date.now())))) {
+        controlError = new DirectProcessError(
+          "PROCESS_CONTROL_FAILED",
+          `${options.displayName} could not close output streams.`,
+        );
         requestStop("cleanup_failed", controlError);
       }
     }
     const cleaned = controlError || !observedExit || processGroupExists(activeChild) ? "failed" : "complete";
-    if (cleaned === "failed") controlError ??= new DirectProcessError("PROCESS_CONTROL_FAILED", `${options.displayName} cleanup is not verified.`);
+    if (cleaned === "failed")
+      controlError ??= new DirectProcessError(
+        "PROCESS_CONTROL_FAILED",
+        `${options.displayName} cleanup is not verified.`,
+      );
     return cleaned;
   };
 
@@ -418,54 +460,100 @@ export async function runDirectProcess(options: DirectProcessOptions): Promise<F
     stdoutDone = finished(activeStdoutFile).catch((error) => recordArtifactError("standard output", error));
     stderrDone = finished(activeStderrFile).catch((error) => recordArtifactError("standard error", error));
     try {
-      child = spawn(options.executable, options.args, { cwd, detached: true, env: options.environment, stdio: ["pipe", "pipe", "pipe"] });
+      child = spawn(options.executable, options.args, {
+        cwd,
+        detached: true,
+        env: options.environment,
+        stdio: ["pipe", "pipe", "pipe"],
+      });
     } catch (error) {
       throw new DirectProcessError("SPAWN_FAILED", `Cannot start ${options.displayName}: ${String(error)}`);
     }
     const activeChild = child;
     processWait = waitForProcess(activeChild);
-    activeChild.once("exit", (code, signal) => { observedExit = { code, signal }; });
-    activeChild.stdout?.on("data", (data: Buffer) => recordOutput("stdout", data, activeStdoutFile, activeChild.stdout!));
-    activeChild.stderr?.on("data", (data: Buffer) => recordOutput("stderr", data, activeStderrFile, activeChild.stderr!));
+    activeChild.once("exit", (code, signal) => {
+      observedExit = { code, signal };
+    });
+    activeChild.stdout?.on("data", (data: Buffer) =>
+      recordOutput("stdout", data, activeStdoutFile, activeChild.stdout!),
+    );
+    activeChild.stderr?.on("data", (data: Buffer) =>
+      recordOutput("stderr", data, activeStderrFile, activeChild.stderr!),
+    );
     for (const [name, source, file] of [
       ["stdout", activeChild.stdout, activeStdoutFile],
       ["stderr", activeChild.stderr, activeStderrFile],
     ] as const) {
-      source?.once("end", () => { eof[name] = true; file.end(); });
-      source?.once("close", () => { if (!eof[name]) { interrupted[name] = true; file.end(); } });
+      source?.once("end", () => {
+        eof[name] = true;
+        file.end();
+      });
+      source?.once("close", () => {
+        if (!eof[name]) {
+          interrupted[name] = true;
+          file.end();
+        }
+      });
       source?.once("error", (error) => {
         interrupted[name] = true;
-        captureError ??= new DirectProcessError("CAPTURE_FAILED", `Cannot capture ${options.displayName} output: ${String(error)}`);
+        captureError ??= new DirectProcessError(
+          "CAPTURE_FAILED",
+          `Cannot capture ${options.displayName} output: ${String(error)}`,
+        );
         requestStop("capture_failed", captureError);
       });
-      if (!source) { eof[name] = true; file.end(); }
+      if (!source) {
+        eof[name] = true;
+        file.end();
+      }
     }
     await new Promise<void>((resolveSpawn, rejectSpawn) => {
-      activeChild.once("spawn", () => { spawned = true; startedAt = Date.now(); resolveSpawn(); });
-      activeChild.once("error", (error: NodeJS.ErrnoException) => rejectSpawn(new DirectProcessError(
-        "SPAWN_FAILED", `Cannot start ${options.displayName}: ${error.message}`,
-      )));
+      activeChild.once("spawn", () => {
+        spawned = true;
+        startedAt = Date.now();
+        resolveSpawn();
+      });
+      activeChild.once("error", (error: NodeJS.ErrnoException) =>
+        rejectSpawn(new DirectProcessError("SPAWN_FAILED", `Cannot start ${options.displayName}: ${error.message}`)),
+      );
     });
     timeoutHandle = setTimeout(() => requestStop("timeout"), options.timeoutSeconds * 1_000);
-    abortHandler = () => requestStop("cancelled", new DirectProcessError("CANCELLED", `${options.displayName} command was cancelled.`));
+    abortHandler = () =>
+      requestStop("cancelled", new DirectProcessError("CANCELLED", `${options.displayName} command was cancelled.`));
     signal?.addEventListener("abort", abortHandler, { once: true });
     if (signal?.aborted) abortHandler();
     updateDirty = true;
     emitUpdate();
-    if (onUpdate && !progressFailed) progressHandle = setInterval(() => { updateDirty = true; emitUpdate(); }, PROGRESS_UPDATE_MS);
-    const stdinDone = activeChild.stdin ? closeStandardInput(activeChild.stdin, Buffer.from(options.stdin ?? "", "utf8"), (error) => {
-      requestStop("capture_failed", new DirectProcessError("PROCESS_CONTROL_FAILED", `Cannot write ${options.displayName} standard input: ${String(error)}`));
-    }) : Promise.resolve();
+    if (onUpdate && !progressFailed)
+      progressHandle = setInterval(() => {
+        updateDirty = true;
+        emitUpdate();
+      }, PROGRESS_UPDATE_MS);
+    const stdinDone = activeChild.stdin
+      ? closeStandardInput(activeChild.stdin, Buffer.from(options.stdin ?? "", "utf8"), (error) => {
+          requestStop(
+            "capture_failed",
+            new DirectProcessError(
+              "PROCESS_CONTROL_FAILED",
+              `Cannot write ${options.displayName} standard input: ${String(error)}`,
+            ),
+          );
+        })
+      : Promise.resolve();
     const completion = Promise.all([processWait.exit, processWait.close, stdoutDone, stderrDone, stdinDone]);
     await Promise.race([
-      completion.then(() => "exit" as const, (error) => {
-        captureError ??= new DirectProcessError("CAPTURE_FAILED", String(error));
-        requestStop("capture_failed", captureError);
-        return "stop" as const;
-      }),
+      completion.then(
+        () => "exit" as const,
+        (error) => {
+          captureError ??= new DirectProcessError("CAPTURE_FAILED", String(error));
+          requestStop("capture_failed", captureError);
+          return "stop" as const;
+        },
+      ),
       stopRequested.then(() => "stop" as const),
     ]);
-    cleanup = await finishCleanup(cleanupDeadline ??= Date.now() + cleanupLimitMs);
+    cleanupDeadline ??= Date.now() + cleanupLimitMs;
+    cleanup = await finishCleanup(cleanupDeadline);
   } catch (error) {
     if (!spawned) {
       child?.stdout?.destroy();
@@ -475,25 +563,42 @@ export async function runDirectProcess(options: DirectProcessOptions): Promise<F
       await removeProcessArtifact(artifact.directory);
       throw error;
     }
-    const failure = error instanceof DirectProcessError
-      ? error
-      : error instanceof ProcessResultBudgetError
-        ? (budgetError ??= new DirectProcessError("RESULT_BUDGET_TOO_SMALL", "The process did run, but its preview exceeds max_output_bytes. Read its saved output. Do not rerun the command."))
-        : new DirectProcessError("CAPTURE_FAILED", `Cannot capture ${options.displayName} process: ${String(error)}`);
+    let failure: DirectProcessError;
+    if (error instanceof DirectProcessError) {
+      failure = error;
+    } else if (error instanceof ProcessResultBudgetError) {
+      budgetError ??= new DirectProcessError(
+        "RESULT_BUDGET_TOO_SMALL",
+        "The process did run, but its preview exceeds max_output_bytes. Read its saved output. Do not rerun the command.",
+      );
+      failure = budgetError;
+    } else {
+      failure = new DirectProcessError(
+        "CAPTURE_FAILED",
+        `Cannot capture ${options.displayName} process: ${String(error)}`,
+      );
+    }
     if (failure.code === "CAPTURE_FAILED") captureError ??= failure;
     requestStop(failure.code === "PROCESS_CONTROL_FAILED" ? "cleanup_failed" : "capture_failed", failure);
     clearUpdates();
     try {
-      cleanup = await finishCleanup(cleanupDeadline ??= Date.now() + cleanupLimitMs);
+      cleanupDeadline ??= Date.now() + cleanupLimitMs;
+      cleanup = await finishCleanup(cleanupDeadline);
     } catch (cleanupError) {
-      controlError ??= new DirectProcessError("PROCESS_CONTROL_FAILED", `Cannot finish ${options.displayName} cleanup: ${String(cleanupError)}`);
+      controlError ??= new DirectProcessError(
+        "PROCESS_CONTROL_FAILED",
+        `Cannot finish ${options.displayName} cleanup: ${String(cleanupError)}`,
+      );
       requestStop("cleanup_failed", controlError);
       cleanup = "failed";
       child?.stdout?.destroy();
       child?.stderr?.destroy();
       stdoutFile?.destroy();
       stderrFile?.destroy();
-      await waitForPromise(Promise.allSettled([processWait?.exit, processWait?.close, stdoutDone, stderrDone]), Math.max(0, (cleanupDeadline ?? Date.now()) - Date.now()));
+      await waitForPromise(
+        Promise.allSettled([processWait?.exit, processWait?.close, stdoutDone, stderrDone]),
+        Math.max(0, (cleanupDeadline ?? Date.now()) - Date.now()),
+      );
     }
   } finally {
     updatesClosed = true;
@@ -502,7 +607,10 @@ export async function runDirectProcess(options: DirectProcessOptions): Promise<F
     if (abortHandler) signal?.removeEventListener("abort", abortHandler);
   }
 
-  for (const [name, capture, path] of [["stdout", stdout, artifact.stdout_path], ["stderr", stderr, artifact.stderr_path]] as const) {
+  for (const [name, capture, path] of [
+    ["stdout", stdout, artifact.stdout_path],
+    ["stderr", stderr, artifact.stderr_path],
+  ] as const) {
     const saved = await verifiedProcessStreamBytes(path);
     capture.path = saved === undefined || (saved === 0 && capture.totalBytes > 0) ? undefined : path;
     if (saved !== capture.totalBytes) {
@@ -518,20 +626,26 @@ export async function runDirectProcess(options: DirectProcessOptions): Promise<F
   try {
     preliminary = format();
   } catch {
-    budgetError ??= new DirectProcessError("RESULT_BUDGET_TOO_SMALL", "The process did run, but its preview exceeds max_output_bytes. Read its saved output. Do not rerun the command.");
+    budgetError ??= new DirectProcessError(
+      "RESULT_BUDGET_TOO_SMALL",
+      "The process did run, but its preview exceeds max_output_bytes. Read its saved output. Do not rerun the command.",
+    );
     requestStop("capture_failed", budgetError);
     failure = controlError ?? artifactError ?? budgetError ?? firstFailure ?? captureError;
   }
   if (cleanup === "complete") {
     try {
       const finalEvidence = evidence();
-      const emptyFailure = !budgetError && failure && stdout.totalBytes === 0 && stderr.totalBytes === 0 && !artifactError;
+      const emptyFailure =
+        !budgetError && failure && stdout.totalBytes === 0 && stderr.totalBytes === 0 && !artifactError;
       const needed = emptyFailure ? false : !!failure || !preliminary || preliminary.needsArtifact;
-      const retainAlways = options.artifactRetention === "always" && !failure && stopReason === null
-        && finalEvidence.capture.stdout === "complete" && finalEvidence.capture.stderr === "complete";
-      const retained = await finalizeProcessArtifact(
-        artifact, retainAlways ? "always" : "when-needed", needed,
-      );
+      const retainAlways =
+        options.artifactRetention === "always" &&
+        !failure &&
+        stopReason === null &&
+        finalEvidence.capture.stdout === "complete" &&
+        finalEvidence.capture.stderr === "complete";
+      const retained = await finalizeProcessArtifact(artifact, retainAlways ? "always" : "when-needed", needed);
       if (!retained) {
         if (emptyFailure) {
           stdout.path = undefined;
@@ -540,7 +654,11 @@ export async function runDirectProcess(options: DirectProcessOptions): Promise<F
       } else {
         const completedAt = Date.now();
         completedArtifact = await completeProcessArtifact(artifact, completedAt, {
-          id: artifact.id, tool: options.tool, cwd, started_at: startedAt, finished_at: completedAt,
+          id: artifact.id,
+          tool: options.tool,
+          cwd,
+          started_at: startedAt,
+          finished_at: completedAt,
           ...finalEvidence.status,
           streams_complete: finalEvidence.capture.stdout === "complete" && finalEvidence.capture.stderr === "complete",
           stdout: { bytes: stdout.totalBytes, lines: capturedProcessLines(stdout) },
@@ -555,10 +673,21 @@ export async function runDirectProcess(options: DirectProcessOptions): Promise<F
   }
   failure = controlError ?? artifactError ?? budgetError ?? firstFailure ?? captureError;
   if (failure) {
-    const cause = firstFailure && firstFailure !== failure ? `; first stop: ${firstFailure.code}: ${firstFailure.detailMessage}` : "";
-    const captureCause = captureError && captureError !== failure && captureError !== firstFailure
-      ? `; capture: ${captureError.code}: ${captureError.detailMessage}` : "";
-    return formatProcessFailure(options.tool, failure.code, failure.detailMessage + cause + captureCause, evidence(completedArtifact), maxOutputBytes);
+    const cause =
+      firstFailure && firstFailure !== failure
+        ? `; first stop: ${firstFailure.code}: ${firstFailure.detailMessage}`
+        : "";
+    const captureCause =
+      captureError && captureError !== failure && captureError !== firstFailure
+        ? `; capture: ${captureError.code}: ${captureError.detailMessage}`
+        : "";
+    return formatProcessFailure(
+      options.tool,
+      failure.code,
+      failure.detailMessage + cause + captureCause,
+      evidence(completedArtifact),
+      maxOutputBytes,
+    );
   }
   if (preliminary && !preliminary.needsArtifact && !completedArtifact) return preliminary;
   try {

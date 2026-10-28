@@ -1,23 +1,20 @@
 import { stripVTControlCharacters } from "node:util";
-import type {
-  ExtensionContext,
-  ToolDefinition,
-} from "@earendil-works/pi-coding-agent";
+import type { ExtensionContext, ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
-import { Type, type Static } from "typebox";
+import { type Static, Type } from "typebox";
+import { type BashBackgroundDetails, type BashJobRegistry, formatBashJobStart } from "./bash-jobs.ts";
+import { BashProcessOwner, BashToolError, startBashProcess } from "./bash-process.ts";
 import { omitNullOptionalFields, prepareInputArguments } from "./optional-input.ts";
 import type { ProcessArtifact } from "./process-artifacts.ts";
-import { BashProcessOwner, BashToolError, startBashProcess } from "./bash-process.ts";
-import { BashJobRegistry, formatBashJobStart, type BashBackgroundDetails } from "./bash-jobs.ts";
-import { hasUnsuccessfulProcessStatus } from "./tool-render.ts";
 import {
   DEFAULT_PROCESS_OUTPUT_BYTES,
-  MIN_PROCESS_OUTPUT_BYTES,
-  MAX_PROCESS_OUTPUT_BYTES,
   formatProcessFailure,
+  MAX_PROCESS_OUTPUT_BYTES,
+  MIN_PROCESS_OUTPUT_BYTES,
   type ProcessToolDetails,
 } from "./process-output.ts";
 import {
+  hasUnsuccessfulProcessStatus,
   renderPreview,
   renderTruncatedToolCall,
   safeRenderArgument,
@@ -26,16 +23,13 @@ import {
 
 const DEFAULT_TIMEOUT_SECONDS = 120;
 const MAX_COMMAND_BYTES = 262_144;
-const OSC_SEQUENCE_PATTERN =
-  /(?:\u001b\u005d|\u009d)[\s\S]*?(?:\u0007|\u001b\\|\u009c|$)/g;
+const OSC_SEQUENCE_PATTERN = /(?:\u001b\u005d|\u009d)[\s\S]*?(?:\u0007|\u001b\\|\u009c|$)/g;
 const ST_TERMINATED_SEQUENCE_PATTERN =
   /(?:\u001b[\u0050\u0058\u005e\u005f]|[\u0090\u0098\u009e\u009f])[\s\S]*?(?:\u001b\\|\u009c|$)/g;
 
 function sanitizeDisplayText(text: string): string {
   const withoutTerminalSequences = stripVTControlCharacters(
-    text
-      .replace(OSC_SEQUENCE_PATTERN, "")
-      .replace(ST_TERMINATED_SEQUENCE_PATTERN, ""),
+    text.replace(OSC_SEQUENCE_PATTERN, "").replace(ST_TERMINATED_SEQUENCE_PATTERN, ""),
   );
   return Array.from(withoutTerminalSequences)
     .filter((character) => {
@@ -48,13 +42,30 @@ function sanitizeDisplayText(text: string): string {
     .join("");
 }
 
-export const agentBashParameters = Type.Object({
-  command: Type.String({ description: "Bash source text to execute" }),
-  cwd: Type.Optional(Type.String({ description: "Working directory, relative to the session directory by default" })),
-  timeout_seconds: Type.Optional(Type.Number({ minimum: 0.1, maximum: 86_400, description: "Run deadline in seconds; default: 120; foreground: 0.1–3600; background: 0.1–86400" })),
-  background: Type.Optional(Type.Boolean({ description: "Start a managed Bash job; default false. Requires active bash_job." })),
-  max_output_bytes: Type.Optional(Type.Integer({ minimum: MIN_PROCESS_OUTPUT_BYTES, maximum: MAX_PROCESS_OUTPUT_BYTES, description: `Total result bytes, including status and previews; background: startup response only; default: ${DEFAULT_PROCESS_OUTPUT_BYTES}; range: ${MIN_PROCESS_OUTPUT_BYTES} through ${MAX_PROCESS_OUTPUT_BYTES}` })),
-}, { additionalProperties: false });
+export const agentBashParameters = Type.Object(
+  {
+    command: Type.String({ description: "Bash source text to execute" }),
+    cwd: Type.Optional(Type.String({ description: "Working directory, relative to the session directory by default" })),
+    timeout_seconds: Type.Optional(
+      Type.Number({
+        minimum: 0.1,
+        maximum: 86_400,
+        description: "Run deadline in seconds; default: 120; foreground: 0.1–3600; background: 0.1–86400",
+      }),
+    ),
+    background: Type.Optional(
+      Type.Boolean({ description: "Start a managed Bash job; default false. Requires active bash_job." }),
+    ),
+    max_output_bytes: Type.Optional(
+      Type.Integer({
+        minimum: MIN_PROCESS_OUTPUT_BYTES,
+        maximum: MAX_PROCESS_OUTPUT_BYTES,
+        description: `Total result bytes, including status and previews; background: startup response only; default: ${DEFAULT_PROCESS_OUTPUT_BYTES}; range: ${MIN_PROCESS_OUTPUT_BYTES} through ${MAX_PROCESS_OUTPUT_BYTES}`,
+      }),
+    ),
+  },
+  { additionalProperties: false },
+);
 
 const bashParameters = agentBashParameters;
 const BASH_OPTIONAL_FIELDS = ["max_output_bytes", "cwd", "timeout_seconds", "background"];
@@ -98,7 +109,10 @@ export function normalizeInput(rawInput: unknown): NormalizedBashInput {
     !/\S/.test(rawInput.command) ||
     rawInput.command.includes("\0")
   ) {
-    throw new BashToolError("INVALID_INPUT", "command must contain 1 through 262144 UTF-8 bytes and non-whitespace text");
+    throw new BashToolError(
+      "INVALID_INPUT",
+      "command must contain 1 through 262144 UTF-8 bytes and non-whitespace text",
+    );
   }
   if (rawInput.cwd !== undefined && (typeof rawInput.cwd !== "string" || rawInput.cwd.includes("\0"))) {
     throw new BashToolError("INVALID_INPUT", "cwd must be a string without NUL");
@@ -113,15 +127,25 @@ export function normalizeInput(rawInput: unknown): NormalizedBashInput {
       rawInput.timeout_seconds < 0.1 ||
       rawInput.timeout_seconds > (rawInput.background === true ? 86_400 : 3_600))
   ) {
-    throw new BashToolError("INVALID_INPUT", rawInput.background === true
-      ? "timeout_seconds must be from 0.1 through 86400" : "timeout_seconds must be from 0.1 through 3600");
+    throw new BashToolError(
+      "INVALID_INPUT",
+      rawInput.background === true
+        ? "timeout_seconds must be from 0.1 through 86400"
+        : "timeout_seconds must be from 0.1 through 3600",
+    );
   }
 
-  if (rawInput.max_output_bytes !== undefined && (
-    typeof rawInput.max_output_bytes !== "number" || !Number.isSafeInteger(rawInput.max_output_bytes)
-    || rawInput.max_output_bytes < MIN_PROCESS_OUTPUT_BYTES || rawInput.max_output_bytes > MAX_PROCESS_OUTPUT_BYTES
-  )) {
-    throw new BashToolError("INVALID_INPUT", `max_output_bytes must be an integer from ${MIN_PROCESS_OUTPUT_BYTES} through ${MAX_PROCESS_OUTPUT_BYTES}`);
+  if (
+    rawInput.max_output_bytes !== undefined &&
+    (typeof rawInput.max_output_bytes !== "number" ||
+      !Number.isSafeInteger(rawInput.max_output_bytes) ||
+      rawInput.max_output_bytes < MIN_PROCESS_OUTPUT_BYTES ||
+      rawInput.max_output_bytes > MAX_PROCESS_OUTPUT_BYTES)
+  ) {
+    throw new BashToolError(
+      "INVALID_INPUT",
+      `max_output_bytes must be an integer from ${MIN_PROCESS_OUTPUT_BYTES} through ${MAX_PROCESS_OUTPUT_BYTES}`,
+    );
   }
 
   return {
@@ -161,12 +185,15 @@ function environmentForTool(ctx: ExtensionContext): NodeJS.ProcessEnv {
   return env;
 }
 
-export function createAgentBashTool(options: AgentBashToolOptions = {}): ToolDefinition<typeof bashParameters, BashToolDetails> {
+export function createAgentBashTool(
+  options: AgentBashToolOptions = {},
+): ToolDefinition<typeof bashParameters, BashToolDetails> {
   const fallbackOwner = new BashProcessOwner();
   return {
     name: "bash",
     label: "bash",
-    description: "Run Bash with a 120-second default deadline. Foreground calls have bounded previews; background calls return a managed job. Read saved logs for omitted output.",
+    description:
+      "Run Bash with a 120-second default deadline. Foreground calls have bounded previews; background calls return a managed job. Read saved logs for omitted output.",
     promptSnippet: "Run Bash with bounded status and previews",
     parameters: bashParameters,
     constrainedSampling: { type: "json_schema", strict: "prefer" },
@@ -177,7 +204,10 @@ export function createAgentBashTool(options: AgentBashToolOptions = {}): ToolDef
         const input = normalizeInput(params);
         maxOutputBytes = input.maxOutputBytes;
         const selectedRegistry = typeof options.registry === "function" ? options.registry() : options.registry;
-        const owner = typeof options.owner === "function" ? options.owner() : options.owner ?? selectedRegistry?.owner ?? fallbackOwner;
+        const owner =
+          typeof options.owner === "function"
+            ? options.owner()
+            : (options.owner ?? selectedRegistry?.owner ?? fallbackOwner);
         if (selectedRegistry && !selectedRegistry.belongsTo(ctx.sessionManager.getSessionId())) {
           throw new BashToolError("CANCELLED", "Bash invocation belongs to another runtime/session");
         }
@@ -186,17 +216,32 @@ export function createAgentBashTool(options: AgentBashToolOptions = {}): ToolDef
             throw new BashToolError("CONTROL_UNAVAILABLE", "Select bash_job before starting a background command");
           }
           const registry = selectedRegistry!;
-          let job = await registry.start({ input, sessionCwd: ctx.cwd, environment: environmentForTool(ctx), signal,
-            onArtifactCreated: options.onArtifactCreated, cleanupLimitMs: options.cleanupLimitMs,
-            controlAvailable: options.controlAvailable });
+          let job = await registry.start({
+            input,
+            sessionCwd: ctx.cwd,
+            environment: environmentForTool(ctx),
+            signal,
+            onArtifactCreated: options.onArtifactCreated,
+            cleanupLimitMs: options.cleanupLimitMs,
+            controlAvailable: options.controlAvailable,
+          });
           if (signal?.aborted && job.process?.cleanup === "pending") job = await registry.cancel(job.job_id);
           const result = formatBashJobStart(job, input.maxOutputBytes);
           registry.transfer(job.job_id);
-          return { content: [{ type: "text", text: result.text }], details: result.details,
-            isError: hasUnsuccessfulProcessStatus(result.details) };
+          return {
+            content: [{ type: "text", text: result.text }],
+            details: result.details,
+            isError: hasUnsuccessfulProcessStatus(result.details),
+          };
         }
-        const controller = startBashProcess(owner, { input, sessionCwd: ctx.cwd,
-          environment: environmentForTool(ctx), signal, onUpdate: onUpdate as import("@earendil-works/pi-coding-agent").AgentToolUpdateCallback<ProcessToolDetails>, ...options });
+        const controller = startBashProcess(owner, {
+          input,
+          sessionCwd: ctx.cwd,
+          environment: environmentForTool(ctx),
+          signal,
+          onUpdate: onUpdate as import("@earendil-works/pi-coding-agent").AgentToolUpdateCallback<ProcessToolDetails>,
+          ...options,
+        });
         const result = await controller.finished;
         return {
           content: [{ type: "text", text: result.text }],
@@ -204,14 +249,16 @@ export function createAgentBashTool(options: AgentBashToolOptions = {}): ToolDef
           isError: result.details.ok === false,
         };
       } catch (error) {
-        const failure = error instanceof BashToolError
-          ? formatProcessFailure("bash", error.code, error.detailMessage, undefined, maxOutputBytes)
-          : formatProcessFailure(
-            "bash",
-            "INTERNAL_ERROR",
-            error instanceof Error ? error.message : String(error),
-            undefined, maxOutputBytes,
-          );
+        const failure =
+          error instanceof BashToolError
+            ? formatProcessFailure("bash", error.code, error.detailMessage, undefined, maxOutputBytes)
+            : formatProcessFailure(
+                "bash",
+                "INTERNAL_ERROR",
+                error instanceof Error ? error.message : String(error),
+                undefined,
+                maxOutputBytes,
+              );
         return {
           content: [{ type: "text", text: failure.text }],
           details: failure.details,
@@ -225,8 +272,10 @@ export function createAgentBashTool(options: AgentBashToolOptions = {}): ToolDef
       if (args.timeout_seconds !== undefined) {
         call += theme.fg("muted", ` (timeout ${safeRenderArgument(args.timeout_seconds)}s)`);
       }
-      if (args.background !== undefined) call += theme.fg("muted", ` (background ${safeRenderArgument(args.background)})`);
-      if (args.max_output_bytes !== undefined) call += theme.fg("muted", ` (output ${safeRenderArgument(args.max_output_bytes)} bytes)`);
+      if (args.background !== undefined)
+        call += theme.fg("muted", ` (background ${safeRenderArgument(args.background)})`);
+      if (args.max_output_bytes !== undefined)
+        call += theme.fg("muted", ` (output ${safeRenderArgument(args.max_output_bytes)} bytes)`);
       return renderTruncatedToolCall(call, theme, context.isPartial, context.isError);
     },
     renderResult(toolResult, options, theme, context) {
