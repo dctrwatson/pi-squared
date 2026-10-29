@@ -11,10 +11,19 @@ nested JSON fields. Save a small envelope checkpoint as described in the skill; 
 needs raw JSONL text or a transform that row pages and projections cannot express, and
 only when safe complete `stdout_text` or a host-approved `artifact_read` route exists.
 
-## Short invocation
+## Select the saved format first
 
 Set `saved-query-selection` only after inspecting the saved JSON document or its
-producer schema. JSON Pointers must match observed fields. Then call:
+producer schema. JSON Pointers must match observed fields. Use the exact saved request
+to distinguish output formats. The default `/rows` is not automatic schema discovery.
+After decoding, require the expected `document.rows.state` and projected leaf types;
+`read_ok` alone does not establish that the intended rows were selected. Keep a missing
+or wrong-type path distinct from an empty array. Use verified JSONL through its separate
+entry point below.
+
+## Short invocation
+
+With the selection verified, call:
 
 ```js
 const decoded = await tools.capture_read({
@@ -25,6 +34,7 @@ const decoded = await tools.capture_read({
   reduce: { group_pointer: "/metric", value_pointer: "/value", time_pointer: "/timestamp" },
 });
 if (!decoded.read_ok) return decoded;
+if (decoded.document?.rows?.state !== "array") return { ...decoded, read_ok: false, stage: "selected_shape" };
 store("saved-query-capture", decoded);
 return decoded;
 ```
@@ -90,6 +100,13 @@ you use projected rows as complete evidence.
 Use `jsonl_page: { start_byte?, max_records? }` when a caller needs each saved record rather than the default ten-row sample. The default cursor is 0, and `max_records` is 1–200. A page returns unprojected records in `document.rows.sample`, or selected fields in `document.rows.projection.items` when combined with `project.fields`. Page rows keep the 2,048-character per-row and 12,000-character aggregate sample limits, plus a 12,000-byte UTF-8 page-data budget. If that byte budget is reached, `limit_reached: "result_bytes"` leaves the next record at the cursor. Page projections allow selected strings up to 2,048 characters and an encoded field map up to 8 KiB total; the normal full-scan projection keeps its 256-character string limit. Unrelated source padding does not affect projected fields when the record fits the 256-KiB line cap. Each row-page call scans at most 8 MiB, the existing JSONL scan budget. Continue from its cursor when the page stops at a newline boundary; if one record spans the full budget before a newline, `read_ok` is false because no safe cursor can advance. `max_records` is per call, so callers must enforce any aggregate row ceiling across calls. The 100,000-record cap applies to full scans. `reduce` is not valid with a row page.
 
 `document.jsonl_page.next_start_byte` is the next byte cursor, including at EOF. Pass it as the next `start_byte`. A cursor must be 0, EOF, or immediately after a newline. `eof` reports that the cursor reached saved-file EOF; `complete` is true only when the page starts at byte 0, reaches EOF, and has no errors or gaps. Pages that start later cannot claim global coverage. A normal continuation can have `read_ok: true` while `eof` is false, so follow the cursor rather than treating `read_ok` as whole-file completion. In projected pages, missing or unbounded selected fields set `fields_complete: false` and `read_ok: false`; scripts must reject those rows. `complete` describes source-record coverage, not projection completeness. A record that exceeds the page row limit is reported in `gaps` and skipped to its next cursor; other unreturned records stay at the cursor for the next call. Page errors include absolute byte offsets and page-relative line numbers. Check `errors`, `gaps`, `next_start_byte`, and `eof` on every page. Continue until EOF, and do not claim complete coverage if any page has a gap or error. Each call uses the host artifact grant and reads only the saved capture; it does not run the source query.
+
+## Read one long string
+
+For a selected string that exceeds projection bounds, use `string_field` instead of
+printing complete escaped records or switching to a raw parser. Read the
+[bounded string-field recipe](string-field.md) for row selection, identity, UTF-8
+cursors, errors, and retention. It preserves the current capture and reply limits.
 
 ## Decode one saved compressed field
 
@@ -165,6 +182,35 @@ array has count zero. `sample_incomplete` describes only the ten-row sample. Pro
 and identity results report their own `shown_count` and scan/completeness fields. For a
 field projection, `scan_complete` means all rows were scanned, `fields_complete` means
 every requested value was bounded and present, and `invalid_rows` counts non-object rows.
+A field projection also returns `diagnostics`. Its per-alias `fields` counters separate
+`missing`, `value_limit`, and `invalid_row`. A valid value, including JSON null, does not
+increment these counters. `issues` gives at most ten `{ row_index, field, reason }`
+examples; `issues_omitted` counts the rest. It never includes rejected values.
+`limits` reports the applicable string-character, container-entry, container-depth, and
+key-character bounds, plus the finite-number requirement. A `value_limit` means that
+at least one of these bounds failed;
+it does not identify which nested child failed. The limits apply to each selected value.
+`evaluated_rows` includes the first evaluated row that an output cap rejects. Counters
+and `fields_complete` cover evaluated rows, not unscanned rows. Issue row indexes are
+zero-based within the selected array or the current JSONL page. Full-scan JSONL indexes
+refer to the scanned row sequence, not physical source lines: blank lines are excluded,
+and malformed or oversized records retain null placeholders. Use `document.jsonl.errors`
+for physical line numbers. Row and output caps remain in `limit_reached`; they are not
+missing-field errors. Diagnostics have a separate bounded size and do not raise the item
+or result caps. This metadata can cause a near-cap result to exceed the existing cap.
+On a 48-KiB result failure, `projection_summary` retains the original flags, diagnostics,
+and `limit_reached` without items. For JSONL, `jsonl_summary` retains the source scan's
+`byte_scan_complete`, `records_complete`, `limit_reached`, `invalid_lines`, and
+`omitted_records`. The separate `result_limit: { scope: "tool_result", max_bytes: 49152 }`,
+`stage: "output_limit"`, and `decode_error.code: "RESULT_TOO_LARGE"` identify the final
+result failure. This is not the JSONL page's 12,000-byte data limit, which uses
+`document.jsonl_page.limit_reached: "result_bytes"` and leaves a continuation cursor.
+
+Require `scan_complete === true`, `fields_complete === true`, `invalid_rows === 0`,
+and `limit_reached === null` before computing complete projection statistics. A partial
+checkpoint must be labelled partial and retain limits, diagnostics, and `capture_ref`.
+Projection completeness does not establish process success or producer coverage.
+
 For identities, `scan_complete` means all rows were scanned; `identities_complete` also
 requires no missing or invalid identity. For reductions, `scan_complete` reports whether
 the row scan reached its end, while `groups_complete` is false for invalid group/value/

@@ -59,7 +59,13 @@ const checkpoint = {
     ? { failure_display: processEnvelope.preview } : {}),
 };
 store("saved-query-envelope", checkpoint);
+store("saved-query-selection", undefined);
+store("saved-string-field-config", undefined);
+store("saved-string-field-state", undefined);
 ```
+
+Set a fresh verified selection for each new checkpoint, including the `/rows` default
+when applicable. Do not reuse another capture's row path.
 
 After decoding, save compact evidence with status, coverage, and source references
 in a successful call. Later calculations use that evidence. Retain a small capture

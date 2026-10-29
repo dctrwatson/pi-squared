@@ -1106,6 +1106,243 @@ test("capture_read validates JSONL cursors and provenance across UTF-8 pages wit
   });
 });
 
+test("capture_read pages one selected long JSONL string with stable row and field cursors", async () => {
+  await withDirectory(async (cwd) => {
+    const head = `${"x".repeat(2_047)}🙂\"quoted\" \\`;
+    const selectedText = `${head}${"z".repeat(5_109 - head.length)}`;
+    assert.equal(selectedText.length, 5_109);
+    const record = { id: "alert-rule-1", error: selectedText, padding: `private-record-${"p".repeat(4_096)}` };
+    const line = JSON.stringify(record);
+    const document = `${line}\n${JSON.stringify({ id: "alert-rule-2", error: "later row" })}\n`;
+    const path = join(cwd, "long-jsonl-string");
+    await writeFile(path, document, { mode: 0o600 });
+    const resolutions = [];
+    let sourceCalls = 0;
+    const tool = createCaptureReadTool({
+      resolveArtifact: async (id, stream, ctx) => {
+        resolutions.push({ id, stream, cwd: ctx.cwd });
+        if (id !== ARTIFACT_ID) throw new ArtifactResolutionError("The exact branch grant is unavailable");
+        return { path, provenance: { request_id: "selected-jsonl-string" } };
+      },
+    });
+    const noSourceContext = {
+      ...context(cwd),
+      executeTool: async () => {
+        sourceCalls += 1;
+        throw new Error("capture_read must not run a source query");
+      },
+    };
+    const readPage = async (cursor) =>
+      value(await tool.execute("capture-jsonl-string-page", {
+        saved_capture: processCapture({ document }),
+        format: "jsonl",
+        string_field: {
+          pointer: "/error",
+          identity_pointers: { id: "/id" },
+          ...cursor,
+          max_bytes: 2_048,
+        },
+      }, undefined, undefined, noSourceContext));
+    const preparedNullField = tool.prepareArguments({
+      saved_capture: processCapture({ document }),
+      string_field: null,
+    });
+    assert.equal(Object.hasOwn(preparedNullField, "string_field"), false);
+
+    const first = await readPage({ record_start_byte: 0, start_byte: 0 });
+    const firstField = first.document.string_field;
+    assert.equal(first.read_ok, true);
+    assert.equal(firstField.text, "x".repeat(2_047), "a four-byte code point is not split across the byte limit");
+    assert.equal(firstField.page_bytes, 2_047);
+    assert.equal(firstField.clipped, true);
+    assert.deepEqual(firstField.next_cursor, { record_start_byte: 0, start_byte: 2_047 });
+    assert.deepEqual(firstField.identity, { id: "alert-rule-1" });
+    assert.equal(firstField.identity_complete, true);
+    assert.deepEqual(firstField.source_ref, {
+      format: "jsonl",
+      capture_ref: { artifact_id: ARTIFACT_ID, stdout: true, stderr: false },
+      artifact_id: ARTIFACT_ID,
+      stream: "stdout",
+      field_pointer: "/error",
+      record_start_byte: 0,
+      record_end_byte: Buffer.byteLength(line),
+      next_record_start_byte: Buffer.byteLength(`${line}\n`),
+    });
+    assert.equal("padding" in firstField, false, "the selected page does not expose the escaped source record");
+    assert.equal(JSON.stringify(firstField).includes("private-record-"), false);
+    assert.ok(Buffer.byteLength(JSON.stringify(first)) <= 48 * 1024);
+
+    const repeatedFirst = await readPage({ record_start_byte: 0, start_byte: 0 });
+    assert.equal(repeatedFirst.document.string_field.text, firstField.text);
+    assert.deepEqual(repeatedFirst.document.string_field.next_cursor, firstField.next_cursor);
+    assert.deepEqual(repeatedFirst.document.string_field.source_ref, firstField.source_ref);
+
+    const pages = [firstField.text];
+    let cursor = firstField.next_cursor;
+    while (cursor) {
+      const page = await readPage(cursor);
+      const field = page.document.string_field;
+      assert.equal(page.read_ok, true);
+      assert.deepEqual(field.identity, { id: "alert-rule-1" });
+      assert.deepEqual(field.source_ref, firstField.source_ref);
+      assert.ok(Buffer.byteLength(JSON.stringify(page)) <= 48 * 1024);
+      pages.push(field.text);
+      cursor = field.next_cursor;
+    }
+    assert.equal(pages.join(""), selectedText);
+    assert.equal(sourceCalls, 0);
+    assert.ok(resolutions.length >= pages.length);
+    assert.ok(resolutions.every(({ id, stream, cwd: resolvedCwd }) =>
+      id === ARTIFACT_ID && stream === "stdout" && resolvedCwd === cwd));
+
+    const splitCodePoint = await readPage({ record_start_byte: 0, start_byte: 2_048 });
+    assert.equal(splitCodePoint.read_ok, false);
+    assert.equal(splitCodePoint.decode_error.code, "FIELD_CURSOR_NOT_BOUNDARY");
+    const tooSmallPage = value(await tool.execute("capture-jsonl-string-too-small-page", {
+      saved_capture: processCapture({ document }),
+      format: "jsonl",
+      string_field: { pointer: "/error", record_start_byte: 0, start_byte: 0, max_bytes: 3 },
+    }, undefined, undefined, noSourceContext));
+    assert.equal(tooSmallPage.read_ok, false);
+    assert.equal(tooSmallPage.decode_error.code, "INVALID_SELECTION");
+    const nullOptionals = value(await tool.execute("capture-jsonl-string-null-optionals", {
+      saved_capture: processCapture({ document }),
+      format: "jsonl",
+      string_field: { pointer: "/error", identity_pointers: null, record_start_byte: null, start_byte: null, max_bytes: null },
+    }, undefined, undefined, noSourceContext));
+    assert.equal(nullOptionals.read_ok, true);
+    assert.deepEqual(nullOptionals.document.string_field.identity, { record_start_byte: 0 });
+    assert.equal(nullOptionals.document.string_field.page_bytes, 2_047);
+    assert.equal(nullOptionals.document.string_field.text, "x".repeat(2_047));
+
+    const denied = value(await tool.execute("capture-jsonl-string-no-branch-grant", {
+      saved_capture: processCapture({ id: "123e4567-e89b-42d3-a456-426614174111", document }),
+      format: "jsonl",
+      string_field: { pointer: "/error", record_start_byte: 0 },
+    }, undefined, undefined, noSourceContext));
+    assert.equal(denied.read_ok, false);
+    assert.equal(denied.decode_error.code, "ARTIFACT_NOT_FOUND");
+    assert.equal(denied.decode_error.message, "The exact branch grant is unavailable");
+    assert.equal(sourceCalls, 0);
+
+    const malformedDocument = `{"id":"broken","error":"unterminated}\n${JSON.stringify({ id: "later", error: "safe" })}\n`;
+    await writeFile(path, malformedDocument, { mode: 0o600 });
+    const malformed = value(await tool.execute("capture-jsonl-string-malformed", {
+      saved_capture: processCapture({ document: malformedDocument }),
+      format: "jsonl",
+      string_field: { pointer: "/error", identity_pointers: { id: "/id" }, record_start_byte: 0 },
+    }, undefined, undefined, noSourceContext));
+    assert.equal(malformed.read_ok, false);
+    assert.equal(malformed.decode_error.code, "INVALID_JSONL_RECORD");
+    assert.deepEqual(malformed.document.string_field.errors, [
+      { code: "INVALID_JSON", message: "JSONL record is not valid JSON" },
+    ]);
+    assert.equal(malformed.document.string_field.source_ref.record_start_byte, 0);
+    assert.equal(malformed.document.string_field.source_ref.record_end_byte, Buffer.byteLength('{"id":"broken","error":"unterminated}'));
+    assert.equal(malformed.document.string_field.source_ref.next_record_start_byte, Buffer.byteLength('{"id":"broken","error":"unterminated}\n'));
+    assert.equal(sourceCalls, 0);
+  });
+});
+
+test("capture_read pages a selected string in a JSON row with its configured identity", async () => {
+  await withDirectory(async (cwd) => {
+    const message = 'say "hello" 🙂';
+    const document = JSON.stringify({
+      source: "json-fixture",
+      events: [{ id: "first", message: "skip" }, { id: "selected", message }],
+    });
+    const path = join(cwd, "selected-json-string");
+    await writeFile(path, document, { mode: 0o600 });
+    let sourceCalls = 0;
+    const tool = createCaptureReadTool({ resolveArtifact: async () => ({ path, provenance: { request_id: "selected-json-string" } }) });
+    const stringFieldSchema = tool.parameters.properties.string_field;
+    assert.equal(stringFieldSchema.properties.max_bytes.minimum, 4);
+    assert.equal(stringFieldSchema.properties.max_bytes.maximum, 2_048);
+    assert.match(stringFieldSchema.description, /max_bytes defaults to 2048/);
+    const noSourceContext = {
+      ...context(cwd),
+      executeTool: async () => {
+        sourceCalls += 1;
+        throw new Error("capture_read must not run a source query");
+      },
+    };
+    const readPage = async (cursor) =>
+      value(await tool.execute("capture-json-string-page", {
+        saved_capture: processCapture({ document }),
+        selection: { rows_pointer: "/events", metadata_pointers: { source: "/source" } },
+        string_field: { pointer: "/message", identity_pointers: { id: "/id" }, row_index: 1, max_bytes: 8, ...cursor },
+      }, undefined, undefined, noSourceContext));
+    const readField = async (toolCallId, stringField, rowsPointer = "/events", options = {}) =>
+      value(await tool.execute(toolCallId, {
+        saved_capture: processCapture({ document }),
+        selection: { rows_pointer: rowsPointer },
+        ...options,
+        string_field: stringField,
+      }, undefined, undefined, noSourceContext));
+    const first = await readPage({ start_byte: 0 });
+    assert.equal(first.read_ok, true);
+    assert.equal(first.document.rows.sample, null);
+    assert.equal(first.document.rows.shown, 1);
+    assert.equal(first.document.rows.sample_incomplete, true);
+    assert.equal(JSON.stringify(first.document).includes("skip"), false);
+    assert.deepEqual(first.document.string_field.identity, { id: "selected" });
+    assert.deepEqual(first.document.string_field.source_ref, {
+      format: "json",
+      capture_ref: { artifact_id: ARTIFACT_ID, stdout: true, stderr: false },
+      rows_pointer: "/events",
+      row_index: 1,
+      field_pointer: "/message",
+    });
+    const pages = [first.document.string_field.text];
+    let cursor = first.document.string_field.next_cursor;
+    while (cursor) {
+      const page = await readPage(cursor);
+      assert.equal(page.read_ok, true);
+      assert.deepEqual(page.document.string_field.identity, { id: "selected" });
+      pages.push(page.document.string_field.text);
+      cursor = page.document.string_field.next_cursor;
+    }
+    assert.equal(pages.join(""), message);
+    const nullOptionals = value(await tool.execute("capture-json-string-null-optionals", {
+      saved_capture: processCapture({ document }),
+      selection: { rows_pointer: "/events" },
+      string_field: { pointer: "/message", identity_pointers: null, row_index: null, start_byte: null, max_bytes: null },
+    }, undefined, undefined, noSourceContext));
+    assert.equal(nullOptionals.read_ok, true);
+    assert.deepEqual(nullOptionals.document.string_field.identity, { row_index: 0 });
+    assert.equal(nullOptionals.document.string_field.text, "skip");
+
+    const identityGap = await readField("capture-json-string-identity-gap", {
+      pointer: "/message", identity_pointers: { id: "/missing" }, row_index: 1,
+    });
+    assert.equal(identityGap.read_ok, true);
+    assert.equal(identityGap.status.decode, "ok");
+    assert.deepEqual(identityGap.document.string_field.identity, { id: null });
+    assert.equal(identityGap.document.string_field.identity_complete, false);
+    assert.deepEqual(identityGap.document.string_field.errors, [{ field: "id", code: "IDENTITY_FIELD_INVALID" }]);
+
+    const rowsNotArray = await readField("capture-json-string-rows-not-array", { pointer: "/message" }, "/source");
+    assert.equal(rowsNotArray.decode_error.code, "FIELD_ROWS_NOT_ARRAY");
+    const rowNotFound = await readField("capture-json-string-row-not-found", { pointer: "/message", row_index: 2 });
+    assert.equal(rowNotFound.decode_error.code, "FIELD_ROW_NOT_FOUND");
+    const fieldNotString = await readField("capture-json-string-field-not-string", { pointer: "", row_index: 1 });
+    assert.equal(fieldNotString.decode_error.code, "FIELD_NOT_STRING");
+    const cursorOutOfRange = await readField("capture-json-string-cursor-out-of-range", {
+      pointer: "/message", row_index: 1, start_byte: 100,
+    });
+    assert.equal(cursorOutOfRange.decode_error.code, "FIELD_CURSOR_OUT_OF_RANGE");
+    const invalidMode = await readField("capture-json-string-invalid-mode", {
+      pointer: "/message", record_start_byte: 0,
+    });
+    assert.equal(invalidMode.decode_error.code, "INVALID_SELECTION");
+    const invalidCombination = await readField("capture-json-string-invalid-combination", { pointer: "/message" }, "/events", {
+      format: "jsonl", jsonl_page: {},
+    });
+    assert.equal(invalidCombination.decode_error.code, "INVALID_SELECTION");
+    assert.equal(sourceCalls, 0);
+  });
+});
+
 test("capture_read decodes only a bounded granted base64+gzip JSON field and verifies gzip integrity", async () => {
   await withDirectory(async (cwd) => {
     const payload = "saved gzip evidence 🙂";

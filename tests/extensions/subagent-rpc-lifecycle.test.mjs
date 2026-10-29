@@ -5,6 +5,9 @@ import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { InMemoryCredentialStore, fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-works/pi-ai";
+import { DefaultResourceLoader, ModelRuntime, SessionManager, SettingsManager, createAgentSession } from "@earendil-works/pi-coding-agent";
+import { createCodemodeExtension } from "../../node_modules/@earendil-works/pi-coding-agent/dist/extensions/codemode/index.js";
 
 const subagentsModule = await import("../../extensions/subagents/index.ts");
 const fixturePath = fileURLToPath(new URL("./fixtures/subagent-rpc-child.mjs", import.meta.url));
@@ -150,6 +153,38 @@ async function createHarness(t, { delayStartup = false, delayRunStart = false, d
   return { context, directory, policyCalls, tool: tools.get("subagent") };
 }
 
+async function shortLocalScript(t, cwd) {
+  const settingsManager = SettingsManager.inMemory({ compaction: { enabled: false }, retry: { enabled: false },
+    defaultTools: ["+codemode"] });
+  const resourceLoader = new DefaultResourceLoader({ cwd, agentDir: join(cwd, "agent"), settingsManager,
+    noExtensions: true, noSkills: true, noPromptTemplates: true, noThemes: true, noContextFiles: true,
+    systemPrompt: "", appendSystemPrompt: [], additionalExtensionPaths: ["builtin:codemode"],
+    extensionFactories: [{ name: "codemode", builtin: true, factory: createCodemodeExtension({ models: false }) }] });
+  await resourceLoader.reload();
+  assert.deepEqual(resourceLoader.getExtensions().errors, []);
+  const provider = fauxProvider({ provider: "delegation-wait-guide" });
+  const modelRuntime = await ModelRuntime.create({ credentials: new InMemoryCredentialStore(), modelsPath: null,
+    allowModelNetwork: false, refreshOnCreate: false });
+  modelRuntime.registerNativeProvider(provider.provider);
+  const { session } = await createAgentSession({ cwd, agentDir: join(cwd, "agent"), resourceLoader, settingsManager,
+    modelRuntime, sessionManager: SessionManager.inMemory(cwd), model: provider.getModel() });
+  t.after(() => session.dispose());
+  const errors = [];
+  await session.bindExtensions({ mode: "print", onError: (error) => errors.push(error) });
+  provider.setResponses([
+    fauxAssistantMessage(fauxToolCall("codemode", { code: '// @options: {"timeout_ms":1000}\nreturn await Promise.all([Promise.resolve(2 + 3), Promise.resolve("saved evidence")]);' }),
+      { stopReason: "toolUse" }),
+    fauxAssistantMessage("done"),
+  ]);
+  await session.prompt("Complete independent local work while the child runs.");
+  assert.deepEqual(errors, []);
+  const result = session.messages.findLast((message) => message.role === "toolResult" && message.toolName === "codemode");
+  assert.ok(result);
+  assert.equal(result.isError, false, JSON.stringify(result.content));
+  assert.deepEqual(result.details.calls, [], "the short script does not start or wait for child work");
+  return JSON.parse(result.content.filter((item) => item.type === "text").at(-1).text);
+}
+
 function createInput() {
   return {
     action: "create",
@@ -236,6 +271,41 @@ test("delayed RPC acceptance, result-wait cancellation, result delivery, and chi
   assert.equal(stopped.details.subagent.status, "stopped");
   await waitForMarker(harness.directory, "child-stopped");
   assert.throws(() => process.kill(pid, 0), { code: "ESRCH" });
+});
+
+test("local work and status checks leave a running child for one direct result wait", { timeout: 25_000 }, async (t) => {
+  const harness = await createHarness(t);
+  const started = await withDeadline(harness.tool.execute("start-child-once", createInput(),
+    undefined, undefined, harness.context), "child start");
+  assert.equal(started.details.ok, true, started.content[0]?.text);
+  const id = started.details.subagent.id;
+  await waitForMarker(harness.directory, "agent-started");
+
+  const localFacts = await shortLocalScript(t, harness.context.cwd);
+  assert.deepEqual(localFacts, [5, "saved evidence"]);
+  const status = await harness.tool.execute("child-status", { action: "status", id },
+    undefined, undefined, harness.context);
+  assert.equal(status.details.subagent.status, "running");
+  assert.equal(existsSync(join(harness.directory, "completion-emitted.marker")), false);
+
+  // This parent call has no codemode script deadline and does not dispatch another prompt.
+  let delivered = false;
+  const waiting = harness.tool.execute("direct-result-wait", { action: "result", id },
+    undefined, undefined, harness.context).then((result) => { delivered = true; return result; });
+  await new Promise((resolve) => setTimeout(resolve, 1100));
+  assert.equal(delivered, false, "the direct wait outlives the completed local script's 1000-ms deadline");
+  await writeFile(join(harness.directory, "release-completion"), "ready");
+  const result = await withDeadline(waiting, "direct result");
+  assert.equal(result.details.ok, true, result.content[0]?.text);
+  assert.match(result.content[0].text, /RPC child completed the assigned task\./);
+  assert.equal(harness.policyCalls.length, 1, "status and result do not restart the child");
+  assert.equal(readFileSync(join(harness.directory, "prompt-received.marker"), "utf8").split("\n", 1)[0], "1",
+    "the original task is dispatched once; its reads are not replayed");
+  assert.equal(existsSync(join(harness.directory, "abort.marker")), false);
+  const duplicate = await harness.tool.execute("no-second-delivery", { action: "result", id },
+    undefined, undefined, harness.context);
+  assert.equal(duplicate.details.ok, false);
+  assert.match(duplicate.details.error.message, /No pending asynchronous result/);
 });
 
 test("startup cancellation returns before readiness and retry shares startup and delivers once", { timeout: 25_000 }, async (t) => {
