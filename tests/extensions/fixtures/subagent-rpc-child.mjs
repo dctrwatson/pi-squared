@@ -13,6 +13,7 @@ let promptRequests = 0;
 let runStarted = false;
 let runSettled = false;
 let runCancelled = false;
+let steering = [];
 
 function mark(name, value = "") {
   writeFileSync(join(directory, `${name}.marker`), value);
@@ -66,6 +67,7 @@ async function handle(request) {
       }
       runStarted = true;
       emit({ type: "agent_start" });
+      emit({ type: "message_start", message: { role: "user", content: request.message } });
       mark("agent-started");
       if (process.env.PI_SUBAGENT_TEST_DELAY_ACCEPTANCE === "1") {
         await waitForFile("release-acceptance");
@@ -83,16 +85,42 @@ async function handle(request) {
             stopReason: "stop",
           },
         });
+        const report = {
+          outcome: "completed",
+          summary: "RPC child completed the assigned task.",
+          result: "RPC child completed the assigned task.",
+          changed_files: [], validation: ["RPC lifecycle fixture"], risks: [], artifacts: [],
+        };
+        const toolCallId = `report-${promptRequests}`;
+        emit({ type: "tool_execution_start", toolName: "subagent_report", toolCallId, args: report });
+        emit({ type: "tool_execution_end", toolName: "subagent_report", toolCallId, isError: false,
+          result: { content: [{ type: "text", text: "Final report recorded." }], details: report, terminate: true } });
         emit({ type: "agent_end", willRetry: false });
         emit({ type: "agent_settled", aborted: false });
         mark("completion-emitted");
       }
       return;
     }
-    case "clear_queue":
-      mark("clear-queue");
-      respond(request, { steering: [], followUp: [] });
+    case "steer":
+      steering.push(request.message);
+      emit({ type: "queue_update", steering, followUp: [] });
+      mark("steer-received");
+      respond(request, { disposition: "queued" });
+      await waitForFile("release-steering");
+      if (!runCancelled && !runSettled && steering.includes(request.message)) {
+        steering = steering.filter((message) => message !== request.message);
+        emit({ type: "message_start", message: { role: "user", content: request.message } });
+        emit({ type: "queue_update", steering, followUp: [] });
+        mark("steer-delivered");
+      }
       return;
+    case "clear_queue": {
+      mark("clear-queue");
+      const cleared = steering;
+      steering = [];
+      respond(request, { steering: cleared, followUp: [] });
+      return;
+    }
     case "abort":
       runCancelled = true;
       mark("abort");

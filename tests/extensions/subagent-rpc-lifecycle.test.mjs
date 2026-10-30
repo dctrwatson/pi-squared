@@ -16,25 +16,18 @@ const POLL_INTERVAL_MS = 20;
 
 function withDeadline(promise, label, timeoutMs = DEADLINE_MS) {
   let timer;
-  return Promise.race([
-    promise,
-    new Promise((_, reject) => {
-      timer = setTimeout(() => reject(new Error(`Timed out waiting for ${label}`)), timeoutMs);
-    }),
-  ]).finally(() => clearTimeout(timer));
+  return Promise.race([promise, new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`Timed out waiting for ${label}`)), timeoutMs);
+  })]).finally(() => clearTimeout(timer));
 }
 
 async function waitForProcessExit(pid) {
   await new Promise((resolve, reject) => {
     let pollTimer;
-    const deadline = setTimeout(() => {
-      clearTimeout(pollTimer);
-      reject(new Error(`Timed out waiting for child process ${pid} exit`));
-    }, 2_000);
+    const deadline = setTimeout(() => { clearTimeout(pollTimer); reject(new Error(`Timed out waiting for child process ${pid} exit`)); }, 2_000);
     const check = () => {
-      try {
-        process.kill(pid, 0);
-      } catch (error) {
+      try { process.kill(pid, 0); }
+      catch (error) {
         clearTimeout(deadline);
         if (error?.code === "ESRCH") resolve();
         else reject(error);
@@ -62,19 +55,11 @@ function waitForMarker(directory, name) {
     };
     const check = () => {
       try {
-        if (existsSync(marker)) {
-          finish(undefined, readFileSync(marker, "utf8"));
-          return;
-        }
-      } catch (error) {
-        finish(error);
-        return;
-      }
+        if (existsSync(marker)) { finish(undefined, readFileSync(marker, "utf8")); return; }
+      } catch (error) { finish(error); return; }
       pollTimer = setTimeout(check, POLL_INTERVAL_MS);
     };
-    deadlineTimer = setTimeout(() => {
-      finish(new Error(`Timed out waiting for child marker ${name}`));
-    }, DEADLINE_MS);
+    deadlineTimer = setTimeout(() => finish(new Error(`Timed out waiting for child marker ${name}`)), DEADLINE_MS);
     check();
   });
 }
@@ -85,77 +70,49 @@ async function createHarness(t, { delayStartup = false, delayRunStart = false, d
   await mkdir(directory);
   const personaDirectory = join(root, "personas");
   await mkdir(personaDirectory);
-  await writeFile(join(personaDirectory, "rpc-worker.md"), `---\nname: rpc-worker\ndescription: Run a bounded child task\n---\nComplete the assigned task.\n`);
+  await writeFile(join(personaDirectory, "rpc-worker.md"), "---\nname: rpc-worker\ndescription: Run a bounded child task\n---\nComplete the assigned task.\n");
   await writeFile(join(root, "parent.jsonl"), "{}\n");
-
   const tools = new Map();
   const events = new Map();
   const policyCalls = [];
   const context = {
-    cwd: root,
-    mode: "tui",
-    hasUI: true,
-    model: { provider: "test-provider", id: "test-model" },
-    scopedModels: [],
-    sessionManager: {
-      getSessionId: () => "subagent-rpc-lifecycle-parent",
-      getSessionFile: () => join(root, "parent.jsonl"),
-      getBranch: () => [],
-    },
-    ui: {},
+    cwd: root, mode: "tui", hasUI: true, model: { provider: "test-provider", id: "test-model" }, scopedModels: [],
+    sessionManager: { getSessionId: () => "subagent-rpc-lifecycle-parent", getSessionFile: () => join(root, "parent.jsonl"), getBranch: () => [] }, ui: {},
   };
-  subagentsModule.default({
-    getThinkingLevel: () => "off",
-    appendEntry() {},
-    registerTool(tool) { tools.set(tool.name, tool); },
-    registerCommand() {},
-    registerShortcut() {},
+  subagentsModule.default({ getThinkingLevel: () => "off", appendEntry() {},
+    registerTool(tool) { tools.set(tool.name, tool); }, registerCommand() {}, registerShortcut() {},
     on(name, listener) { events.set(name, listener); },
   }, {
     personaDirectory,
     piLaunchPolicy(input) {
       policyCalls.push(input);
-      return {
-        args: [...input.args],
-        cwd: input.cwd,
-        env: {
-          ...input.env,
-          PI_SUBAGENT_TEST_DIRECTORY: directory,
-          PI_SUBAGENT_TEST_DELAY_STARTUP: String(Number(delayStartup)),
-          PI_SUBAGENT_TEST_DELAY_RUN_START: String(Number(delayRunStart)),
-          PI_SUBAGENT_TEST_DELAY_ACCEPTANCE: String(Number(delayAcceptance)),
-        },
-        invocation: { command: process.execPath, args: [fixturePath] },
-      };
+      return { args: [...input.args], cwd: input.cwd, env: { ...input.env,
+        PI_SUBAGENT_TEST_DIRECTORY: directory, PI_SUBAGENT_TEST_DELAY_STARTUP: String(Number(delayStartup)),
+        PI_SUBAGENT_TEST_DELAY_RUN_START: String(Number(delayRunStart)), PI_SUBAGENT_TEST_DELAY_ACCEPTANCE: String(Number(delayAcceptance)),
+      }, invocation: { command: process.execPath, args: [fixturePath] } };
     },
   });
   events.get("session_start")({}, context);
-
   t.after(async () => {
-    try {
-      await withDeadline(Promise.resolve(events.get("session_shutdown")?.({}, context)), "subagent shutdown", 2_000);
-    } catch {
-      // Kill the fixture below if shutdown cannot stop it.
-    }
+    try { await withDeadline(Promise.resolve(events.get("session_shutdown")?.({}, context)), "subagent shutdown", 2_000); }
+    catch { /* Kill the fixture below if shutdown cannot stop it. */ }
     const pidPath = join(directory, "child.pid");
-    if (existsSync(pidPath) && !existsSync(join(directory, "child-stopped.marker"))) {
+    if (existsSync(pidPath)) {
       const pid = Number(readFileSync(pidPath, "utf8"));
       if (Number.isInteger(pid) && pid > 0) {
-        try {
-          process.kill(pid, "SIGKILL");
-          await waitForProcessExit(pid);
-        } catch { /* The child has already exited or could not be killed. */ }
+        try { process.kill(pid, "SIGKILL"); await waitForProcessExit(pid); }
+        catch { /* The child has already exited. */ }
       }
     }
     await rm(root, { recursive: true, force: true });
   });
-
-  return { context, directory, policyCalls, tool: tools.get("subagent") };
+  const tool = tools.get("subagent");
+  const call = (params, signal) => tool.execute("rpc-lifecycle-call", params, signal, undefined, context);
+  return { context, directory, policyCalls, call };
 }
 
 async function shortLocalScript(t, cwd) {
-  const settingsManager = SettingsManager.inMemory({ compaction: { enabled: false }, retry: { enabled: false },
-    defaultTools: ["+codemode"] });
+  const settingsManager = SettingsManager.inMemory({ compaction: { enabled: false }, retry: { enabled: false }, defaultTools: ["+codemode"] });
   const resourceLoader = new DefaultResourceLoader({ cwd, agentDir: join(cwd, "agent"), settingsManager,
     noExtensions: true, noSkills: true, noPromptTemplates: true, noThemes: true, noContextFiles: true,
     systemPrompt: "", appendSystemPrompt: [], additionalExtensionPaths: ["builtin:codemode"],
@@ -163,8 +120,7 @@ async function shortLocalScript(t, cwd) {
   await resourceLoader.reload();
   assert.deepEqual(resourceLoader.getExtensions().errors, []);
   const provider = fauxProvider({ provider: "delegation-wait-guide" });
-  const modelRuntime = await ModelRuntime.create({ credentials: new InMemoryCredentialStore(), modelsPath: null,
-    allowModelNetwork: false, refreshOnCreate: false });
+  const modelRuntime = await ModelRuntime.create({ credentials: new InMemoryCredentialStore(), modelsPath: null, allowModelNetwork: false, refreshOnCreate: false });
   modelRuntime.registerNativeProvider(provider.provider);
   const { session } = await createAgentSession({ cwd, agentDir: join(cwd, "agent"), resourceLoader, settingsManager,
     modelRuntime, sessionManager: SessionManager.inMemory(cwd), model: provider.getModel() });
@@ -172,8 +128,7 @@ async function shortLocalScript(t, cwd) {
   const errors = [];
   await session.bindExtensions({ mode: "print", onError: (error) => errors.push(error) });
   provider.setResponses([
-    fauxAssistantMessage(fauxToolCall("codemode", { code: '// @options: {"timeout_ms":1000}\nreturn await Promise.all([Promise.resolve(2 + 3), Promise.resolve("saved evidence")]);' }),
-      { stopReason: "toolUse" }),
+    fauxAssistantMessage(fauxToolCall("codemode", { code: '// @options: {"timeout_ms":1000}\nreturn await Promise.all([Promise.resolve(2 + 3), Promise.resolve("saved evidence")]);' }), { stopReason: "toolUse" }),
     fauxAssistantMessage("done"),
   ]);
   await session.prompt("Complete independent local work while the child runs.");
@@ -181,167 +136,164 @@ async function shortLocalScript(t, cwd) {
   const result = session.messages.findLast((message) => message.role === "toolResult" && message.toolName === "codemode");
   assert.ok(result);
   assert.equal(result.isError, false, JSON.stringify(result.content));
-  assert.deepEqual(result.details.calls, [], "the short script does not start or wait for child work");
+  assert.deepEqual(result.details.calls, []);
   return JSON.parse(result.content.filter((item) => item.type === "text").at(-1).text);
 }
 
 function createInput() {
-  return {
-    action: "create",
-    runtime: "pi",
-    persona: "rpc-worker",
-    lifetime: "task",
-    name: "rpc-child",
-    purpose: "Test child RPC lifecycle",
-    prompt: "Complete the task through the child RPC process.",
-    wait_for_result: false,
-  };
+  return { action: "create", persona: "rpc-worker", lifetime: "task", name: "rpc-child", purpose: "Test child RPC lifecycle",
+    prompt: "Complete the task through the child RPC process.", wait_for_result: false };
 }
 
-test("parent cancellation reaches a delayed asynchronous start before run acceptance", { timeout: 25_000 }, async (t) => {
-  const harness = await createHarness(t, { delayStartup: true, delayRunStart: true });
-  const parent = new AbortController();
-  const starting = harness.tool.execute("create-rpc-child", createInput(), parent.signal, undefined, harness.context);
+function waitInput(runId) {
+  return { action: "wait", run_ids: [runId] };
+}
 
+test("run IDs return before startup and cancelled waits do not cancel child startup", { timeout: 25_000 }, async (t) => {
+  const harness = await createHarness(t, { delayStartup: true, delayRunStart: true });
+  const created = await withDeadline(harness.call(createInput()), "durable run identity");
+  assert.equal(created.details.ok, true, created.content[0]?.text);
+  const runId = created.details.run_id;
+  assert.ok(runId);
   await waitForMarker(harness.directory, "startup-waiting");
-  assert.equal(existsSync(join(harness.directory, "prompt-received.marker")), false);
+  const parent = new AbortController();
+  const waiting = harness.call(waitInput(runId), parent.signal);
+  parent.abort(new Error("Cancel only the startup wait"));
+  const cancelled = await withDeadline(waiting, "cancelled startup wait");
+  assert.equal(cancelled.details.error.code, "CANCELLED");
+  assert.equal(existsSync(join(harness.directory, "abort.marker")), false);
   await writeFile(join(harness.directory, "release-startup"), "ready");
   await waitForMarker(harness.directory, "prompt-received");
-  assert.equal(existsSync(join(harness.directory, "agent-started.marker")), false);
-
-  parent.abort(new Error("Parent stopped the delayed start"));
-  const result = await withDeadline(starting, "cancelled asynchronous start");
-  assert.equal(result.details.ok, false);
-  assert.equal(result.details.error.code, "CANCELLED");
+  const stopped = await harness.call({ action: "cancel", id: runId });
+  assert.equal(stopped.details.run.state, "cancelled");
   await waitForMarker(harness.directory, "clear-queue");
   await waitForMarker(harness.directory, "abort");
+  await waitForMarker(harness.directory, "child-stopped");
   assert.equal(existsSync(join(harness.directory, "agent-started.marker")), false);
   assert.equal(harness.policyCalls.length, 1);
-  assert.ok(readFileSync(join(harness.directory, "child.pid"), "utf8").trim());
 });
 
-test("delayed RPC acceptance, result-wait cancellation, result delivery, and child cleanup", { timeout: 25_000 }, async (t) => {
+test("delayed RPC acceptance, cancelled wait, repeatable report, and child cleanup", { timeout: 25_000 }, async (t) => {
   const harness = await createHarness(t, { delayStartup: true, delayAcceptance: true });
   const parent = new AbortController();
-  const starting = harness.tool.execute("create-rpc-child", createInput(), parent.signal, undefined, harness.context);
-
+  const created = await withDeadline(harness.call(createInput(), parent.signal), "run start");
+  const id = created.details.child_id;
+  const runId = created.details.run_id;
   await waitForMarker(harness.directory, "startup-waiting");
   await writeFile(join(harness.directory, "release-startup"), "ready");
-  await waitForMarker(harness.directory, "prompt-received");
   await waitForMarker(harness.directory, "agent-started");
-
-  const started = await withDeadline(starting, "async start after agent_start");
-  assert.equal(started.details.ok, true, started.content[0]?.text);
-  const id = started.details.subagent.id;
-  assert.equal(started.details.subagent.status, "running");
-  assert.equal(harness.policyCalls.length, 1);
   assert.equal(existsSync(join(harness.directory, "prompt-accepted.marker")), false);
-  parent.abort(new Error("Parent turn ended after the child run started"));
-
+  parent.abort(new Error("The parent create call already returned"));
+  const waitAbort = new AbortController();
+  const waiting = harness.call(waitInput(runId), waitAbort.signal);
+  waitAbort.abort(new Error("Cancel only this result wait"));
+  const cancelled = await withDeadline(waiting, "cancelled result wait");
+  assert.equal(cancelled.details.error.code, "CANCELLED");
   await writeFile(join(harness.directory, "release-acceptance"), "ready");
   await waitForMarker(harness.directory, "prompt-accepted");
-
-  const resultWait = new AbortController();
-  const waitingForResult = harness.tool.execute("cancel-result-wait", {
-    action: "result",
-    id,
-  }, resultWait.signal, undefined, harness.context);
-  resultWait.abort(new Error("Cancel only this result wait"));
-  const cancelledWait = await withDeadline(waitingForResult, "cancelled result wait");
-  assert.equal(cancelledWait.details.ok, false);
-  assert.equal(cancelledWait.details.error.code, "CANCELLED");
-  assert.match(cancelledWait.content[0].text, /background run and result delivery remain pending/);
-
   await writeFile(join(harness.directory, "release-completion"), "ready");
   await waitForMarker(harness.directory, "completion-emitted");
-  const returned = await withDeadline(harness.tool.execute("return-child-result", {
-    action: "result",
-    id,
-  }, undefined, undefined, harness.context), "actual child result");
+  const returned = await withDeadline(harness.call(waitInput(runId)), "actual child report");
   assert.equal(returned.details.ok, true, returned.content[0]?.text);
+  assert.equal(returned.details.runs[0].state, "completed");
+  assert.equal(returned.details.runs[0].outcome, "completed");
   assert.match(returned.content[0].text, /RPC child completed the assigned task\./);
+  const repeated = await harness.call(waitInput(runId));
+  assert.deepEqual(repeated.details.runs, returned.details.runs, "durable run results are not consumed");
   assert.equal(existsSync(join(harness.directory, "abort.marker")), false);
   assert.equal(existsSync(join(harness.directory, "clear-queue.marker")), false);
-
   const pid = Number(readFileSync(join(harness.directory, "child.pid"), "utf8"));
-  const stopped = await withDeadline(harness.tool.execute("stop-rpc-child", {
-    action: "stop",
-    id,
-  }, undefined, undefined, harness.context), "child stop");
+  const stopped = await harness.call({ action: "stop", id });
   assert.equal(stopped.details.subagent.status, "stopped");
   await waitForMarker(harness.directory, "child-stopped");
   assert.throws(() => process.kill(pid, 0), { code: "ESRCH" });
 });
 
-test("local work and status checks leave a running child for one direct result wait", { timeout: 25_000 }, async (t) => {
+test("local work and status checks leave the child running for a direct wait", { timeout: 25_000 }, async (t) => {
   const harness = await createHarness(t);
-  const started = await withDeadline(harness.tool.execute("start-child-once", createInput(),
-    undefined, undefined, harness.context), "child start");
-  assert.equal(started.details.ok, true, started.content[0]?.text);
-  const id = started.details.subagent.id;
+  const created = await harness.call(createInput());
+  const id = created.details.child_id;
+  const runId = created.details.run_id;
   await waitForMarker(harness.directory, "agent-started");
-
-  const localFacts = await shortLocalScript(t, harness.context.cwd);
-  assert.deepEqual(localFacts, [5, "saved evidence"]);
-  const status = await harness.tool.execute("child-status", { action: "status", id },
-    undefined, undefined, harness.context);
+  assert.deepEqual(await shortLocalScript(t, harness.context.cwd), [5, "saved evidence"]);
+  const status = await harness.call({ action: "status", id });
   assert.equal(status.details.subagent.status, "running");
-  assert.equal(existsSync(join(harness.directory, "completion-emitted.marker")), false);
-
-  // This parent call has no codemode script deadline and does not dispatch another prompt.
   let delivered = false;
-  const waiting = harness.tool.execute("direct-result-wait", { action: "result", id },
-    undefined, undefined, harness.context).then((result) => { delivered = true; return result; });
-  await new Promise((resolve) => setTimeout(resolve, 1100));
-  assert.equal(delivered, false, "the direct wait outlives the completed local script's 1000-ms deadline");
+  const waiting = harness.call(waitInput(runId)).then((result) => { delivered = true; return result; });
+  await new Promise((resolve) => setTimeout(resolve, 1_100));
+  assert.equal(delivered, false, "the direct wait outlives the local script deadline");
   await writeFile(join(harness.directory, "release-completion"), "ready");
   const result = await withDeadline(waiting, "direct result");
-  assert.equal(result.details.ok, true, result.content[0]?.text);
-  assert.match(result.content[0].text, /RPC child completed the assigned task\./);
-  assert.equal(harness.policyCalls.length, 1, "status and result do not restart the child");
-  assert.equal(readFileSync(join(harness.directory, "prompt-received.marker"), "utf8").split("\n", 1)[0], "1",
-    "the original task is dispatched once; its reads are not replayed");
+  assert.equal(result.details.runs[0].state, "completed");
+  assert.equal(harness.policyCalls.length, 1);
+  assert.equal(readFileSync(join(harness.directory, "prompt-received.marker"), "utf8").split("\n", 1)[0], "1");
   assert.equal(existsSync(join(harness.directory, "abort.marker")), false);
-  const duplicate = await harness.tool.execute("no-second-delivery", { action: "result", id },
-    undefined, undefined, harness.context);
-  assert.equal(duplicate.details.ok, false);
-  assert.match(duplicate.details.error.message, /No pending asynchronous result/);
 });
 
-test("startup cancellation returns before readiness and retry shares startup and delivers once", { timeout: 25_000 }, async (t) => {
+test("queued send receipts require actual child user-message delivery", { timeout: 25_000 }, async (t) => {
   const harness = await createHarness(t, { delayStartup: true });
-  const parent = new AbortController();
-  const cancelledStart = harness.tool.execute("cancel-during-startup", createInput(), parent.signal, undefined, harness.context);
+  const created = await harness.call(createInput());
+  const id = created.details.child_id;
+  const runId = created.details.run_id;
   await waitForMarker(harness.directory, "startup-waiting");
+  const queued = await harness.call({ action: "send", id, prompt: "Focus on actual delivery" });
+  assert.equal(queued.details.message.status, "queued");
+  await writeFile(join(harness.directory, "release-startup"), "ready");
+  await waitForMarker(harness.directory, "steer-received");
+  const accepted = await harness.call({ action: "status", id });
+  assert.equal(accepted.details.runs[0].messages[0].status, "queued", "RPC acceptance is not delivery");
+  await writeFile(join(harness.directory, "release-steering"), "ready");
+  await waitForMarker(harness.directory, "steer-delivered");
+  let delivered;
+  for (let attempt = 0; attempt < 100; attempt++) {
+    delivered = await harness.call({ action: "status", id });
+    if (delivered.details.runs[0].messages[0].status === "delivered") break;
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  assert.equal(delivered.details.runs[0].messages[0].status, "delivered");
+  await writeFile(join(harness.directory, "release-completion"), "ready");
+  const result = await withDeadline(harness.call(waitInput(runId)), "report after steering");
+  assert.equal(result.details.runs[0].messages[0].status, "delivered");
+});
 
-  parent.abort(new Error("Cancel before child readiness"));
-  const cancelled = await withDeadline(cancelledStart, "startup cancellation");
-  assert.equal(cancelled.details.error.code, "CANCELLED");
-  const id = cancelled.details.subagent.id;
+test("report settlement records queued leftovers as undelivered", { timeout: 25_000 }, async (t) => {
+  const harness = await createHarness(t, { delayStartup: true });
+  const created = await harness.call(createInput());
+  const id = created.details.child_id;
+  const runId = created.details.run_id;
+  await waitForMarker(harness.directory, "startup-waiting");
+  await harness.call({ action: "send", id, prompt: "This message stays queued" });
+  await writeFile(join(harness.directory, "release-startup"), "ready");
+  await waitForMarker(harness.directory, "steer-received");
+  await writeFile(join(harness.directory, "release-completion"), "ready");
+  const result = await withDeadline(harness.call(waitInput(runId)), "report with queued leftover");
+  assert.equal(result.details.runs[0].state, "completed");
+  assert.equal(result.details.runs[0].messages[0].status, "undelivered");
+  assert.equal(existsSync(join(harness.directory, "steer-delivered.marker")), false);
+  await waitForMarker(harness.directory, "child-stopped");
+});
+
+test("explicit startup cancellation fences old dispatch and permits a new run", { timeout: 25_000 }, async (t) => {
+  const harness = await createHarness(t, { delayStartup: true });
+  const created = await harness.call(createInput());
+  const id = created.details.child_id;
+  const cancelledRunId = created.details.run_id;
+  await waitForMarker(harness.directory, "startup-waiting");
+  const cancelled = await harness.call({ action: "cancel", id: cancelledRunId });
+  assert.equal(cancelled.details.run.state, "cancelled");
   assert.equal(existsSync(join(harness.directory, "prompt-received.marker")), false);
-
-  const retry = harness.tool.execute("retry-after-startup", {
-    action: "prompt",
-    id,
-    prompt: "Retry the task after child readiness.",
-    wait_for_result: false,
-  }, undefined, undefined, harness.context);
+  await rm(join(harness.directory, "startup-waiting.marker"));
+  const retry = await harness.call({ action: "prompt", id, prompt: "Retry after cancellation" });
+  assert.equal(retry.details.ok, true, retry.content[0]?.text);
+  assert.notEqual(retry.details.run_id, cancelledRunId);
+  await waitForMarker(harness.directory, "startup-waiting");
   await writeFile(join(harness.directory, "release-startup"), "ready");
   await waitForMarker(harness.directory, "prompt-received");
-  const started = await withDeadline(retry, "retry after startup");
-  assert.equal(started.details.ok, true, started.content[0]?.text);
-  assert.equal(readFileSync(join(harness.directory, "prompt-received.marker"), "utf8").split("\n", 1)[0], "1");
-
   await writeFile(join(harness.directory, "release-completion"), "ready");
-  await waitForMarker(harness.directory, "completion-emitted");
-  const returned = await withDeadline(harness.tool.execute("deliver-retried-result", {
-    action: "result",
-    id,
-  }, undefined, undefined, harness.context), "retried result");
-  assert.equal(returned.details.ok, true, returned.content[0]?.text);
-  assert.match(returned.content[0].text, /RPC child completed the assigned task\./);
-  const duplicate = await harness.tool.execute("duplicate-retried-result", { action: "result", id }, undefined, undefined, harness.context);
-  assert.equal(duplicate.details.ok, false);
-  assert.match(duplicate.details.error.message, /No pending asynchronous result/);
+  const returned = await withDeadline(harness.call(waitInput(retry.details.run_id)), "retried report");
+  assert.equal(returned.details.runs[0].state, "completed");
+  assert.equal(harness.policyCalls.length, 2);
+  const old = await harness.call(waitInput(cancelledRunId));
+  assert.equal(old.details.runs[0].state, "cancelled");
   assert.equal(readFileSync(join(harness.directory, "prompt-received.marker"), "utf8").split("\n", 1)[0], "1");
 });

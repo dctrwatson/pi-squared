@@ -36,7 +36,7 @@ These skills are not in the package skill list. Load them explicitly or attach t
 
 - [**worker**](extensions/subagents/personas/worker.md) — Executes bounded implementation and production tasks with explicit ownership.
 - [**reviewer**](extensions/subagents/personas/reviewer.md) — Reviews implementation changes for correctness and regressions.
-- [**explorer**](extensions/subagents/personas/explorer.md) — Answers well-scoped questions from relevant available evidence.
+- [**explorer**](extensions/subagents/personas/explorer.md) — Finds and organizes relevant evidence with citations; leaves interpretation to the primary agent.
 - [**test-analyst**](extensions/subagents/personas/test-analyst.md) — Analyzes behavior and test coverage, running focused tests when useful.
 - [**doc-auditor**](extensions/subagents/personas/doc-auditor.md) — Audits repository and code documentation against the implementation.
 
@@ -44,7 +44,7 @@ These skills are not in the package skill list. Load them explicitly or attach t
 
 Repository-defined Pi harness tools use `snake_case` inputs. Their result details include `ok` and `tool`. Recoverable failures also include `error.code` and `error.message`.
 
-- [**subagents**](extensions/subagents/README.md) — Runs subagent Pi sessions with separate conversation context, shared host authority, normal Pi tool access, bundled agent tools and sleep prevention, selectable lifetimes, explicit blocker handoffs, and human controls.
+- [**subagents**](extensions/subagents/README.md) — Runs Pi-only asynchronous subagent sessions with separate conversation context, shared host authority, normal Pi tool access, bundled agent tools and sleep prevention, selectable lifetimes, explicit blocker handoffs, and human controls.
 - [**qa**](extensions/qa.ts) — Extracts questions from assistant responses and presents an interactive wizard for answering them.
 - [**handoff**](extensions/handoff.ts) — Starts a fresh linked session with the latest complete assistant response, or `/handoff generate` creates a compact handoff draft from active context.
 - [**bundle-loader**](extensions/bundle-loader.ts) — `/bundle` lists read-only state; the user-only `/bundle name` command loads skills and tools. No model-callable loader tool is exposed. See the [bundle-loader reference](docs/bundle-loader.md).

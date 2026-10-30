@@ -141,6 +141,7 @@ test("Pi launch policy is wired through the extension and runs for fresh and res
     purpose: "Verify the child launch hook",
     lifetime: "task",
     prompt: "Start with the launch policy",
+    wait_for_result: true,
     target_contract: { targets: ["src/change.ts"] },
   }, undefined, undefined, context);
 
@@ -171,7 +172,6 @@ test("Pi launch policy is wired through the extension and runs for fresh and res
   const restoredRegistry = new subagents.PersistentSubagentRegistry(
     testPiApi(),
     testBackendFactory(restoredCalls),
-    undefined,
     undefined,
     policy,
   );
@@ -204,7 +204,6 @@ test("Pi launch policy applies to fork launches and preserves normal launch defa
     testPiApi(),
     testBackendFactory(backendOptions),
     undefined,
-    undefined,
     policy,
   );
   registry.restore(context);
@@ -231,7 +230,7 @@ test("Pi launch policy applies to fork launches and preserves normal launch defa
   await noHookRegistry.shutdown();
 });
 
-test("Pi launch policy failure or invalid output prevents backend creation and launch persistence", async (t) => {
+test("Pi launch policy rejection prevents backend creation and retains a durable failed run", async (t) => {
   const root = await tempRoot(t, "pi-subagent-launch-failure-");
   const context = registryContext(root);
   const entries = [];
@@ -240,7 +239,6 @@ test("Pi launch policy failure or invalid output prevents backend creation and l
     testPiApi(entries),
     testBackendFactory(backendCalls),
     undefined,
-    undefined,
     () => { throw new Error("policy rejected launch"); },
   );
   registry.restore(context);
@@ -248,7 +246,11 @@ test("Pi launch policy failure or invalid output prevents backend creation and l
   const before = structuredClone(entries);
   await assert.rejects(registry.prompt(context, stored.id, "Do not start"), /policy rejected launch/);
   assert.equal(backendCalls.length, 0);
-  assert.deepEqual(entries, before);
+  assert.deepEqual(entries.slice(0, before.length), before);
+  const failed = registry.runsFor(stored.id).at(-1);
+  assert.equal(failed.state, "failed");
+  assert.match(failed.error, /policy rejected launch/);
+  assert.ok(entries.slice(before.length).some(({ data }) => data.runs?.some(({ id }) => id === failed.id)));
   assert.equal(registry.resolve(stored.id).controller, undefined);
   await registry.shutdown();
 
@@ -256,7 +258,6 @@ test("Pi launch policy failure or invalid output prevents backend creation and l
   const invalidRegistry = new subagents.PersistentSubagentRegistry(
     testPiApi(),
     testBackendFactory(invalidCalls),
-    undefined,
     undefined,
     (input) => ({ args: ["bad\0argument"], cwd: input.cwd, env: input.env }),
   );

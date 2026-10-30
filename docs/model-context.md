@@ -29,9 +29,8 @@ preserves explicit exposure such as `model-only`. Selection is additive and
 idempotent. Reload preserves it only when the session identity stays the same. A
 new, resumed, forked, or restarted session has no prior selection.
 
-Cursor receives a bounded handoff, not automatic access to the local checkout. Fresh
-Pi helpers use their own resource profile. A fork treats inherited history as
-background for the current delegated request. Generated handoffs state that bundle
+Pi helpers share the local checkout and use their own resource profile. A fork treats
+inherited history as background for the current delegated request. Generated handoffs state that bundle
 activation does not carry into the destination and must not auto-activate bundles,
 even when the source has no skill metadata. Relevant bundle skills can be named for
 on-demand reading.
@@ -68,6 +67,6 @@ with actual registered tool metadata. It checks active-tool selection, shared-ru
 deduplication, body exclusion, and a generous fixture size budget. This budget is
 in characters, not provider tokens.
 
-Cursor tests check UTF-8 limits and reject oversized caller input before SDK
-dispatch. These tests check contracts; live model quality and provider cache
-savings require separate evaluation.
+Subagent tests check bounded reports, run recovery, message delivery, and cancellation.
+These tests check contracts; live model quality and provider cache savings require
+separate evaluation.

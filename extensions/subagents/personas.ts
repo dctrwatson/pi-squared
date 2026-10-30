@@ -4,10 +4,10 @@ import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseFrontmatter } from "@earendil-works/pi-coding-agent";
 import type { AutocompleteItem } from "@earendil-works/pi-tui";
-import type { SubagentRuntime, SubagentThinkingLevel } from "./backend.ts";
+import type { SubagentThinkingLevel } from "./backend.ts";
 import { SUBAGENT_COMPLETION_GUIDANCE } from "./completion.ts";
 
-export type { SubagentRuntime, SubagentThinkingLevel } from "./backend.ts";
+export type { SubagentThinkingLevel } from "./backend.ts";
 export type SubagentContextMode = "fresh" | "fork";
 export const SUBAGENT_LIFETIMES = ["one-shot", "task", "persistent"] as const;
 export type SubagentLifetime = (typeof SUBAGENT_LIFETIMES)[number];
@@ -31,23 +31,15 @@ export interface SubagentScopedModel {
   thinkingLevel?: SubagentThinkingLevel;
 }
 
-export interface CursorPersonaRepository {
-  url: string;
-  startingRef?: string;
-}
-
 export interface SubagentPersona {
   name: string;
   description: string;
   systemPrompt: string;
-  runtime: SubagentRuntime;
   contextRequirements?: string;
   model?: string;
   thinking?: SubagentThinkingLevel;
   extensions: string[];
   skills: string[];
-  cursorMcps?: string[];
-  cursorRepos?: CursorPersonaRepository[];
   filePath: string;
 }
 
@@ -93,6 +85,7 @@ export const BUNDLED_PERSONA_DIRECTORY = path.resolve(SUBAGENT_DIRECTORY, "perso
 export const SUBAGENT_EXTENSION_PATHS = [
   path.resolve(SUBAGENT_DIRECTORY, "../agent-tools/index.ts"),
   path.resolve(SUBAGENT_DIRECTORY, "../prevent-idle.ts"),
+  path.resolve(SUBAGENT_DIRECTORY, "child-support.ts"),
 ] as const;
 export const SUBAGENT_PROCESS_ARGS_CAPABILITIES = { defaultExtensionPaths: true } as const;
 const MAX_CONTEXT_REQUIREMENTS_CHARS = 240;
@@ -108,15 +101,6 @@ const SUBAGENT_THINKING_LEVELS = [
   "xhigh",
   "max",
 ] as const satisfies readonly SubagentThinkingLevel[];
-export const MAX_CURSOR_PERSONA_MCPS = 8;
-export const MAX_CURSOR_PERSONA_MCP_ENTRIES = 64;
-export const MAX_CURSOR_PERSONA_MCP_NAME_CHARS = 64;
-export const MAX_CURSOR_PERSONA_REPOS = 20;
-export const MAX_CURSOR_PERSONA_REPO_ENTRIES = 100;
-export const MAX_CURSOR_PERSONA_REF_CHARS = 255;
-// The Cursor backend enforces the final 20-repository total after primary-repository deduplication.
-const CURSOR_MCP_NAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
-const GITHUB_REPOSITORY_PATH_PATTERN = /^\/([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+?)(?:\.git)?\/?$/;
 
 interface PersonaFrontmatter extends Record<string, unknown> {
   name?: unknown;
@@ -128,26 +112,7 @@ interface PersonaFrontmatter extends Record<string, unknown> {
   extensions?: unknown;
   skill?: unknown;
   skills?: unknown;
-  runtime?: unknown;
-  "cursor-mcps"?: unknown;
-  "cursor-repos"?: unknown;
 }
-
-const CURSOR_PERSONA_TOP_LEVEL_FIELDS = new Set<string>([
-  "name",
-  "description",
-  "context-requirements",
-  "model",
-  "thinking",
-  "extension",
-  "extensions",
-  "skill",
-  "skills",
-  "runtime",
-  "cursor-mcps",
-  "cursor-repos",
-]);
-const CURSOR_PERSONA_SHARED_STRING_FIELDS = ["name", "description", "context-requirements"] as const;
 
 function stringValue(value: unknown): string | undefined {
   return typeof value === "string" && value.trim() ? value.trim() : undefined;
@@ -195,126 +160,6 @@ function hasFrontmatterField(frontmatter: PersonaFrontmatter, field: string): bo
   return Object.hasOwn(frontmatter, field);
 }
 
-function validateCursorSharedFrontmatter(frontmatter: PersonaFrontmatter): void {
-  const unknown = Object.keys(frontmatter)
-    .filter((field) => !CURSOR_PERSONA_TOP_LEVEL_FIELDS.has(field))
-    .sort()[0];
-  if (unknown) throw new Error(`${unknown} is not valid for runtime cursor-cloud`);
-  for (const field of CURSOR_PERSONA_SHARED_STRING_FIELDS) {
-    if (hasFrontmatterField(frontmatter, field)) {
-      requiredFrontmatterString(frontmatter[field], field);
-    }
-  }
-}
-
-function parseCursorMcpNames(value: unknown): string[] | undefined {
-  if (value === undefined) return undefined;
-  if (!Array.isArray(value)) throw new Error("cursor-mcps must be a list of names");
-  if (value.length > MAX_CURSOR_PERSONA_MCP_ENTRIES) {
-    throw new Error(`cursor-mcps exceeds ${MAX_CURSOR_PERSONA_MCP_ENTRIES} entries before deduplication`);
-  }
-  const names = unique(
-    value.map((entry, index) => {
-      const name = requiredFrontmatterString(entry, `cursor-mcps[${index}]`);
-      if (name.length > MAX_CURSOR_PERSONA_MCP_NAME_CHARS || !CURSOR_MCP_NAME_PATTERN.test(name)) {
-        throw new Error(`invalid cursor-mcps[${index}] name "${name}"`);
-      }
-      return name;
-    }),
-  );
-  if (names.length > MAX_CURSOR_PERSONA_MCPS) {
-    throw new Error(`cursor-mcps exceeds ${MAX_CURSOR_PERSONA_MCPS} names after deduplication`);
-  }
-  return names;
-}
-
-function normalizeCursorRepositoryUrl(value: string, field: string): string {
-  const scpMatch = value.match(/^git@github\.com:([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+?)(?:\.git)?\/?$/i);
-  if (scpMatch) return `https://github.com/${scpMatch[1]}/${scpMatch[2]}`;
-
-  let parsed: URL;
-  try {
-    parsed = new URL(value);
-  } catch {
-    throw new Error(`${field} must be a supported GitHub repository URL`);
-  }
-  const isHttps = parsed.protocol === "https:" && !parsed.username && !parsed.password;
-  const isSsh = parsed.protocol === "ssh:" && parsed.username === "git" && !parsed.password;
-  const pathMatch = parsed.pathname.match(GITHUB_REPOSITORY_PATH_PATTERN);
-  if (
-    (isHttps || isSsh) &&
-    parsed.hostname.toLowerCase() === "github.com" &&
-    !parsed.port &&
-    !parsed.search &&
-    !parsed.hash &&
-    !value.includes("?") &&
-    !value.includes("#") &&
-    pathMatch
-  ) {
-    return `https://github.com/${pathMatch[1]}/${pathMatch[2]}`;
-  }
-  throw new Error(`${field} must be a credential-free GitHub repository URL without a query or fragment`);
-}
-
-function normalizeCursorStartingRef(value: unknown, field: string): string | undefined {
-  if (value === undefined) return undefined;
-  const ref = requiredFrontmatterString(value, field);
-  if (
-    ref.length > MAX_CURSOR_PERSONA_REF_CHARS ||
-    /[\u0000-\u001f\u007f\s~^:?*[\\]/.test(ref) ||
-    ref === "@" ||
-    ref.startsWith("-") ||
-    ref.startsWith("/") ||
-    ref.endsWith("/") ||
-    ref
-      .split("/")
-      .some((component) => component.startsWith(".") || component.endsWith(".") || component.endsWith(".lock")) ||
-    ref.includes("..") ||
-    ref.includes("//") ||
-    ref.includes("@{")
-  ) {
-    throw new Error(`invalid ${field}`);
-  }
-  return ref;
-}
-
-function parseCursorRepositories(value: unknown): CursorPersonaRepository[] | undefined {
-  if (value === undefined) return undefined;
-  if (!Array.isArray(value)) throw new Error("cursor-repos must be a list of repositories");
-  if (value.length > MAX_CURSOR_PERSONA_REPO_ENTRIES) {
-    throw new Error(`cursor-repos exceeds ${MAX_CURSOR_PERSONA_REPO_ENTRIES} entries before deduplication`);
-  }
-  const repositories = new Map<string, CursorPersonaRepository>();
-  for (const [index, entry] of value.entries()) {
-    if (typeof entry !== "object" || entry === null || Array.isArray(entry)) {
-      throw new Error(`cursor-repos[${index}] must be an object`);
-    }
-    const fields = Object.keys(entry);
-    const unknown = fields.find((field) => field !== "url" && field !== "starting-ref");
-    if (unknown) throw new Error(`cursor-repos[${index}].${unknown} is not valid`);
-    const repository = entry as Record<string, unknown>;
-    const url = normalizeCursorRepositoryUrl(
-      requiredFrontmatterString(repository.url, `cursor-repos[${index}].url`),
-      `cursor-repos[${index}].url`,
-    );
-    const startingRef = normalizeCursorStartingRef(repository["starting-ref"], `cursor-repos[${index}].starting-ref`);
-    const key = url.toLowerCase();
-    const existing = repositories.get(key);
-    if (existing) {
-      if (existing.startingRef !== startingRef) {
-        throw new Error(`cursor-repos[${index}].starting-ref conflicts with the duplicate repository URL`);
-      }
-      continue;
-    }
-    repositories.set(key, { url, ...(startingRef ? { startingRef } : {}) });
-  }
-  const normalized = [...repositories.values()];
-  if (normalized.length > MAX_CURSOR_PERSONA_REPOS) {
-    throw new Error(`cursor-repos exceeds ${MAX_CURSOR_PERSONA_REPOS} repositories after deduplication`);
-  }
-  return normalized;
-}
-
 export function normalizePersonaDescription(value: string): string {
   const description = value
     .replace(/[\u0000-\u001f\u007f]/g, " ")
@@ -360,26 +205,14 @@ function loadPersona(filePath: string): SubagentPersona {
   }
   if (!body.trim()) throw new Error("system prompt body is empty");
 
-  const runtimeValue =
-    frontmatter.runtime === undefined ? "pi" : requiredFrontmatterString(frontmatter.runtime, "runtime");
-  if (runtimeValue !== "pi" && runtimeValue !== "cursor-cloud") {
-    throw new Error(`invalid runtime "${runtimeValue}"; use pi or cursor-cloud`);
+  for (const field of ["runtime", "cursor-mcps", "cursor-repos"]) {
+    if (hasFrontmatterField(frontmatter, field)) throw new Error(`${field} is not valid in a Pi persona`);
   }
-  const runtime = runtimeValue as SubagentRuntime;
   if (hasFrontmatterField(frontmatter, "preferred-profile")) {
     throw new Error("preferred-profile is not valid in a persona; replace it with model and thinking defaults");
   }
   if (hasFrontmatterField(frontmatter, "preferred-lifetime")) {
     throw new Error("preferred-lifetime is not valid in a persona; select lifetime when you create the subagent");
-  }
-  if (runtime === "cursor-cloud") validateCursorSharedFrontmatter(frontmatter);
-  const cursorMcps = parseCursorMcpNames(frontmatter["cursor-mcps"]);
-  const cursorRepos = parseCursorRepositories(frontmatter["cursor-repos"]);
-  if (runtime === "pi" && cursorMcps !== undefined) {
-    throw new Error("cursor-mcps is only valid for runtime cursor-cloud");
-  }
-  if (runtime === "pi" && cursorRepos !== undefined) {
-    throw new Error("cursor-repos is only valid for runtime cursor-cloud");
   }
 
   const contextRequirementsValue = stringValue(frontmatter["context-requirements"]);
@@ -393,18 +226,6 @@ function loadPersona(filePath: string): SubagentPersona {
 
   const extensionValues = unique([...stringList(frontmatter.extension), ...stringList(frontmatter.extensions)]);
   const skillValues = unique([...stringList(frontmatter.skill), ...stringList(frontmatter.skills)]);
-  if (
-    runtime === "cursor-cloud" &&
-    (hasFrontmatterField(frontmatter, "extension") || hasFrontmatterField(frontmatter, "extensions"))
-  ) {
-    throw new Error("extensions is not valid for runtime cursor-cloud");
-  }
-  if (
-    runtime === "cursor-cloud" &&
-    (hasFrontmatterField(frontmatter, "skill") || hasFrontmatterField(frontmatter, "skills"))
-  ) {
-    throw new Error("skills is not valid for runtime cursor-cloud");
-  }
   const extensions = extensionValues.map((value) => {
     if (value.startsWith("builtin:")) {
       if (!PI_BUILTIN_EXTENSION_REFERENCES.has(value)) {
@@ -428,14 +249,11 @@ function loadPersona(filePath: string): SubagentPersona {
       stringValue(frontmatter.description) ?? `Run the ${name} subagent persona`,
     ),
     systemPrompt: body.trim(),
-    runtime,
     ...(contextRequirements ? { contextRequirements } : {}),
     ...(model ? { model } : {}),
     ...(thinking ? { thinking } : {}),
     extensions,
     skills,
-    ...(cursorMcps?.length ? { cursorMcps } : {}),
-    ...(cursorRepos?.length ? { cursorRepos } : {}),
     filePath,
   };
 }
@@ -569,9 +387,6 @@ export function buildSubagentProcessArgs(options: SubagentProcessOptions): strin
 
   const persona = options.persona;
   const defaultExtensionPaths = options.defaultExtensionPaths ?? SUBAGENT_EXTENSION_PATHS;
-  if (persona?.runtime === "cursor-cloud") {
-    throw new Error(`Pi process arguments require runtime pi; persona "${persona.name}" uses ${persona.runtime}`);
-  }
   const args = ["--mode", "rpc", "--no-extensions", "--no-skills", "--no-prompt-templates", "--no-themes"];
 
   for (const extension of defaultExtensionPaths) args.push("--extension", extension);

@@ -2,7 +2,6 @@ import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { getMarkdownTheme, keyHint } from "@earendil-works/pi-coding-agent";
 import {
   type Focusable,
-  hyperlink,
   Input,
   type KeybindingsManager,
   Markdown,
@@ -42,6 +41,7 @@ export {
 } from "./controller.ts";
 
 export type SubagentDialogResult = { action: "return"; text: string } | { action: "cancel" };
+export type SubagentPanelSubmit = (text: string, mode?: InputMode) => boolean | Promise<boolean>;
 
 export function getSubagentPanelWidths(width: number): { dialogWidth: number; innerWidth: number } | undefined {
   if (width < 3) return undefined;
@@ -104,11 +104,6 @@ function formatDuration(durationMs: number | undefined): string | undefined {
   return `${Math.floor(durationMs / 60_000)}m ${Math.round((durationMs % 60_000) / 1_000)}s`;
 }
 
-function cursorAgentPageUrl(agentId: string): string | undefined {
-  if (!/^bc-[A-Za-z0-9-]+$/.test(agentId)) return undefined;
-  return `https://cursor.com/agents/${encodeURIComponent(agentId)}`;
-}
-
 /** Return a shared URL prefix only at a path separator. */
 function sharedRepositoryUrlPrefix(repositories: readonly { readonly url: string }[]): string | undefined {
   const first = repositories[0]?.url;
@@ -157,14 +152,8 @@ export function renderSubagentPanelDetails(state: SubagentViewState, width: numb
   const addContinuation = (label: string, value: string) => {
     lines.push(...wrapPlain(theme.fg("dim", `${" ".repeat(label.length + 2)}${value}`), safeWidth));
   };
-  if (state.connection && !details?.agent && state.connection.runtime !== "cursor-cloud") {
-    add("Connection", `${state.connection.runtime}/${state.connection.id}`);
-  }
-  if (details?.agent) {
-    const url = cursorAgentPageUrl(details.agent.id);
-    if (url) add("Cursor", hyperlink(url, url));
-    else add("Agent ID", details.agent.id);
-  }
+  if (state.connection) add("Connection", `${state.connection.runtime}/${state.connection.id}`);
+  if (details?.agent) add("Agent ID", details.agent.id);
   if (details?.run) add("Run ID", details.run.id);
   else if (state.run) add("Active run ID", state.run.id);
   else if (state.lastRun) add("Last run ID", state.lastRun.id);
@@ -337,6 +326,7 @@ export class SubagentPanel implements Focusable {
   private readonly title: string;
   private readonly onReturn: (text: string) => void;
   private readonly onCancel: () => void;
+  private readonly submitPrompt?: SubagentPanelSubmit;
 
   get focused(): boolean {
     return this._focused;
@@ -355,6 +345,7 @@ export class SubagentPanel implements Focusable {
     title: string,
     onReturn: (text: string) => void,
     onCancel: () => void,
+    submitPrompt?: SubagentPanelSubmit,
   ) {
     this.tui = tui;
     this.theme = theme;
@@ -363,6 +354,7 @@ export class SubagentPanel implements Focusable {
     this.title = title;
     this.onReturn = onReturn;
     this.onCancel = onCancel;
+    this.submitPrompt = submitPrompt;
     this.input.onSubmit = (value) => {
       void this.submitInput(value);
     };
@@ -528,7 +520,12 @@ export class SubagentPanel implements Focusable {
     }
     this.input.setValue("");
     this.tui.requestRender();
-    const accepted = await this.controller.submit(value, mode);
+    let accepted = false;
+    try {
+      accepted = await (this.submitPrompt ? this.submitPrompt(value, mode) : this.controller.submit(value, mode));
+    } catch (error) {
+      this.controller.setTransientStatus(error instanceof Error ? error.message : String(error), "error");
+    }
     if (!accepted && !this.input.getValue()) this.input.setValue(rawValue);
     this.tui.requestRender();
   }
@@ -571,6 +568,7 @@ export async function runSubagentDialog(
   title: string,
   initialPrompt = "",
   beforeStart?: () => Promise<void>,
+  submitPrompt?: SubagentPanelSubmit,
 ): Promise<SubagentDialogResult | undefined> {
   let detach: (() => void) | undefined;
   try {
@@ -590,6 +588,7 @@ export async function runSubagentDialog(
           title,
           (text) => finish({ action: "return", text }),
           () => finish({ action: "cancel" }),
+          submitPrompt,
         );
         panel.focused = true;
         detach = controller.attach(
@@ -605,8 +604,14 @@ export async function runSubagentDialog(
             try {
               await beforeStart?.();
               if (finished) return;
+              // A routed initial prompt must get its durable ID before startup.
+              if (initialPrompt.trim() && submitPrompt) {
+                const accepted = await submitPrompt(initialPrompt, "prompt");
+                if (!accepted) panel.setInput(initialPrompt);
+              }
+              if (finished) return;
               await controller.start();
-              if (finished || !initialPrompt.trim()) return;
+              if (finished || !initialPrompt.trim() || submitPrompt) return;
               await controller.submit(initialPrompt, "prompt", "human");
             } catch (error) {
               if (!finished) controller.reportStartupFailure(error);
@@ -628,7 +633,5 @@ export async function runSubagentDialog(
     );
   } finally {
     detach?.();
-    // Cloud observation is local. Closing one panel must not disconnect another.
-    await controller.disposePanelObservation();
   }
 }

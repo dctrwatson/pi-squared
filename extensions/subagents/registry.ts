@@ -1,4 +1,4 @@
-import { createHash, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { type ExtensionAPI, type ExtensionContext, getAgentDir } from "@earendil-works/pi-coding-agent";
@@ -8,6 +8,7 @@ import type {
   SubagentProcessInvocation,
   SubagentRuntime,
 } from "./backend.ts";
+import { capAuthoritativeCompletionText, MAX_AUTHORITATIVE_COMPLETION_BYTES } from "./backend.ts";
 import { createSubagentBackend } from "./backend-factory.ts";
 import { type ActiveSubagentBlocker, parseStoredSubagentBlocker, parseSubagentBlockerResponse } from "./blockers.ts";
 import {
@@ -15,16 +16,9 @@ import {
   type SubagentPromptAttribution,
   type SubagentPromptCompletion,
   type SubagentPromptDispatch,
+  type SubagentPromptSource,
   SubagentSessionController,
 } from "./controller.ts";
-import { type CursorCloudBackendConfiguration, createCursorSubagentLifecyclePort } from "./cursor-backend.ts";
-import { buildCursorCloudBootstrap, createCursorForkHandoffWithPiSummary } from "./cursor-context.ts";
-import {
-  buildCursorRepositoryList,
-  isCursorCommitSha,
-  normalizeCursorGitHubUrl,
-  normalizeCursorStartingRef,
-} from "./cursor-repositories.ts";
 import {
   createActiveTurnForkSnapshot,
   ForkSourceValidationError,
@@ -41,28 +35,23 @@ import {
   type SubagentScopedModel,
   type SubagentThinkingLevel,
 } from "./personas.ts";
+import { isSubagentReport, type SubagentReport } from "./report.ts";
 import { runSubagentDialog } from "./ui.ts";
 
 const REGISTRY_ENTRY_TYPE = "persistent-subagents";
 export const SUBAGENT_REGISTRY_TOOL_DETAILS_KEY = "persistentSubagentRegistry";
-export const SUBAGENT_CURSOR_DELIVERY_RECEIPT_KEY = "cursorDeliveryReceipt";
-export const CURSOR_DELIVERY_RECEIPT_VERSION = 1;
 const LEGACY_REGISTRY_VERSION = 1;
 const PI_REGISTRY_VERSION = 2;
 export const SUBAGENT_REGISTRY_VERSION = 3;
 const PROMPT_ATTRIBUTION_VERSION = 1;
 export const MAX_CONCURRENT_SUBAGENTS = 4;
+export const MAX_SUBAGENT_WAIT_TIMEOUT_MS = 2_147_483_647;
 export const MAX_RETAINED_SUBAGENTS = 20;
 /** @deprecated Use MAX_CONCURRENT_SUBAGENTS. */
 export const MAX_PERSISTENT_SUBAGENTS = MAX_CONCURRENT_SUBAGENTS;
 export const MAX_RETAINED_STOPPED_SUBAGENTS = 20;
 const MAX_PURPOSE_CHARS = 240;
-const MAX_CURSOR_ID_CHARS = 256;
-const MAX_CURSOR_REPOSITORIES = 20;
-const MAX_CURSOR_MODEL_PARAMETERS = 16;
-const MAX_CURSOR_PENDING_OPERATIONS = 8;
 const SUBAGENT_NAME_PATTERN = /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/;
-const SAFE_CURSOR_VALUE_PATTERN = /^[^\u0000-\u001f\u007f]+$/;
 const THINKING_LEVELS = new Set<SubagentThinkingLevel>(["off", "minimal", "low", "medium", "high", "xhigh", "max"]);
 const LIFETIMES = new Set<SubagentLifetime>(SUBAGENT_LIFETIMES);
 // Keep this conversion for old registry entries, including inactive branches.
@@ -73,13 +62,10 @@ const LEGACY_PROFILE_DEFAULTS = {
   deep: { model: "gpt-6-astra", thinking: "xhigh" },
 } as const;
 
-function legacyModelDefaults(
-  value: unknown,
-  runtime: SubagentRuntime,
-): { model: string; thinking: SubagentThinkingLevel } | undefined {
+function legacyModelDefaults(value: unknown): { model: string; thinking: SubagentThinkingLevel } | undefined {
   if (typeof value !== "string" || !Object.hasOwn(LEGACY_PROFILE_DEFAULTS, value)) return undefined;
   const defaults = LEGACY_PROFILE_DEFAULTS[value as keyof typeof LEGACY_PROFILE_DEFAULTS];
-  return { ...defaults, model: runtime === "pi" ? `openai-codex/${defaults.model}` : defaults.model };
+  return { ...defaults, model: `openai-codex/${defaults.model}` };
 }
 
 export type PersistentSubagentStatus =
@@ -90,21 +76,8 @@ export type PersistentSubagentStatus =
   | "blocked"
   | "error"
   | "stopping"
-  | "archive-pending"
-  | "remote-state-unknown"
   | "stopped";
 export type StoredSubagentLocalLifecycle = "available" | "unavailable" | "stopped";
-export type CursorRemoteLifecycle =
-  | "local"
-  | "idle"
-  | "running"
-  | "stopping"
-  | "archive-started"
-  | "archive-pending"
-  | "remote-state-unknown"
-  | "archived";
-export type CursorPendingOperationKind = "create-agent" | "start-run" | "follow-up" | "cancel-run" | "archive";
-
 export interface PersistentSubagentSummary {
   id: string;
   name: string;
@@ -129,7 +102,6 @@ export interface SubagentTargetContract {
 
 export interface CreatePersistentSubagentOptions {
   name?: string;
-  runtime?: SubagentRuntime;
   purpose: string;
   persona?: SubagentPersona;
   lifetime?: SubagentLifetime;
@@ -149,86 +121,10 @@ export interface SubagentPromptRecovery extends SubagentPromptDispatch {
 
 export interface PromptPersistentSubagentOptions {
   signal?: AbortSignal;
+  source?: SubagentPromptSource;
   onStateChange?: (summary: PersistentSubagentSummary) => void;
   parentContextProvided?: boolean;
   recovery?: SubagentPromptRecovery;
-}
-
-export interface CursorRemoteMetadata {
-  readonly agentId?: string;
-  readonly runId?: string;
-  readonly requestId?: string;
-  readonly remoteCreated: boolean;
-  readonly lifecycle: CursorRemoteLifecycle;
-  readonly pendingResult: CursorPendingResult["state"];
-  readonly model?: string;
-  readonly repositories: readonly CursorStoredRepository[];
-}
-
-/** Structured runtime state for details. It is not included in concise parent text. */
-export interface SubagentRuntimeMetadata {
-  readonly kind: SubagentRuntime;
-  readonly runId?: string;
-  readonly resultRef?: { readonly kind: "pi-session"; readonly path: string };
-  readonly liveUsage?: object;
-  readonly report?: string;
-  readonly remote?: CursorRemoteMetadata;
-}
-
-/** A bounded receipt that authorizes post-persistence Cursor cleanup. */
-export interface CursorDeliveryReceipt {
-  readonly version: typeof CURSOR_DELIVERY_RECEIPT_VERSION;
-  readonly subagentId: string;
-  readonly runId: string;
-  readonly archiveAfterDelivery?: true;
-}
-
-export interface CursorResultDeliveryAcknowledgement {
-  readonly runId: string;
-  readonly acknowledged: boolean;
-  readonly archiveAfterDelivery: boolean;
-  readonly summary: PersistentSubagentSummary;
-}
-
-/** An ephemeral, run-scoped acknowledgement for one durable Cursor result. */
-export interface CursorResultDelivery {
-  readonly runId: string;
-  /** Archive this one-shot only after acknowledgement succeeds. */
-  readonly archiveAfterDelivery: boolean;
-  /** The retained result metadata for panel lifetime decisions. */
-  readonly completion?: SubagentPromptCompletion;
-  acknowledge(): Promise<CursorResultDeliveryAcknowledgement>;
-}
-
-export interface PromptPersistentSubagentResult extends SubagentPromptCompletion {
-  summary: PersistentSubagentSummary;
-  metadata: SubagentRuntimeMetadata;
-  delivery?: CursorResultDelivery;
-}
-
-export type OpenPersistentSubagentResult =
-  | { action: "return"; text: string; summary: PersistentSubagentSummary; delivery?: CursorResultDelivery }
-  | { action: "cancel" }
-  | undefined;
-
-/** A Cursor request failed after durable state may have reached a terminal result. */
-export class SubagentCursorPromptFailure extends Error {
-  readonly summary: PersistentSubagentSummary;
-  readonly metadata: SubagentRuntimeMetadata;
-  readonly delivery?: CursorResultDelivery;
-
-  constructor(
-    error: unknown,
-    summary: PersistentSubagentSummary,
-    metadata: SubagentRuntimeMetadata,
-    delivery?: CursorResultDelivery,
-  ) {
-    super(error instanceof Error ? error.message : String(error));
-    this.name = "SubagentCursorPromptFailure";
-    this.summary = summary;
-    this.metadata = metadata;
-    this.delivery = delivery;
-  }
 }
 
 export interface StoredSubagentBase {
@@ -257,64 +153,11 @@ export interface StoredPiSubagent extends StoredSubagentBase {
   model?: string;
   thinking: SubagentThinkingLevel;
   lastRunId?: string;
+  promptAttributionsRef?: string;
   scopedModels: SubagentScopedModel[];
 }
 
-export interface CursorStoredRepository {
-  url: string;
-  startingRef?: string;
-}
-
-export interface CursorStoredModelParameter {
-  id: string;
-  value: string;
-}
-
-export interface CursorPendingOperation {
-  kind: CursorPendingOperationKind;
-  idempotencyKey: string;
-  /** A unique durable nonce for one logical Cursor send. */
-  nonce?: string;
-  /** SHA-256 of the delivered text. Raw prompt text is never durable. */
-  requestHash?: string;
-  createdAt: number;
-  /** Whether the pre-send follow-up scan reached the end of server history. */
-  baselineComplete?: boolean;
-  /** Latest run from a complete server scan immediately before a follow-up send. */
-  baselineRunId?: string;
-  baselineCreatedAt?: number;
-}
-
-export type CursorPendingResult =
-  | { state: "none" }
-  | {
-      state: "pending" | "available";
-      runId: string;
-      /** A restored one-shot must archive only after this result is retrieved. */
-      archiveAfterDelivery?: boolean;
-    };
-
-export interface StoredCursorSubagent extends StoredSubagentBase {
-  runtime: "cursor-cloud";
-  agentId?: string;
-  remoteCreated: boolean;
-  currentRunId?: string;
-  currentRequestId?: string;
-  repositories: CursorStoredRepository[];
-  /** Resolve initial defaults lazily. A saved currentModel always takes precedence. */
-  requestedModel?: string;
-  requestedThinking?: SubagentThinkingLevel;
-  currentModel?: {
-    id: string;
-    parameters: CursorStoredModelParameter[];
-    resolvedAt: number;
-  };
-  pendingOperations: CursorPendingOperation[];
-  remoteLifecycle: CursorRemoteLifecycle;
-  pendingResult: CursorPendingResult;
-}
-
-export type StoredSubagent = StoredPiSubagent | StoredCursorSubagent;
+export type StoredSubagent = StoredPiSubagent;
 
 type DeepReadonly<T> = T extends (...args: never[]) => unknown
   ? T
@@ -361,81 +204,140 @@ export type SubagentPiLaunchPolicy = ((
   getPersonaMetadata?(persona: DeepReadonly<SubagentPersona>): SubagentPersonaMetadata | undefined;
 };
 
-export interface CursorSubagentReconciliation {
-  remoteLifecycle: CursorRemoteLifecycle;
-  /** An authoritative empty run list proved the saved send was not accepted. */
-  clearPendingSend?: boolean;
-  pendingResult?: CursorPendingResult;
-  currentRunId?: string;
-  currentRequestId?: string;
+export interface SubagentRuntimeMetadata {
+  readonly kind: "pi";
+  readonly runId?: string;
+  readonly resultRef?: { readonly kind: "pi-session"; readonly path: string };
+  readonly liveUsage?: object;
+  readonly report?: string;
 }
 
-export type CursorSubagentStopOutcome =
-  | { state: "stopped" }
-  | { state: "archive-pending" }
-  | { state: "remote-state-unknown" };
-
-export interface CursorSubagentStopProgress {
-  /** Persist cancellation confirmation and the archive operation before archive starts. */
-  persistArchiveStarted(): void;
+export interface SubagentRunResult extends SubagentPromptCompletion {
+  readonly report?: SubagentReport;
 }
 
-/** This port has no SDK dependency. The Cursor backend supplies it in a later work package. */
-export interface CursorSubagentLifecyclePort {
-  reconcile?(stored: Readonly<StoredCursorSubagent>): Promise<CursorSubagentReconciliation | undefined>;
-  /** Call progress after cancellation is confirmed and before archive starts. */
-  stop?(
-    stored: Readonly<StoredCursorSubagent>,
-    progress: CursorSubagentStopProgress,
-  ): Promise<CursorSubagentStopOutcome>;
-  disposeObservers?(stored: Readonly<StoredCursorSubagent>): Promise<void>;
+export interface PromptPersistentSubagentResult extends SubagentRunResult {
+  runId: string;
+  summary: PersistentSubagentSummary;
+  metadata: SubagentRuntimeMetadata;
+}
+
+export type OpenPersistentSubagentResult =
+  | { action: "return"; text: string; summary: PersistentSubagentSummary }
+  | { action: "cancel" }
+  | undefined;
+
+export type SubagentRunState =
+  | "starting"
+  | "running"
+  | "completed"
+  | "failed"
+  | "blocked"
+  | "cancelled"
+  | "interrupted";
+export interface SubagentRunMessage {
+  id: string;
+  runId: string;
+  text: string;
+  status: "queued" | "delivered" | "undelivered";
+  createdAt: number;
+  updatedAt: number;
+  error?: string;
+}
+
+export interface SubagentRunRecord {
+  id: string;
+  childId: string;
+  source?: SubagentPromptSource;
+  state: SubagentRunState;
+  createdAt: number;
+  updatedAt: number;
+  result?: SubagentRunResult;
+  error?: string;
+  messages?: SubagentRunMessage[];
+  resultRef?: { kind: "subagent-run"; path: string };
+}
+
+export interface SubagentWaitResult {
+  runs: SubagentRunRecord[];
+  timedOut: boolean;
+}
+
+interface RunSnapshotReference {
+  version: 1;
+  id: string;
+  childId: string;
+  path: string;
 }
 
 interface LegacyRegistrySnapshot {
-  version: typeof LEGACY_REGISTRY_VERSION;
+  version: 1;
   ownerSessionId: string;
   subagents: StoredSubagent[];
 }
 
-interface RegistryMutation {
-  version: typeof SUBAGENT_REGISTRY_VERSION;
-  ownerSessionId: string;
-  revision: number;
-  upserts: StoredSubagent[];
-  removedIds: string[];
-}
-
 interface ParsedRegistryMutation {
-  version: typeof PI_REGISTRY_VERSION | typeof SUBAGENT_REGISTRY_VERSION;
+  version: 2 | 3;
   ownerSessionId: string;
   revision?: number;
   upserts: StoredSubagent[];
   removedIds: string[];
+  runs?: RunSnapshotReference[];
+}
+
+interface RegistryMutation extends ParsedRegistryMutation {
+  version: 3;
+  revision: number;
+}
+
+interface RunOperation {
+  id: string;
+  abort: AbortController;
+  cancelled: boolean;
+  settling?: boolean;
+  dispatchAccepted?: boolean;
+  messageTail?: Promise<void>;
+  task?: Promise<void>;
+  cancellation?: Promise<SubagentRunRecord>;
 }
 
 interface RuntimePersistentSubagent {
-  stored: StoredSubagent;
+  stored: StoredPiSubagent;
   controller?: SubagentSessionController;
   unsubscribe?: () => void;
   promptAttributions?: SubagentPromptAttribution[];
   contextPromptFingerprints?: Set<string>;
   observedSettlementRevision?: number;
-  /** Invalidates stale local Cursor observers before stop or replacement. */
-  cursorLease?: number;
-  /** A restored one-shot promotes only after reconciliation finds its result. */
-  cursorOneShotRecovery?: boolean;
   runSlotHeld?: boolean;
-  operationTail?: Promise<void>;
+  operation?: RunOperation;
 }
 
+function terminalRun(run: SubagentRunRecord): boolean {
+  return run.state !== "starting" && run.state !== "running";
+}
+
+function copyRun(run: SubagentRunRecord): SubagentRunRecord {
+  return structuredClone(run);
+}
+
+function parseRunReference(value: unknown): RunSnapshotReference | undefined {
+  if (
+    !isRecord(value) ||
+    value.version !== 1 ||
+    typeof value.id !== "string" ||
+    !/^[A-Za-z0-9_-]+$/.test(value.id) ||
+    typeof value.childId !== "string" ||
+    typeof value.path !== "string"
+  )
+    return undefined;
+  return { version: 1, id: value.id, childId: value.childId, path: value.path };
+}
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
-
-function isSafeCursorValue(value: unknown): value is string {
-  return typeof value === "string" && value.length <= MAX_CURSOR_ID_CHARS && SAFE_CURSOR_VALUE_PATTERN.test(value);
+function isSafeModelValue(value: unknown): value is string {
+  return typeof value === "string" && value.length <= 256 && /^[^\u0000-\u001f\u007f]+$/.test(value);
 }
-
 const MAX_SUBAGENT_TARGETS = 20;
 const MAX_SUBAGENT_TARGET_CHARS = 128;
 
@@ -482,11 +384,10 @@ function clonePersona(persona: SubagentPersona | undefined): SubagentPersona | u
     name: persona.name,
     description: persona.description,
     systemPrompt: persona.systemPrompt,
-    runtime: persona.runtime ?? "pi",
     ...(typeof persona.contextRequirements === "string" && persona.contextRequirements.trim()
       ? { contextRequirements: normalizePersonaContextRequirements(persona.contextRequirements) }
       : {}),
-    ...(isSafeCursorValue(persona.model) && persona.model.trim() ? { model: persona.model.trim() } : {}),
+    ...(isSafeModelValue(persona.model) && persona.model.trim() ? { model: persona.model.trim() } : {}),
     ...(persona.thinking && THINKING_LEVELS.has(persona.thinking) ? { thinking: persona.thinking } : {}),
     extensions: Array.isArray(persona.extensions)
       ? persona.extensions.filter((extension): extension is string => typeof extension === "string")
@@ -494,18 +395,8 @@ function clonePersona(persona: SubagentPersona | undefined): SubagentPersona | u
     skills: Array.isArray(persona.skills)
       ? persona.skills.filter((skill): skill is string => typeof skill === "string")
       : [],
-    ...(persona.cursorMcps?.length ? { cursorMcps: [...persona.cursorMcps] } : {}),
-    ...(persona.cursorRepos?.length
-      ? {
-          cursorRepos: persona.cursorRepos.map((repository) => ({ ...repository })),
-        }
-      : {}),
     filePath: persona.filePath,
   };
-}
-
-function cloneCursorPendingResult(pendingResult: CursorPendingResult): CursorPendingResult {
-  return pendingResult.state === "none" ? { state: "none" } : { ...pendingResult };
 }
 
 function cloneSubagentTargetContract(contract: SubagentTargetContract): SubagentTargetContract {
@@ -566,88 +457,37 @@ function validatePiLaunchPolicyResult(value: unknown): SubagentPiLaunchPolicyRes
   };
 }
 
-function cloneStoredSubagent(stored: StoredSubagent): StoredSubagent {
-  const base = {
+function cloneStoredSubagent(stored: StoredSubagent): StoredPiSubagent {
+  return {
     ...stored,
     ...(stored.persona ? { persona: clonePersona(stored.persona) } : {}),
     ...(stored.activeBlocker ? { activeBlocker: { ...stored.activeBlocker } } : {}),
+    ...(stored.targetContract ? { targetContract: cloneSubagentTargetContract(stored.targetContract) } : {}),
+    selectedSkillPaths: [...stored.selectedSkillPaths],
+    scopedModels: stored.scopedModels.map((model) => ({ ...model })),
   };
-  if (stored.runtime === "pi") {
-    return {
-      ...base,
-      runtime: "pi",
-      selectedSkillPaths: [...stored.selectedSkillPaths],
-      ...(stored.targetContract ? { targetContract: cloneSubagentTargetContract(stored.targetContract) } : {}),
-      scopedModels: stored.scopedModels.map((model) => ({ ...model })),
-    } as StoredPiSubagent;
-  }
-  return {
-    ...base,
-    runtime: "cursor-cloud",
-    repositories: stored.repositories.map((repository) => ({ ...repository })),
-    ...(stored.currentModel
-      ? {
-          currentModel: {
-            ...stored.currentModel,
-            parameters: stored.currentModel.parameters.map((parameter) => ({ ...parameter })),
-          },
-        }
-      : {}),
-    pendingOperations: stored.pendingOperations.map((operation) => ({ ...operation })),
-    pendingResult: cloneCursorPendingResult(stored.pendingResult),
-  } as StoredCursorSubagent;
 }
-
 function storedFingerprint(stored: StoredSubagent): string {
   return JSON.stringify(cloneStoredSubagent(stored));
 }
-
-/** Validate saved persona repository hints before lazy Cloud provisioning uses them. */
-function parseStoredCursorRepositoryHints(value: unknown): CursorStoredRepository[] | undefined {
-  if (!Array.isArray(value) || value.length > MAX_CURSOR_REPOSITORIES) return undefined;
-  const repositories: CursorStoredRepository[] = [];
-  for (const [index, repository] of value.entries()) {
-    if (
-      !isRecord(repository) ||
-      !isSafeCursorValue(repository.url) ||
-      (repository.startingRef !== undefined && !isSafeCursorValue(repository.startingRef))
-    )
-      return undefined;
-    try {
-      const url = normalizeCursorGitHubUrl(repository.url, `saved persona repository ${index + 1} URL`);
-      const startingRef =
-        repository.startingRef === undefined
-          ? undefined
-          : normalizeCursorStartingRef(repository.startingRef, `saved persona repository ${index + 1} startingRef`);
-      repositories.push({ url, ...(startingRef ? { startingRef } : {}) });
-    } catch {
-      return undefined;
-    }
-  }
-  return repositories;
-}
-
-function parseStoredPersona(value: unknown, runtime: SubagentRuntime): SubagentPersona | undefined {
+function parseStoredPersona(value: unknown): SubagentPersona | undefined {
   if (
     !isRecord(value) ||
     typeof value.name !== "string" ||
     typeof value.description !== "string" ||
     typeof value.systemPrompt !== "string" ||
     typeof value.filePath !== "string" ||
-    (value.model !== undefined && (!isSafeCursorValue(value.model) || !value.model.trim())) ||
+    (value.model !== undefined && (!isSafeModelValue(value.model) || !value.model.trim())) ||
     (value.thinking !== undefined && !THINKING_LEVELS.has(value.thinking as SubagentThinkingLevel)) ||
     (value.contextRequirements !== undefined &&
       (typeof value.contextRequirements !== "string" || !value.contextRequirements.trim())) ||
-    (value.runtime !== undefined && value.runtime !== runtime)
+    (value.runtime !== undefined && value.runtime !== "pi")
   )
     return undefined;
-  const cursorRepos = value.cursorRepos === undefined ? undefined : parseStoredCursorRepositoryHints(value.cursorRepos);
-  if (value.cursorRepos !== undefined && !cursorRepos) return undefined;
   return clonePersona({
     name: value.name,
     description: value.description,
     systemPrompt: value.systemPrompt,
-    runtime,
     extensions: Array.isArray(value.extensions)
       ? value.extensions.filter((entry): entry is string => typeof entry === "string")
       : [],
@@ -655,25 +495,19 @@ function parseStoredPersona(value: unknown, runtime: SubagentRuntime): SubagentP
       ? value.skills.filter((entry): entry is string => typeof entry === "string")
       : [],
     ...(typeof value.contextRequirements === "string" ? { contextRequirements: value.contextRequirements } : {}),
-    ...legacyModelDefaults(value.preferredProfile, runtime),
+    ...legacyModelDefaults(value.preferredProfile),
     ...(typeof value.model === "string" ? { model: value.model } : {}),
     ...(value.thinking !== undefined ? { thinking: value.thinking as SubagentThinkingLevel } : {}),
-    ...(Array.isArray(value.cursorMcps)
-      ? {
-          cursorMcps: value.cursorMcps.filter((entry): entry is string => isSafeCursorValue(entry)),
-        }
-      : {}),
-    ...(cursorRepos?.length ? { cursorRepos } : {}),
     filePath: value.filePath,
   });
 }
 
-function parseStoredBase(value: Record<string, unknown>, runtime: SubagentRuntime): StoredSubagentBase | undefined {
+function parseStoredBase(value: Record<string, unknown>): StoredSubagentBase | undefined {
   if (typeof value.id !== "string" || typeof value.name !== "string") return undefined;
   if (value.mode !== "fresh" && value.mode !== "fork") return undefined;
   if (typeof value.cwd !== "string") return undefined;
   if (typeof value.createdAt !== "number" || typeof value.lastActiveAt !== "number") return undefined;
-  const persona = parseStoredPersona(value.persona, runtime);
+  const persona = parseStoredPersona(value.persona);
   if (value.persona !== undefined && !persona) return undefined;
   const purpose = normalizeSubagentPurpose(
     typeof value.purpose === "string" && value.purpose.trim()
@@ -690,7 +524,7 @@ function parseStoredBase(value: Record<string, unknown>, runtime: SubagentRuntim
   return {
     id: value.id,
     name: value.name,
-    runtime,
+    runtime: "pi",
     purpose,
     ...(persona ? { persona } : {}),
     lifetime:
@@ -708,7 +542,7 @@ function parseStoredBase(value: Record<string, unknown>, runtime: SubagentRuntim
 }
 
 function parseStoredPiSubagent(value: Record<string, unknown>): StoredPiSubagent | undefined {
-  const base = parseStoredBase(value, "pi");
+  const base = parseStoredBase(value);
   if (!base || typeof value.sessionDir !== "string") return undefined;
   if (typeof value.thinking !== "string" || !THINKING_LEVELS.has(value.thinking as SubagentThinkingLevel))
     return undefined;
@@ -734,6 +568,7 @@ function parseStoredPiSubagent(value: Record<string, unknown>): StoredPiSubagent
       ? { lastRunId: value.lastRunId }
       : {}),
     sessionDir: value.sessionDir,
+    ...(typeof value.promptAttributionsRef === "string" ? { promptAttributionsRef: value.promptAttributionsRef } : {}),
     ...(typeof value.model === "string" ? { model: value.model } : {}),
     thinking: value.thinking as SubagentThinkingLevel,
     scopedModels: value.scopedModels.filter(isRecord).flatMap((model) =>
@@ -753,307 +588,14 @@ function parseStoredPiSubagent(value: Record<string, unknown>): StoredPiSubagent
   };
 }
 
-function isCursorCloudAgentId(value: unknown): value is string {
-  return isSafeCursorValue(value) && value.startsWith("bc-") && value.length > "bc-".length;
-}
-
-function isCursorCloudRunId(value: unknown): value is string {
-  return isSafeCursorValue(value) && value.startsWith("run-") && value.length > "run-".length;
-}
-
-export function parseCursorDeliveryReceipt(value: unknown): CursorDeliveryReceipt | undefined {
-  if (
-    !isRecord(value) ||
-    value.version !== CURSOR_DELIVERY_RECEIPT_VERSION ||
-    !isSafeCursorValue(value.subagentId) ||
-    value.subagentId.length > MAX_CURSOR_ID_CHARS ||
-    !isCursorCloudRunId(value.runId) ||
-    (value.archiveAfterDelivery !== undefined && value.archiveAfterDelivery !== true)
-  )
-    return undefined;
-  return {
-    version: CURSOR_DELIVERY_RECEIPT_VERSION,
-    subagentId: value.subagentId,
-    runId: value.runId,
-    ...(value.archiveAfterDelivery === true ? { archiveAfterDelivery: true } : {}),
-  };
-}
-
-function parseCursorPendingResult(value: unknown): CursorPendingResult | undefined {
-  if (!isRecord(value) || typeof value.state !== "string") return undefined;
-  if (value.state === "none") return { state: "none" };
-  if (
-    (value.state === "pending" || value.state === "available") &&
-    isCursorCloudRunId(value.runId) &&
-    (value.archiveAfterDelivery === undefined || typeof value.archiveAfterDelivery === "boolean")
-  ) {
-    return {
-      state: value.state,
-      runId: value.runId,
-      ...(value.archiveAfterDelivery === true ? { archiveAfterDelivery: true } : {}),
-    };
-  }
-  return undefined;
-}
-
-/** Reject malformed saved repository state before it can route an SDK operation. */
-function parseStoredCursorRepositories(value: unknown): CursorStoredRepository[] | undefined {
-  if (!Array.isArray(value) || value.length > MAX_CURSOR_REPOSITORIES) return undefined;
-  const repositories: CursorStoredRepository[] = [];
-  for (const [index, repository] of value.entries()) {
-    if (!isRecord(repository) || !isSafeCursorValue(repository.url)) return undefined;
-    if (repository.startingRef !== undefined && !isSafeCursorValue(repository.startingRef)) return undefined;
-    try {
-      const url = normalizeCursorGitHubUrl(repository.url, `saved repository ${index + 1} URL`);
-      const startingRef =
-        repository.startingRef === undefined
-          ? undefined
-          : normalizeCursorStartingRef(repository.startingRef, `saved repository ${index + 1} startingRef`);
-      if (index === 0 && (!startingRef || !isCursorCommitSha(startingRef))) return undefined;
-      const primary = repositories[0];
-      if (
-        primary &&
-        url.toLowerCase() === primary.url.toLowerCase() &&
-        startingRef !== undefined &&
-        startingRef !== primary.startingRef
-      )
-        return undefined;
-      repositories.push({ url, ...(startingRef ? { startingRef } : {}) });
-    } catch {
-      return undefined;
-    }
-  }
-  if (repositories.length === 0) return repositories;
+function parseStoredSubagent(value: unknown): StoredSubagent | undefined {
   try {
-    // Use the same duplicate and starting-ref rules as fresh Cloud creation.
-    return buildCursorRepositoryList(repositories[0]!, repositories.slice(1));
-  } catch {
-    return undefined;
-  }
-}
-
-function parseStoredCursorSubagent(value: Record<string, unknown>): StoredCursorSubagent | undefined {
-  const base = parseStoredBase(value, "cursor-cloud");
-  if (
-    !base ||
-    typeof value.remoteCreated !== "boolean" ||
-    !Array.isArray(value.repositories) ||
-    !Array.isArray(value.pendingOperations)
-  )
-    return undefined;
-  if (
-    value.remoteLifecycle !== "local" &&
-    value.remoteLifecycle !== "idle" &&
-    value.remoteLifecycle !== "running" &&
-    value.remoteLifecycle !== "stopping" &&
-    value.remoteLifecycle !== "archive-started" &&
-    value.remoteLifecycle !== "archive-pending" &&
-    value.remoteLifecycle !== "remote-state-unknown" &&
-    value.remoteLifecycle !== "archived"
-  )
-    return undefined;
-  const pendingResult = parseCursorPendingResult(value.pendingResult);
-  if (!pendingResult) return undefined;
-  const agentId =
-    value.agentId === undefined ? undefined : isCursorCloudAgentId(value.agentId) ? value.agentId : undefined;
-  const currentRunId =
-    value.currentRunId === undefined
-      ? undefined
-      : isCursorCloudRunId(value.currentRunId)
-        ? value.currentRunId
-        : undefined;
-  const currentRequestId =
-    value.currentRequestId === undefined
-      ? undefined
-      : isSafeCursorValue(value.currentRequestId)
-        ? value.currentRequestId
-        : undefined;
-  if (
-    (value.agentId !== undefined && !agentId) ||
-    (value.currentRunId !== undefined && !currentRunId) ||
-    (value.currentRequestId !== undefined && !currentRequestId)
-  )
-    return undefined;
-  const localLifecycle: StoredSubagentLocalLifecycle =
-    value.remoteLifecycle === "archived"
-      ? "stopped"
-      : value.remoteLifecycle === "local" && !value.remoteCreated
-        ? base.localLifecycle
-        : value.remoteLifecycle === "stopping" ||
-            value.remoteLifecycle === "archive-started" ||
-            value.remoteLifecycle === "archive-pending" ||
-            value.remoteLifecycle === "remote-state-unknown"
-          ? "unavailable"
-          : base.localLifecycle === "stopped"
-            ? "unavailable"
-            : base.localLifecycle;
-  const repositories = parseStoredCursorRepositories(value.repositories);
-  if (!repositories) return undefined;
-  const pendingOperations = value.pendingOperations.filter(isRecord).flatMap((operation) => {
-    const supportedKind =
-      operation.kind === "create-agent" ||
-      operation.kind === "start-run" ||
-      operation.kind === "follow-up" ||
-      operation.kind === "cancel-run" ||
-      operation.kind === "archive";
-    const nonce = isSafeCursorValue(operation.nonce) ? operation.nonce : undefined;
-    const requestHash =
-      typeof operation.requestHash === "string" && /^[a-f0-9]{64}$/.test(operation.requestHash)
-        ? operation.requestHash
-        : undefined;
-    const baselineComplete = typeof operation.baselineComplete === "boolean" ? operation.baselineComplete : undefined;
-    const baselineRunId = isCursorCloudRunId(operation.baselineRunId) ? operation.baselineRunId : undefined;
-    const baselineCreatedAt =
-      typeof operation.baselineCreatedAt === "number" && Number.isFinite(operation.baselineCreatedAt)
-        ? operation.baselineCreatedAt
-        : undefined;
-    const baselineValid =
-      (operation.baselineRunId === undefined && operation.baselineCreatedAt === undefined) ||
-      (baselineRunId !== undefined && baselineCreatedAt !== undefined);
-    const sendKind = operation.kind === "start-run" || operation.kind === "follow-up";
-    if (
-      !supportedKind ||
-      !isSafeCursorValue(operation.idempotencyKey) ||
-      typeof operation.createdAt !== "number" ||
-      !Number.isFinite(operation.createdAt) ||
-      !baselineValid ||
-      (operation.nonce !== undefined && !nonce) ||
-      (operation.requestHash !== undefined && !requestHash) ||
-      (operation.baselineComplete !== undefined && baselineComplete === undefined)
-    )
-      return [];
-    // Only a follow-up can have a server pre-send correlation baseline. A send
-    // nonce persists before prompt construction. Its final-text hash is added
-    // before Agent.send, so restore treats a nonce-only operation as uncertain.
-    if (
-      operation.kind !== "follow-up" &&
-      (baselineRunId !== undefined || baselineCreatedAt !== undefined || baselineComplete !== undefined)
-    )
-      return [];
-    if (!sendKind && (nonce !== undefined || requestHash !== undefined)) return [];
-    if (requestHash !== undefined && nonce === undefined) return [];
-    if (baselineComplete === true && (baselineRunId === undefined || baselineCreatedAt === undefined)) return [];
-    return [
-      {
-        kind: operation.kind as CursorPendingOperationKind,
-        idempotencyKey: operation.idempotencyKey,
-        createdAt: operation.createdAt,
-        ...(nonce !== undefined ? { nonce } : {}),
-        ...(requestHash !== undefined ? { requestHash } : {}),
-        ...(baselineComplete !== undefined ? { baselineComplete } : {}),
-        ...(baselineRunId !== undefined && baselineCreatedAt !== undefined
-          ? {
-              baselineRunId,
-              baselineCreatedAt,
-            }
-          : {}),
-      },
-    ];
-  });
-  if (
-    pendingOperations.length !== value.pendingOperations.length ||
-    pendingOperations.length > MAX_CURSOR_PENDING_OPERATIONS
-  )
-    return undefined;
-  const currentModel =
-    isRecord(value.currentModel) &&
-    isSafeCursorValue(value.currentModel.id) &&
-    typeof value.currentModel.resolvedAt === "number" &&
-    Array.isArray(value.currentModel.parameters)
-      ? {
-          id: value.currentModel.id,
-          resolvedAt: value.currentModel.resolvedAt,
-          parameters: value.currentModel.parameters
-            .filter(isRecord)
-            .flatMap((parameter) =>
-              isSafeCursorValue(parameter.id) && isSafeCursorValue(parameter.value)
-                ? [{ id: parameter.id, value: parameter.value }]
-                : [],
-            ),
-        }
-      : undefined;
-  if (
-    isRecord(value.currentModel) &&
-    (!currentModel ||
-      currentModel.parameters.length !== (value.currentModel.parameters as unknown[]).length ||
-      currentModel.parameters.length > MAX_CURSOR_MODEL_PARAMETERS)
-  )
-    return undefined;
-  const legacyDefaults = legacyModelDefaults(value.requestedProfile, "cursor-cloud");
-  if (value.requestedProfile !== undefined && !legacyDefaults) return undefined;
-  if (value.requestedModel !== undefined && (!isSafeCursorValue(value.requestedModel) || !value.requestedModel.trim()))
-    return undefined;
-  if (value.requestedThinking !== undefined && !THINKING_LEVELS.has(value.requestedThinking as SubagentThinkingLevel))
-    return undefined;
-  const requestedModel = typeof value.requestedModel === "string" ? value.requestedModel.trim() : legacyDefaults?.model;
-  const requestedThinking = (value.requestedThinking as SubagentThinkingLevel | undefined) ?? legacyDefaults?.thinking;
-
-  const remoteLifecycle = value.remoteLifecycle;
-  const isUncertainFirstSend =
-    !value.remoteCreated &&
-    remoteLifecycle === "remote-state-unknown" &&
-    Boolean(agentId) &&
-    !currentRunId &&
-    !currentRequestId &&
-    pendingResult.state === "none" &&
-    pendingOperations.length === 1 &&
-    pendingOperations[0]?.kind === "start-run";
-  const requiresConfirmedRemoteAgent =
-    value.remoteCreated || (remoteLifecycle !== "local" && remoteLifecycle !== "remote-state-unknown");
-  if (requiresConfirmedRemoteAgent && (!value.remoteCreated || !agentId)) return undefined;
-  if (remoteLifecycle === "remote-state-unknown" && !value.remoteCreated && !isUncertainFirstSend) return undefined;
-  if (
-    remoteLifecycle === "local" &&
-    (value.remoteCreated || currentRunId || currentRequestId || pendingResult.state !== "none")
-  )
-    return undefined;
-  if (remoteLifecycle === "local" && pendingOperations.some((operation) => operation.kind === "start-run") && !agentId)
-    return undefined;
-  // The public SDK documents requestId as optional. A run ID remains the durable authority.
-  if (remoteLifecycle === "running" && !currentRunId) return undefined;
-  if (pendingResult.state !== "none" && (!currentRunId || pendingResult.runId !== currentRunId)) return undefined;
-  if (remoteLifecycle === "stopping" && !pendingOperations.some((operation) => operation.kind === "cancel-run"))
-    return undefined;
-  if (
-    (remoteLifecycle === "archive-started" || remoteLifecycle === "archive-pending") &&
-    !pendingOperations.some((operation) => operation.kind === "archive")
-  )
-    return undefined;
-  if (
-    !value.remoteCreated &&
-    pendingOperations.some((operation) => operation.kind !== "create-agent" && operation.kind !== "start-run")
-  )
-    return undefined;
-
-  return {
-    ...base,
-    runtime: "cursor-cloud",
-    localLifecycle,
-    ...(agentId ? { agentId } : {}),
-    remoteCreated: value.remoteCreated,
-    ...(currentRunId ? { currentRunId } : {}),
-    ...(currentRequestId ? { currentRequestId } : {}),
-    repositories,
-    ...(requestedModel ? { requestedModel } : {}),
-    ...(requestedThinking ? { requestedThinking } : {}),
-    ...(currentModel ? { currentModel } : {}),
-    pendingOperations,
-    remoteLifecycle,
-    pendingResult,
-  };
-}
-
-function parseStoredSubagent(value: unknown, allowCursor = true): StoredSubagent | undefined {
-  try {
-    if (!isRecord(value)) return undefined;
-    if (value.runtime === "cursor-cloud") return allowCursor ? parseStoredCursorSubagent(value) : undefined;
-    if (value.runtime !== undefined && value.runtime !== "pi") return undefined;
+    if (!isRecord(value) || (value.runtime !== undefined && value.runtime !== "pi")) return undefined;
     return parseStoredPiSubagent(value);
   } catch {
     return undefined;
   }
 }
-
 function parseLegacySnapshot(value: unknown): LegacyRegistrySnapshot | undefined {
   if (
     !isRecord(value) ||
@@ -1066,7 +608,7 @@ function parseLegacySnapshot(value: unknown): LegacyRegistrySnapshot | undefined
     version: LEGACY_REGISTRY_VERSION,
     ownerSessionId: value.ownerSessionId,
     subagents: value.subagents.flatMap((subagent) => {
-      const parsed = parseStoredSubagent(subagent, false);
+      const parsed = parseStoredSubagent(subagent);
       return parsed ? [parsed] : [];
     }),
   };
@@ -1081,7 +623,6 @@ function parseRegistryMutation(value: unknown): ParsedRegistryMutation | undefin
     !Array.isArray(value.removedIds)
   )
     return undefined;
-  const allowCursor = value.version === SUBAGENT_REGISTRY_VERSION;
   if (value.revision !== undefined && (!Number.isSafeInteger(value.revision) || (value.revision as number) < 1))
     return undefined;
   return {
@@ -1089,10 +630,16 @@ function parseRegistryMutation(value: unknown): ParsedRegistryMutation | undefin
     ownerSessionId: value.ownerSessionId,
     ...(typeof value.revision === "number" ? { revision: value.revision } : {}),
     upserts: value.upserts.flatMap((subagent) => {
-      const parsed = parseStoredSubagent(subagent, allowCursor);
+      const parsed = parseStoredSubagent(subagent);
       return parsed ? [parsed] : [];
     }),
     removedIds: value.removedIds.filter((id): id is string => typeof id === "string"),
+    runs: Array.isArray(value.runs)
+      ? value.runs.flatMap((item) => {
+          const reference = parseRunReference(item);
+          return reference ? [reference] : [];
+        })
+      : [],
   };
 }
 
@@ -1114,62 +661,78 @@ function errorMessage(error: unknown): string {
 
 export class PersistentSubagentRegistry {
   private readonly records = new Map<string, RuntimePersistentSubagent>();
+  private readonly runs = new Map<string, SubagentRunRecord>();
+  private readonly runReferences = new Map<string, RunSnapshotReference>();
+  private readonly persistedRunReferences = new Map<string, string>();
+  private readonly runListeners = new Set<() => void>();
   private readonly pi: ExtensionAPI;
   private readonly backendFactory: SubagentBackendFactory;
-  private readonly cursorLifecycle: CursorSubagentLifecyclePort;
   private readonly validateRestoredSubagent?: (stored: Readonly<StoredSubagent>) => void;
   private readonly piLaunchPolicy?: SubagentPiLaunchPolicy;
   private ownerSessionId: string | undefined;
+  private artifactRoot: string | undefined;
   private readonly persistedFingerprints = new Map<string, string>();
   private readonly pendingRestoreRemovedIds = new Set<string>();
   private deferredPersistenceDepth = 0;
   private deferredMutation: RegistryMutation | undefined;
   private mutationRevision = 0;
   private shuttingDown = false;
+  private epoch = 0;
 
   constructor(
     pi: ExtensionAPI,
     backendFactory: SubagentBackendFactory = createSubagentBackend,
-    cursorLifecycle: CursorSubagentLifecyclePort = createCursorSubagentLifecyclePort(),
     validateRestoredSubagent?: (stored: Readonly<StoredSubagent>) => void,
     piLaunchPolicy?: SubagentPiLaunchPolicy,
   ) {
     this.pi = pi;
     this.backendFactory = backendFactory;
-    this.cursorLifecycle = cursorLifecycle;
     this.validateRestoredSubagent = validateRestoredSubagent;
     this.piLaunchPolicy = piLaunchPolicy;
   }
 
   restore(ctx: ExtensionContext): void {
+    // Invalidate callbacks before stopping old controllers, including same-parent reloads.
+    this.epoch++;
+    for (const record of this.records.values()) {
+      record.unsubscribe?.();
+      record.operation?.abort.abort();
+      void record.controller?.stop().catch(() => {});
+    }
     this.ownerSessionId = ctx.sessionManager.getSessionId();
+    this.artifactRoot = path.resolve(this.sessionDir(ctx));
     this.shuttingDown = false;
     this.deferredPersistenceDepth = 0;
     this.deferredMutation = undefined;
     this.mutationRevision = 0;
     this.records.clear();
+    this.runs.clear();
+    this.runReferences.clear();
+    this.persistedRunReferences.clear();
+    this.dispatchedMessages.clear();
     this.persistedFingerprints.clear();
     this.pendingRestoreRemovedIds.clear();
-
     const restored = new Map<string, { stored: StoredSubagent; sourceVersion: number }>();
-    const restoredRevisions = new Map<string, number>();
-    const deliveryReceipts = new Map<string, CursorDeliveryReceipt>();
-    const applyMutation = (mutation: ParsedRegistryMutation | undefined) => {
+    const revisions = new Map<string, number>();
+    const runRevisions = new Map<string, number>();
+    const apply = (mutation: ParsedRegistryMutation | undefined) => {
       if (!mutation || mutation.ownerSessionId !== this.ownerSessionId) return;
-      // A tool result can add its mutation after a newer custom mutation. Revisions
-      // keep the newer value for each record during restore.
       const revision = mutation.revision ?? this.mutationRevision + 1;
       this.mutationRevision = Math.max(this.mutationRevision, revision);
-      const isCurrent = (id: string) => revision >= (restoredRevisions.get(id) ?? 0);
       for (const id of mutation.removedIds) {
-        if (!isCurrent(id)) continue;
+        if (revision < (revisions.get(id) ?? 0)) continue;
         restored.delete(id);
-        restoredRevisions.set(id, revision);
+        revisions.set(id, revision);
       }
       for (const stored of mutation.upserts) {
-        if (!isCurrent(stored.id)) continue;
+        if (revision < (revisions.get(stored.id) ?? 0)) continue;
         restored.set(stored.id, { stored, sourceVersion: mutation.version });
-        restoredRevisions.set(stored.id, revision);
+        revisions.set(stored.id, revision);
+      }
+      for (const reference of mutation.runs ?? []) {
+        if (revision < (runRevisions.get(reference.id) ?? 0)) continue;
+        this.runReferences.set(reference.id, reference);
+        runRevisions.set(reference.id, revision);
       }
     };
     for (const entry of ctx.sessionManager.getBranch()) {
@@ -1177,33 +740,19 @@ export class PersistentSubagentRegistry {
         const snapshot = parseLegacySnapshot(entry.data);
         if (snapshot?.ownerSessionId === this.ownerSessionId) {
           restored.clear();
-          restoredRevisions.clear();
-          for (const stored of snapshot.subagents) {
-            restored.set(stored.id, { stored, sourceVersion: LEGACY_REGISTRY_VERSION });
-          }
-          continue;
-        }
-        applyMutation(parseRegistryMutation(entry.data));
-        continue;
-      }
-      if (entry.type === "message" && entry.message.role === "toolResult") {
+          revisions.clear();
+          this.runReferences.clear();
+          runRevisions.clear();
+          for (const stored of snapshot.subagents) restored.set(stored.id, { stored, sourceVersion: 1 });
+        } else apply(parseRegistryMutation(entry.data));
+      } else if (entry.type === "message" && entry.message.role === "toolResult") {
         const details = isRecord(entry.message.details) ? entry.message.details : undefined;
-        applyMutation(parseRegistryMutation(details?.[SUBAGENT_REGISTRY_TOOL_DETAILS_KEY]));
-        if (entry.message.toolName !== "subagent") continue;
-        const receipt = parseCursorDeliveryReceipt(details?.[SUBAGENT_CURSOR_DELIVERY_RECEIPT_KEY]);
-        if (receipt) deliveryReceipts.set(`${receipt.subagentId}:${receipt.runId}`, receipt);
+        apply(parseRegistryMutation(details?.[SUBAGENT_REGISTRY_TOOL_DETAILS_KEY]));
       }
     }
-
-    if (this.validateRestoredSubagent) {
-      for (const { stored } of restored.values()) {
-        this.validateRestoredSubagent(stored);
-      }
-    }
-
+    for (const { stored } of restored.values()) this.validateRestoredSubagent?.(stored);
     for (const { stored, sourceVersion } of restored.values()) {
       let normalized = false;
-      let cursorOneShotRecovery = false;
       if (stored.localLifecycle === "stopped" && stored.activeBlocker) {
         stored.activeBlocker = undefined;
         normalized = true;
@@ -1211,43 +760,34 @@ export class PersistentSubagentRegistry {
         stored.lifetime = "task";
         normalized = true;
       }
-      if (stored.runtime === "cursor-cloud" && stored.lifetime === "one-shot") {
-        if (stored.pendingResult.state === "available") {
-          stored.lifetime = "task";
-          stored.pendingResult = { ...stored.pendingResult, archiveAfterDelivery: true };
-          normalized = true;
-        } else {
-          // The remote run can settle while Pi is offline. Keep this local
-          // marker until reconciliation confirms whether it has a result.
-          cursorOneShotRecovery = true;
-        }
-      }
-      this.records.set(stored.id, { stored, ...(cursorOneShotRecovery ? { cursorOneShotRecovery } : {}) });
+      this.records.set(stored.id, { stored });
       if (sourceVersion === SUBAGENT_REGISTRY_VERSION && !normalized) {
         this.persistedFingerprints.set(stored.id, storedFingerprint(stored));
       }
     }
-    for (const id of this.pruneStoppedRecords()) {
-      this.pendingRestoreRemovedIds.add(id);
+    const interrupted: SubagentRunRecord[] = [];
+    for (const reference of this.runReferences.values()) {
+      const run = this.readRunSnapshot(reference);
+      this.runs.set(run.id, run);
+      this.persistedRunReferences.set(run.id, reference.path);
+      if (!terminalRun(run)) {
+        run.state = "interrupted";
+        delete run.result;
+        run.error = "The parent session stopped before the run settled";
+        run.updatedAt = Date.now();
+        this.markUndelivered(run);
+        interrupted.push(run);
+      }
     }
+    for (const run of interrupted) this.saveRunOrFail(run);
+    for (const id of this.pruneStoppedRecords()) this.pendingRestoreRemovedIds.add(id);
     this.persist();
-    // A persisted ToolResult can survive before turn_end performs cleanup. Replay
-    // its receipt after restore so an already delivered Cursor result cannot replay.
-    for (const receipt of deliveryReceipts.values()) {
-      void this.processCursorDeliveryReceipt(receipt);
-    }
+    this.notifyRuns();
   }
 
   validateCreate(ctx: ExtensionContext, options: CreatePersistentSubagentOptions): void {
     this.ensureOwner(ctx);
-    const runtime = options.runtime ?? options.persona?.runtime ?? "pi";
-    const targetContract = normalizeSubagentTargetContract(options.targetContract);
-    if (targetContract && runtime !== "pi") throw new Error("target_contract is only valid for runtime pi");
-    if (options.persona && options.runtime && options.runtime !== options.persona.runtime) {
-      throw new Error(
-        `runtime "${options.runtime}" does not match persona "${options.persona.name}" runtime "${options.persona.runtime}"`,
-      );
-    }
+    normalizeSubagentTargetContract(options.targetContract);
     const name = options.name?.trim() || this.nextName(options.persona?.name ?? "subagent");
     if (name.length > 64 || !SUBAGENT_NAME_PATTERN.test(name)) {
       throw new Error(
@@ -1265,7 +805,7 @@ export class PersistentSubagentRegistry {
         `Retained subagent limit reached (${MAX_RETAINED_SUBAGENTS}). Reuse related context first. If none fits, stop only an idle, unrelated subagent whose context is no longer needed.`,
       );
     }
-    if (runtime === "pi" && options.mode === "fork") {
+    if (options.mode === "fork") {
       const parentSessionFile = options.parentSessionFile ?? ctx.sessionManager.getSessionFile();
       if (!parentSessionFile) {
         throw new ForkSourceValidationError("unavailable", "there is no persisted parent session file");
@@ -1274,10 +814,7 @@ export class PersistentSubagentRegistry {
     }
   }
 
-  create(
-    ctx: ExtensionContext,
-    options: CreatePersistentSubagentOptions,
-  ): PersistentSubagentSummary | Promise<PersistentSubagentSummary> {
+  create(ctx: ExtensionContext, options: CreatePersistentSubagentOptions): PersistentSubagentSummary {
     this.validateCreate(ctx, options);
     const name = options.name?.trim() || this.nextName(options.persona?.name ?? "subagent");
     const parentSessionFile =
@@ -1287,52 +824,8 @@ export class PersistentSubagentRegistry {
 
     const id = `sa_${randomUUID().replaceAll("-", "").slice(0, 10)}`;
     const now = Date.now();
-    const runtime = options.runtime ?? options.persona?.runtime ?? "pi";
     const targetContract = normalizeSubagentTargetContract(options.targetContract);
-    if (runtime === "cursor-cloud") {
-      // Agent.create accepts a client-generated Cloud ID. Save it before a
-      // handle or send can make a remote side effect.
-      const agentId = `bc-${randomUUID()}`;
-      const createAgentOperation: CursorPendingOperation = {
-        kind: "create-agent",
-        idempotencyKey: `pi-cursor-${createHash("sha256").update(`${id}:create-agent:${agentId}`).digest("hex")}`,
-        createdAt: now,
-      };
-      const stored: StoredCursorSubagent = {
-        id,
-        name,
-        runtime: "cursor-cloud",
-        purpose: normalizeSubagentPurpose(options.purpose),
-        ...(options.persona ? { persona: clonePersona(options.persona) } : {}),
-        lifetime: options.lifetime ?? "persistent",
-        mode: options.mode,
-        cwd: ctx.cwd,
-        createdAt: now,
-        lastActiveAt: now,
-        localLifecycle: "available",
-        agentId,
-        remoteCreated: false,
-        repositories: [],
-        ...((options.model ?? options.persona?.model)
-          ? { requestedModel: options.model ?? options.persona?.model }
-          : {}),
-        ...((options.thinking ?? options.persona?.thinking)
-          ? { requestedThinking: options.thinking ?? options.persona?.thinking }
-          : {}),
-        pendingOperations: [createAgentOperation],
-        remoteLifecycle: "local",
-        pendingResult: { state: "none" },
-        ...(options.mode === "fork" && options.persona?.contextRequirements ? { parentContextProvided: true } : {}),
-      };
-      const record = { stored };
-      this.records.set(id, record);
-      // Keep prompt-less creation local. The first prompt builds the lazy SDK
-      // handle and starts the only remote side effect, Agent.send.
-      this.persist();
-      return this.summary(record);
-    }
-    const sessionDir = this.sessionDir(ctx);
-    fs.mkdirSync(sessionDir, { recursive: true });
+    const sessionDir = this.artifactDirectory(undefined, true);
     const model =
       options.model ?? options.persona?.model ?? (ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : undefined);
     const stored: StoredPiSubagent = {
@@ -1372,11 +865,13 @@ export class PersistentSubagentRegistry {
   }
 
   deferPersistence(): () => RegistryMutation | undefined {
+    const epoch = this.epoch;
     this.deferredPersistenceDepth++;
     let finished = false;
     return () => {
       if (finished) return undefined;
       finished = true;
+      if (this.epoch !== epoch) return undefined;
       this.deferredPersistenceDepth--;
       if (this.deferredPersistenceDepth > 0) return undefined;
       const mutation = this.deferredMutation;
@@ -1405,165 +900,599 @@ export class PersistentSubagentRegistry {
     throw new Error(`Unknown subagent: ${query}`);
   }
 
-  async prompt(
+  /** Save identity and reserve capacity before any backend code can run. */
+  startPrompt(
     ctx: ExtensionContext,
     target: string,
-    prompt: string,
+    text: string,
     options: PromptPersistentSubagentOptions = {},
-  ): Promise<PromptPersistentSubagentResult> {
+  ): SubagentRunRecord {
+    this.ensureOwner(ctx);
+    if (this.shuttingDown) throw new Error("Persistent subagent registry is shutting down");
     const record = this.resolve(target);
-    await this.reconcileForAction(record);
     this.assertAvailable(record);
+    if (!text.trim()) throw new Error("A subagent prompt is required");
+    if (record.operation || record.controller?.state.busy) throw new Error("The subagent already has an active run");
     const requirements = record.stored.persona?.contextRequirements;
-    if (requirements && !record.stored.parentContextProvided && !options.parentContextProvided) {
+    if (
+      options.source !== "human" &&
+      requirements &&
+      !record.stored.parentContextProvided &&
+      !options.parentContextProvided
+    ) {
       throw new Error(
         `${record.stored.persona?.name ?? record.stored.name} requires context before its first parent prompt: ${requirements}. Retry with context.`,
       );
     }
-    const contextFingerprint =
-      requirements && !record.stored.parentContextProvided && options.parentContextProvided
-        ? promptFingerprint(prompt)
-        : undefined;
-    if (contextFingerprint) {
-      record.contextPromptFingerprints ??= new Set();
-      record.contextPromptFingerprints.add(contextFingerprint);
-    }
-    let unsubscribe: (() => void) | undefined;
-    let controller: SubagentSessionController | undefined;
+    this.acquireConcurrentSlot(record);
+    const now = Date.now();
+    const run: SubagentRunRecord = {
+      id: `sar_${randomUUID()}`,
+      childId: record.stored.id,
+      source: options.source ?? "parent",
+      state: "starting",
+      createdAt: now,
+      updatedAt: now,
+      messages: [],
+    };
+    const operation: RunOperation = { id: run.id, abort: new AbortController(), cancelled: false };
+    const previousRunId = record.stored.lastRunId;
+    const previousLastActiveAt = record.stored.lastActiveAt;
+    record.operation = operation;
+    record.stored.lastRunId = run.id;
+    record.stored.lastActiveAt = now;
+    this.runs.set(run.id, run);
     try {
-      controller = this.ensureController(ctx, record);
-      unsubscribe = options.onStateChange
-        ? controller.subscribe(() => options.onStateChange!(this.summary(record)))
-        : undefined;
-      const result = await controller.promptAndWait(prompt, options.signal, options.recovery);
-      record.stored.lastActiveAt = Date.now();
-      // Prompt delivery normally persists this at message_start. Keep the
-      // post-settlement assignment for injected controllers and old runtimes.
-      if (requirements && options.parentContextProvided && !result.handledWithoutAgent) {
-        record.stored.parentContextProvided = true;
-      }
-      this.captureRuntimeState(record);
-      const responseProduced = result.responseProduced ?? Boolean(result.text.trim());
-      if (responseProduced && result.text.trim()) {
-        this.processSettledBlocker(record, controller, result.text);
-      }
-      // Return an acknowledgement token only for the authoritative completion
-      // that this parent prompt exposed. Tool finalization decides retention and
-      // prepares output before acknowledgement.
-      const delivery = this.cursorResultDelivery(record, controller);
-      this.persist();
-      return {
-        summary: this.summary(record),
-        metadata: this.runtimeMetadata(record),
-        ...result,
-        ...(delivery ? { delivery } : {}),
-      };
+      this.saveRun(run);
     } catch (error) {
-      if (controller && record.stored.runtime === "pi") {
-        this.captureRuntimeState(record);
-        if (options.recovery?.dispatched && options.recovery.run?.runtime === "pi") {
-          options.recovery.runId = options.recovery.run.id;
-          try {
-            const metadata = this.runtimeMetadataFor(record.stored.id);
-            if (metadata.kind === "pi") {
-              const sessionFile = metadata.resultRef?.path;
-              if (sessionFile && fs.existsSync(sessionFile)) options.recovery.sessionFile = sessionFile;
-              if (metadata.report) options.recovery.sessionReport = metadata.report;
-            }
-          } catch {
-            /* Optional capture metadata must not replace the prompt failure. */
+      record.operation = undefined;
+      record.runSlotHeld = false;
+      this.runs.delete(run.id);
+      this.runReferences.delete(run.id);
+      record.stored.lastRunId = previousRunId;
+      record.stored.lastActiveAt = previousLastActiveAt;
+      throw error;
+    }
+    const epoch = this.epoch;
+    // The caller must receive the run ID before controller construction or dispatch.
+    operation.task = new Promise<void>((resolve) => setImmediate(resolve)).then(() =>
+      this.executePrompt(ctx, record, run, operation, epoch, text, options),
+    );
+    this.notifyRuns();
+    return copyRun(run);
+  }
+
+  runFor(id: string): SubagentRunRecord {
+    const run = this.runs.get(id);
+    if (!run) throw new Error(`Unknown subagent run: ${id}`);
+    return copyRun(run);
+  }
+
+  runsFor(target: string): SubagentRunRecord[] {
+    const childId = this.runs.get(target)?.childId ?? this.resolve(target).stored.id;
+    return [...this.runs.values()].filter((run) => run.childId === childId).map(copyRun);
+  }
+
+  wait(
+    runIds: readonly string[],
+    mode: "all" | "any" = "all",
+    timeoutMs?: number,
+    signal?: AbortSignal,
+  ): Promise<SubagentWaitResult> {
+    if (!runIds.length) return Promise.reject(new Error("At least one run ID is required"));
+    if (mode !== "all" && mode !== "any") return Promise.reject(new Error("Wait mode must be all or any"));
+    if (
+      timeoutMs !== undefined &&
+      (!Number.isFinite(timeoutMs) || timeoutMs < 0 || timeoutMs > MAX_SUBAGENT_WAIT_TIMEOUT_MS)
+    ) {
+      return Promise.reject(
+        new Error(`Wait timeout must be between 0 and ${MAX_SUBAGENT_WAIT_TIMEOUT_MS} milliseconds`),
+      );
+    }
+    const ids = [...new Set(runIds)];
+    return new Promise((resolve, reject) => {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      let finished = false;
+      const cleanup = () => {
+        finished = true;
+        if (timer !== undefined) clearTimeout(timer);
+        signal?.removeEventListener("abort", abort);
+        this.runListeners.delete(check);
+      };
+      const abort = () => {
+        if (finished) return;
+        cleanup();
+        reject(signal?.reason ?? new Error("Subagent wait aborted"));
+      };
+      const check = (timedOut = false) => {
+        if (finished) return;
+        let runs: SubagentRunRecord[];
+        try {
+          runs = ids.map((id) => this.runFor(id));
+        } catch (error) {
+          cleanup();
+          reject(error);
+          return;
+        }
+        if (timedOut || (mode === "all" ? runs.every(terminalRun) : runs.some(terminalRun))) {
+          cleanup();
+          resolve({ runs, timedOut });
+        }
+      };
+      this.runListeners.add(check);
+      signal?.addEventListener("abort", abort, { once: true });
+      if (signal?.aborted) {
+        abort();
+        return;
+      }
+      check();
+      if (!finished && timeoutMs !== undefined) timer = setTimeout(() => check(true), timeoutMs);
+    });
+  }
+
+  async prompt(
+    ctx: ExtensionContext,
+    target: string,
+    text: string,
+    options: PromptPersistentSubagentOptions = {},
+  ): Promise<PromptPersistentSubagentResult> {
+    const run = this.startPrompt(ctx, target, text, options);
+    // The prompt signal can cancel a prompt. A wait signal never does this.
+    const cancel = () => {
+      void this.cancel(run.id).catch(() => {});
+    };
+    options.signal?.addEventListener("abort", cancel, { once: true });
+    if (options.signal?.aborted) cancel();
+    try {
+      const settled = (await this.wait([run.id])).runs[0];
+      if (!settled) throw new Error("Subagent run is missing");
+      if (!settled.result || settled.state === "cancelled" || settled.state === "interrupted") {
+        throw new Error(settled.error ?? `Subagent run ${settled.state}`);
+      }
+      return {
+        ...settled.result,
+        runId: run.id,
+        summary: this.summaryFor(target),
+        metadata: this.runtimeMetadataFor(target),
+      };
+    } finally {
+      options.signal?.removeEventListener("abort", cancel);
+    }
+  }
+
+  async send(target: string, text: string): Promise<SubagentRunMessage> {
+    if (!text.trim()) throw new Error("A subagent message is required");
+    const record = this.recordForTarget(target);
+    const operation = record.operation;
+    const run = operation ? this.runs.get(operation.id) : undefined;
+    if (
+      !run ||
+      terminalRun(run) ||
+      operation?.cancelled ||
+      operation?.settling ||
+      (this.runs.has(target) && target !== run.id)
+    ) {
+      throw new Error("The subagent has no active run for this message");
+    }
+    const now = Date.now();
+    const message: SubagentRunMessage = {
+      id: `sam_${randomUUID()}`,
+      runId: run.id,
+      text: text.trim(),
+      status: "queued",
+      createdAt: now,
+      updatedAt: now,
+    };
+    run.messages ??= [];
+    run.messages.push(message);
+    try {
+      this.saveRun(run);
+    } catch (error) {
+      run.messages = run.messages.filter((item) => item.id !== message.id);
+      throw error;
+    }
+    if (operation?.dispatchAccepted && run.state === "running" && record.controller?.state.busy) {
+      await this.dispatchMessage(record, run, message, this.epoch);
+    }
+    return structuredClone(message);
+  }
+
+  async cancel(target: string): Promise<SubagentRunRecord> {
+    const retained = this.runs.get(target);
+    if (retained && terminalRun(retained) && this.records.get(retained.childId)?.operation?.id !== retained.id) {
+      return copyRun(retained);
+    }
+    const record = this.recordForTarget(target);
+    const operation = record.operation;
+    if (!operation || (this.runs.has(target) && operation.id !== target)) {
+      if (this.runs.has(target)) return this.runFor(target);
+      const last = this.runsFor(target).at(-1);
+      if (last) return last;
+      throw new Error("The subagent has no run to cancel");
+    }
+    if (operation.cancellation) return operation.cancellation;
+    operation.cancelled = true;
+    operation.abort.abort(new Error("Subagent run cancelled"));
+    const epoch = this.epoch;
+    operation.cancellation = (async () => {
+      const controller = record.controller;
+      try {
+        await controller?.interrupt();
+        // Stop the local process to fence late dispatch and clear all queued text.
+        // The saved Pi session keeps the child conversation for the next prompt.
+        await controller?.stop();
+      } finally {
+        if (this.epoch === epoch && this.records.get(record.stored.id) === record) {
+          this.captureRuntimeState(record);
+          record.unsubscribe?.();
+          record.unsubscribe = undefined;
+          record.controller = undefined;
+          const run = this.runs.get(operation.id);
+          if (run) {
+            delete run.result;
+            run.state = "cancelled";
+            run.error = "Subagent run cancelled";
+            run.updatedAt = Date.now();
+            this.markUndelivered(run);
+            record.operation = undefined;
+            record.runSlotHeld = false;
+            this.saveRunOrFail(run);
           }
         }
-        record.stored.lastActiveAt = Date.now();
-        this.persist();
       }
-      if (controller && record.stored.runtime === "cursor-cloud") {
-        // Pending or uncertain Cursor state is not evidence of delivery. Only
-        // the controller can attach a receipt after it surfaced an authoritative
-        // terminal completion to this parent outcome.
-        const delivery = this.cursorResultDelivery(record, controller);
-        if (delivery) {
-          this.persist();
-          throw new SubagentCursorPromptFailure(error, this.summary(record), this.runtimeMetadata(record), delivery);
+      return this.runFor(operation.id);
+    })();
+    return operation.cancellation;
+  }
+
+  private async executePrompt(
+    ctx: ExtensionContext,
+    record: RuntimePersistentSubagent,
+    run: SubagentRunRecord,
+    operation: RunOperation,
+    epoch: number,
+    text: string,
+    options: PromptPersistentSubagentOptions,
+  ): Promise<void> {
+    let unsubscribe: (() => void) | undefined;
+    let outcome: SubagentRunState = "failed";
+    let result: SubagentRunResult | undefined;
+    let failure: string | undefined;
+    const current = () => this.epoch === epoch && record.operation === operation && !operation.cancelled;
+    const fingerprint = options.parentContextProvided ? promptFingerprint(text.trim()) : undefined;
+    try {
+      if (!current()) return;
+      if (fingerprint) {
+        record.contextPromptFingerprints ??= new Set();
+        record.contextPromptFingerprints.add(fingerprint);
+      }
+      const controller = this.ensureController(ctx, record);
+      unsubscribe = controller.subscribe(() => {
+        if (!current()) return;
+        options.onStateChange?.(this.summary(record));
+        if (run.state === "starting" && controller.state.busy) {
+          run.state = "running";
+          run.updatedAt = Date.now();
+          this.saveRunOrFail(run);
+          this.notifyRuns();
+        }
+      });
+      const completion: SubagentRunResult = await controller.promptAndWait(
+        text,
+        operation.abort.signal,
+        options.recovery,
+        run.source,
+      );
+      if (!current()) return;
+      this.captureRuntimeState(record);
+      if (options.parentContextProvided && !completion.handledWithoutAgent) record.stored.parentContextProvided = true;
+      const bounded = capAuthoritativeCompletionText(completion.text);
+      result = structuredClone({
+        ...completion,
+        text: bounded.text,
+        ...(bounded.truncated ? { truncated: true } : {}),
+      });
+      if (completion.report !== undefined && !isSubagentReport(completion.report))
+        result = { ...result, report: undefined };
+      record.stored.activeBlocker = parseSubagentBlockerResponse(completion.text);
+      outcome = result.report?.outcome ?? "failed";
+      if (completion.stopReason === "aborted") {
+        outcome = "interrupted";
+        result = { ...result, report: undefined };
+        failure = "Subagent run interrupted";
+      } else if (!result.report) failure = "The subagent did not return a valid completion report";
+      if (record.stored.activeBlocker && result.report?.outcome === "completed" && outcome !== "interrupted")
+        outcome = "blocked";
+      if (outcome === "blocked" && record.stored.lifetime === "one-shot") record.stored.lifetime = "task";
+    } catch (error) {
+      if (!current()) return;
+      this.captureRuntimeState(record);
+      outcome =
+        error instanceof Error && (error.name === "AbortError" || error.message === "Subagent response aborted")
+          ? "interrupted"
+          : "failed";
+      failure = errorMessage(error);
+      if (options.recovery?.dispatched) {
+        options.recovery.runId = run.id;
+        options.recovery.sessionFile = record.stored.sessionFile;
+        options.recovery.sessionReport = this.runtimeMetadata(record).report;
+      }
+    } finally {
+      unsubscribe?.();
+      if (fingerprint) record.contextPromptFingerprints?.delete(fingerprint);
+      if (current()) {
+        operation.settling = true;
+        run.updatedAt = Date.now();
+        record.stored.lastActiveAt = run.updatedAt;
+        const hasQueuedMessages = run.messages?.some((message) => message.status === "queued");
+        this.markUndelivered(run);
+        if (hasQueuedMessages && record.controller) {
+          const controller = record.controller;
+          this.captureRuntimeState(record);
+          record.unsubscribe?.();
+          record.unsubscribe = undefined;
+          record.controller = undefined;
+          await controller.stop().catch(() => {});
+        }
+        if (current()) {
+          run.state = outcome;
+          run.result = result;
+          run.error = failure;
+          record.operation = undefined;
+          record.runSlotHeld = false;
+          this.saveRunOrFail(run);
         }
       }
-      throw error;
-    } finally {
-      if (contextFingerprint) record.contextPromptFingerprints?.delete(contextFingerprint);
-      unsubscribe?.();
+    }
+  }
+
+  private recordForTarget(target: string): RuntimePersistentSubagent {
+    return this.resolve(this.runs.get(target)?.childId ?? target);
+  }
+
+  private async dispatchMessage(
+    record: RuntimePersistentSubagent,
+    run: SubagentRunRecord,
+    message: SubagentRunMessage,
+    epoch: number,
+  ): Promise<void> {
+    if (
+      message.status !== "queued" ||
+      terminalRun(run) ||
+      record.operation?.cancelled ||
+      this.dispatchedMessages.has(message.id)
+    )
+      return;
+    this.dispatchedMessages.add(message.id);
+    const operation = record.operation;
+    const previous = operation?.messageTail ?? Promise.resolve();
+    const dispatch = previous.then(async () => {
+      if (
+        this.epoch !== epoch ||
+        record.operation !== operation ||
+        operation?.cancelled ||
+        operation?.settling ||
+        terminalRun(run)
+      )
+        return;
+      await this.submitMessage(record, run, message, epoch);
+    });
+    if (operation) operation.messageTail = dispatch.catch(() => {});
+    await dispatch;
+  }
+
+  private async submitMessage(
+    record: RuntimePersistentSubagent,
+    run: SubagentRunRecord,
+    message: SubagentRunMessage,
+    epoch: number,
+  ): Promise<void> {
+    try {
+      const accepted = await record.controller?.submit(message.text, "steer", "parent");
+      if (this.epoch !== epoch || terminalRun(run)) return;
+      if (!accepted && message.status === "queued") {
+        message.status = "undelivered";
+        message.error = "The subagent did not accept the message";
+      }
+    } catch (error) {
+      if (this.epoch !== epoch || terminalRun(run)) return;
+      if (message.status === "queued") {
+        message.status = "undelivered";
+        message.error = errorMessage(error);
+      }
+    }
+    if (this.epoch === epoch && !terminalRun(run)) {
+      message.updatedAt = Date.now();
+      this.saveRunOrFail(run);
+    }
+  }
+
+  private markUndelivered(run: SubagentRunRecord): void {
+    for (const message of run.messages ?? []) {
+      this.dispatchedMessages.delete(message.id);
+      if (message.status !== "queued") continue;
+      message.status = "undelivered";
+      message.updatedAt = Date.now();
+      message.error = "The run stopped before message delivery";
+    }
+  }
+
+  private notifyRuns(): void {
+    for (const listener of [...this.runListeners]) listener();
+  }
+
+  private saveRun(run: SubagentRunRecord): void {
+    run.updatedAt = Date.now();
+    // Parent context selects storage, never a restored record or result reference.
+    const directory = this.artifactDirectory("runs", true);
+    const target = path.join(directory, `${run.id}-${randomUUID()}.json`);
+    const snapshot = { ...run };
+    delete snapshot.resultRef;
+    fs.writeFileSync(target, `${JSON.stringify({ version: 1, run: snapshot })}\n`, { mode: 0o600, flag: "wx" });
+    run.resultRef = { kind: "subagent-run", path: target };
+    this.runReferences.set(run.id, { version: 1, id: run.id, childId: run.childId, path: target });
+    this.persistDurable(true);
+  }
+
+  private saveRunOrFail(run: SubagentRunRecord): void {
+    try {
+      this.saveRun(run);
+    } catch (error) {
+      run.state = "failed";
+      run.error = `Could not persist subagent run: ${errorMessage(error)}`;
+      delete run.result;
+      this.markUndelivered(run);
+      try {
+        this.saveRun(run);
+      } catch {
+        /* Restore will interrupt the last durable active snapshot. */
+      }
+    }
+    this.notifyRuns();
+  }
+
+  private readRunSnapshot(reference: RunSnapshotReference): SubagentRunRecord {
+    try {
+      const directory = this.artifactDirectory("runs");
+      const value = this.readArtifact(reference.path, directory);
+      if (!isRecord(value) || value.version !== 1 || !isRecord(value.run)) throw new Error("Invalid run snapshot");
+      const run = value.run;
+      if (
+        run.id !== reference.id ||
+        run.childId !== reference.childId ||
+        typeof run.createdAt !== "number" ||
+        !Number.isFinite(run.createdAt) ||
+        typeof run.updatedAt !== "number" ||
+        !Number.isFinite(run.updatedAt) ||
+        !["starting", "running", "completed", "failed", "blocked", "cancelled", "interrupted"].includes(
+          String(run.state),
+        )
+      ) {
+        throw new Error("Invalid run snapshot identity");
+      }
+      // All snapshot fields are local JSON data. Identity and state are checked above.
+      const restored = run as unknown as SubagentRunRecord;
+      if (restored.source !== undefined && restored.source !== "parent" && restored.source !== "human") {
+        throw new Error("Invalid run source");
+      }
+      restored.source ??= "parent";
+      if (
+        restored.result &&
+        (typeof restored.result.text !== "string" ||
+          Buffer.byteLength(restored.result.text, "utf8") > MAX_AUTHORITATIVE_COMPLETION_BYTES)
+      )
+        throw new Error("Invalid run result");
+      if (restored.result?.report !== undefined && !isSubagentReport(restored.result.report))
+        throw new Error("Invalid run report");
+      if ((restored.state === "completed" || restored.state === "blocked") && !restored.result?.report) {
+        throw new Error("The saved run has no valid completion report");
+      }
+      if (restored.state === "completed" && restored.result?.report?.outcome !== "completed") {
+        throw new Error("The saved run outcome does not match its report");
+      }
+      if (restored.state === "cancelled" || restored.state === "interrupted") delete restored.result;
+      if (
+        restored.messages !== undefined &&
+        (!Array.isArray(restored.messages) ||
+          restored.messages.some(
+            (message) =>
+              !isRecord(message) ||
+              typeof message.id !== "string" ||
+              message.runId !== restored.id ||
+              typeof message.text !== "string" ||
+              !["queued", "delivered", "undelivered"].includes(String(message.status)),
+          ))
+      )
+        throw new Error("Invalid run messages");
+      restored.resultRef = { kind: "subagent-run", path: path.join(directory, path.basename(reference.path)) };
+      return restored;
+    } catch (error) {
+      const now = Date.now();
+      return {
+        id: reference.id,
+        childId: reference.childId,
+        state: "failed",
+        createdAt: now,
+        updatedAt: now,
+        error: `Could not restore subagent run: ${errorMessage(error)}`,
+      };
     }
   }
 
   async open(ctx: ExtensionContext, target: string, initialPrompt = ""): Promise<OpenPersistentSubagentResult> {
+    this.ensureOwner(ctx);
     const record = this.resolve(target);
-    const retainedResult = this.hasRetainedCursorResult(record);
-    if (!retainedResult) this.assertAvailable(record);
+    this.assertAvailable(record);
     const controller = this.ensureController(ctx, record);
-    if (record.stored.runtime === "cursor-cloud") controller.beginCursorPanelReconnect();
-    const beforeStart =
-      record.stored.runtime === "cursor-cloud"
-        ? async () => {
-            // An archived result is already terminal authority. Reconciliation can
-            // only replace its delivery state, so open it directly as read-only.
-            if (!(this.hasRetainedCursorResult(record) && record.stored.localLifecycle === "stopped")) {
-              await this.reconcileForAction(record);
-            }
-            if (!this.hasRetainedCursorResult(record)) this.assertAvailable(record);
-          }
-        : undefined;
     const persona = record.stored.persona ? ` · ${record.stored.persona.name}` : "";
+    const epoch = this.epoch;
     const result = await runSubagentDialog(
       ctx,
       controller,
       `Subagent · ${record.stored.name}${persona}`,
       initialPrompt,
-      beforeStart,
+      undefined,
+      async (text, mode) => {
+        if (this.epoch !== epoch || this.records.get(record.stored.id) !== record || record.controller !== controller) {
+          controller.setTransientStatus("This subagent panel is no longer active. Open the child again.", "warning");
+          return false;
+        }
+        try {
+          this.assertAvailable(record);
+          if (record.operation) {
+            if (record.operation.cancelled || record.operation.settling || !controller.state.busy) {
+              controller.setTransientStatus("Wait for the subagent prompt to start or settle, then retry.", "warning");
+              return false;
+            }
+            // Pi keeps active steering and queued follow-ups in the same run.
+            return await controller.submit(text, mode ?? "steer", "human");
+          }
+          this.startPrompt(ctx, record.stored.id, text, { source: "human" });
+          return true;
+        } catch (error) {
+          controller.setTransientStatus(errorMessage(error), "error");
+          return false;
+        }
+      },
     );
-    record.stored.lastActiveAt = Date.now();
-    this.captureRuntimeState(record);
-    if (result?.action !== "return") {
+    if (this.epoch === epoch && this.records.get(record.stored.id) === record) {
+      record.stored.lastActiveAt = Date.now();
+      this.captureRuntimeState(record);
       this.persist();
-      return result;
     }
-    const pending =
-      record.stored.runtime === "cursor-cloud" && record.stored.pendingResult.state === "available"
-        ? { id: record.stored.pendingResult.runId, runtime: "cursor-cloud" as const, parentOwned: true }
-        : undefined;
-    if (pending) controller.prepareCursorPanelDelivery(pending);
-    const delivery = this.cursorResultDelivery(record, controller);
-    this.persist();
-    return { ...result, summary: this.summary(record), ...(delivery ? { delivery } : {}) };
+    return result?.action === "return" ? { ...result, summary: this.summary(record) } : result;
   }
 
   async setLifetime(target: string, lifetime: SubagentLifetime): Promise<PersistentSubagentSummary> {
     const record = this.resolve(target);
-    const update = async () => {
-      this.assertAvailable(record);
-      const previous = record.stored.lifetime;
-      record.stored.lifetime = lifetime;
-      record.stored.lastActiveAt = Date.now();
-
-      // Pi lifetime guidance is part of its process prompt. Cursor keeps its
-      // observer through delivery so the run-scoped acknowledgement stays valid.
-      if (previous !== lifetime && record.controller && record.stored.runtime === "pi") {
-        record.unsubscribe?.();
-        record.unsubscribe = undefined;
-        this.captureRuntimeState(record);
+    this.assertAvailable(record);
+    if (!LIFETIMES.has(lifetime)) throw new Error("Invalid subagent lifetime");
+    if (record.operation || record.controller?.state.busy)
+      throw new Error("Wait for the active subagent run to settle");
+    const previous = record.stored.lifetime;
+    record.stored.lifetime = lifetime;
+    record.stored.lastActiveAt = Date.now();
+    if (previous !== lifetime && record.controller) {
+      record.stored.localLifecycle = "unavailable";
+      record.unsubscribe?.();
+      this.captureRuntimeState(record);
+      try {
         await record.controller.stop();
+      } finally {
         this.captureRuntimeState(record);
         record.controller = undefined;
-        record.observedSettlementRevision = undefined;
+        record.unsubscribe = undefined;
+        if (this.summary(record).status !== "stopped") record.stored.localLifecycle = "available";
       }
-
-      this.persist();
-      return this.summary(record);
-    };
-    return record.stored.runtime === "cursor-cloud" ? this.serializeRecord(record, update) : update();
+    }
+    if (this.records.get(record.stored.id) === record) this.persist();
+    return this.summary(record);
   }
 
   async stop(target: string): Promise<PersistentSubagentSummary> {
     const record = this.resolve(target);
-    if (record.stored.runtime === "cursor-cloud") return this.stopCursor(record);
+    record.stored.localLifecycle = "unavailable";
+    if (record.operation) await this.cancel(record.operation.id);
     record.unsubscribe?.();
     record.unsubscribe = undefined;
     if (record.controller) {
@@ -1571,754 +1500,267 @@ export class PersistentSubagentRegistry {
       this.captureRuntimeState(record);
       record.controller = undefined;
     }
+    record.runSlotHeld = false;
     record.promptAttributions = undefined;
     record.stored.activeBlocker = undefined;
     record.stored.localLifecycle = "stopped";
     record.stored.lastActiveAt = Date.now();
     const summary = this.summary(record);
-    this.pruneStoppedRecords();
-    this.persist();
+    if (this.records.get(record.stored.id) === record) {
+      this.pruneStoppedRecords();
+      this.persist();
+    }
     return summary;
   }
 
   summaryFor(target: string): PersistentSubagentSummary {
     return this.summary(this.resolve(target));
   }
-
   runtimeMetadataFor(target: string): SubagentRuntimeMetadata {
     return this.runtimeMetadata(this.resolve(target));
   }
-
-  /** Settle a persisted ToolResult receipt after turn_end or session restore. */
-  async processCursorDeliveryReceipt(receiptValue: unknown): Promise<void> {
-    const receipt = parseCursorDeliveryReceipt(receiptValue);
-    if (!receipt) return;
-    const record = this.records.get(receipt.subagentId);
-    if (!record || record.stored.runtime !== "cursor-cloud") return;
-    let delivered = false;
-    try {
-      await this.serializeRecord(record, async () => {
-        const stored = record.stored;
-        if (stored.runtime !== "cursor-cloud" || stored.currentRunId !== receipt.runId) return;
-        const stopped = stored.localLifecycle === "stopped";
-        if (stored.pendingResult.state === "available" && stored.pendingResult.runId === receipt.runId) {
-          if (!stopped) {
-            const run = { id: receipt.runId, runtime: "cursor-cloud" as const, parentOwned: true };
-            await record.controller?.markCursorRunCompletionDelivered(run);
-          }
-          if (
-            record.stored.runtime === "cursor-cloud" &&
-            record.stored.pendingResult.state === "available" &&
-            record.stored.pendingResult.runId === receipt.runId
-          ) {
-            record.stored.pendingResult = { state: "none" };
-          }
-          if (stopped) this.pruneStoppedRecords();
-          this.persist();
-          delivered = true;
-          return;
-        }
-        if (stopped) return;
-        delivered = stored.pendingResult.state === "none";
-      });
-    } catch {
-      // Keep the durable result and receipt for a later turn_end or restore.
-      return;
-    }
-    if (!delivered || receipt.archiveAfterDelivery !== true) return;
-    const current = record.stored;
-    if (
-      current.runtime !== "cursor-cloud" ||
-      current.localLifecycle === "stopped" ||
-      current.currentRunId !== receipt.runId ||
-      current.pendingResult.state !== "none"
-    )
-      return;
-    // stopCursor persists stopping and archive operations before remote cleanup.
-    await this.stopCursor(record).catch(() => undefined);
-  }
-
   async status(target: string): Promise<PersistentSubagentSummary> {
-    const record = this.resolve(target);
-    await this.reconcileForAction(record);
-    return this.summary(record);
-  }
-
-  /**
-   * Serialize a Cursor operation and persist a durable update before its next
-   * remote side effect. The Cursor backend uses this seam in a later package.
-   */
-  async runCursorOperation<T>(
-    target: string,
-    operation: (stored: Readonly<StoredCursorSubagent>, persist: (next: StoredCursorSubagent) => void) => Promise<T>,
-  ): Promise<T> {
-    if (this.shuttingDown) throw new Error("Persistent subagent registry is shutting down");
-    const record = this.resolve(target);
-    if (record.stored.runtime !== "cursor-cloud") {
-      throw new Error(`Subagent ${record.stored.name} does not use Cursor Cloud`);
-    }
-    return this.serializeRecord(record, async () => {
-      this.assertAvailable(record);
-      return operation(cloneStoredSubagent(record.stored) as StoredCursorSubagent, (next) => {
-        const parsed = parseStoredSubagent(next);
-        if (!parsed || parsed.runtime !== "cursor-cloud" || parsed.id !== record.stored.id) {
-          throw new Error("Invalid Cursor subagent persistence update");
-        }
-        record.stored = parsed;
-        this.persistDurable(true);
-      });
-    });
+    return this.summaryFor(target);
   }
 
   async shutdown(): Promise<void> {
+    const epoch = this.epoch;
     this.shuttingDown = true;
-    const disposals: Promise<void>[] = [];
-    for (const record of this.records.values()) {
-      record.unsubscribe?.();
-      record.unsubscribe = undefined;
-      if (record.stored.runtime === "pi" && record.controller) {
-        disposals.push(record.controller.stop());
-        continue;
-      }
-      if (record.stored.runtime === "cursor-cloud") {
-        disposals.push(
-          this.serializeRecord(record, async () => {
-            // Wait for a short send-acceptance section, then invalidate any
-            // stale backend before disposal. Do not wait for remote runs.
-            record.cursorLease = (record.cursorLease ?? 0) + 1;
-            if (record.controller) {
-              const controller = record.controller;
-              record.controller = undefined;
-              record.observedSettlementRevision = undefined;
-              await controller.stop();
-            }
-            await this.cursorLifecycle.disposeObservers?.(cloneStoredSubagent(record.stored) as StoredCursorSubagent);
-          }),
-        );
-      }
-    }
-    await Promise.allSettled(disposals);
-    this.records.clear();
-  }
-
-  private hasRetainedCursorResult(record: RuntimePersistentSubagent): boolean {
-    return record.stored.runtime === "cursor-cloud" && record.stored.pendingResult.state === "available";
-  }
-
-  private usesConcurrentSlot(record: RuntimePersistentSubagent): boolean {
-    if (record.runSlotHeld) return true;
-    const { stored } = record;
-    if (stored.localLifecycle === "stopped" || stored.runtime !== "cursor-cloud") return false;
-    return (
-      stored.remoteLifecycle === "running" ||
-      stored.remoteLifecycle === "stopping" ||
-      stored.remoteLifecycle === "remote-state-unknown" ||
-      stored.pendingOperations.some((operation) => operation.kind === "start-run" || operation.kind === "follow-up")
+    await Promise.allSettled(
+      [...this.records.values()].map(async (record) => {
+        if (record.operation) await this.cancel(record.operation.id);
+        record.unsubscribe?.();
+        record.unsubscribe = undefined;
+        await record.controller?.stop();
+        this.captureRuntimeState(record);
+        record.controller = undefined;
+        record.runSlotHeld = false;
+      }),
     );
-  }
-
-  private acquireConcurrentSlot(record: RuntimePersistentSubagent): void {
-    if (record.runSlotHeld) return;
-    const concurrentCount = [...this.records.values()].filter((candidate) => this.usesConcurrentSlot(candidate)).length;
-    if (concurrentCount >= MAX_CONCURRENT_SUBAGENTS) {
-      throw new Error(
-        `Concurrent subagent limit reached (${MAX_CONCURRENT_SUBAGENTS}). Wait for a running subagent to settle, then retry`,
-      );
-    }
-    record.runSlotHeld = true;
-  }
-
-  private releaseConcurrentSlot(record: RuntimePersistentSubagent): void {
-    record.runSlotHeld = false;
+    if (this.epoch !== epoch) return;
+    this.persistDurable(true);
+    this.epoch++;
   }
 
   private assertAvailable(record: RuntimePersistentSubagent): void {
-    const { stored } = record;
-    if (stored.localLifecycle === "stopped") {
-      throw new Error(`Subagent ${stored.name} has been stopped`);
-    }
-    if (stored.localLifecycle === "unavailable") {
-      const state = stored.runtime === "cursor-cloud" ? stored.remoteLifecycle : "stopping";
-      throw new Error(`Subagent ${stored.name} is not available while remote state is ${state}`);
-    }
-  }
-
-  private serializeRecord<T>(record: RuntimePersistentSubagent, operation: () => Promise<T>): Promise<T> {
-    const previous = record.operationTail ?? Promise.resolve();
-    const current = previous.catch(() => undefined).then(operation);
-    record.operationTail = current.then(
-      () => undefined,
-      () => undefined,
-    );
-    return current;
-  }
-
-  private needsReconciliation(stored: StoredCursorSubagent): boolean {
-    return (
-      stored.localLifecycle !== "stopped" &&
-      (stored.remoteCreated ||
-        stored.remoteLifecycle !== "local" ||
-        stored.pendingOperations.some((operation) => operation.kind !== "create-agent"))
-    );
-  }
-
-  private async reconcileForAction(record: RuntimePersistentSubagent): Promise<void> {
-    if (record.stored.runtime !== "cursor-cloud" || !this.needsReconciliation(record.stored)) return;
-    await this.serializeRecord(record, async () => this.reconcileCursorNow(record));
-  }
-
-  private async reconcileCursorNow(record: RuntimePersistentSubagent): Promise<boolean> {
-    const stored = record.stored;
-    if (stored.runtime !== "cursor-cloud" || !this.needsReconciliation(stored)) return false;
-    if (!this.cursorLifecycle.reconcile) {
-      throw new Error("Cursor Cloud subagent reconciliation is not available until the Cursor backend is configured");
-    }
-    const reconciliation = await this.cursorLifecycle.reconcile(cloneStoredSubagent(stored) as StoredCursorSubagent);
-    if (!reconciliation) return false;
-    this.applyCursorReconciliation(record, stored, reconciliation);
-    this.persistDurable(this.shuttingDown);
-    return true;
-  }
-
-  private applyCursorReconciliation(
-    record: RuntimePersistentSubagent,
-    stored: StoredCursorSubagent,
-    reconciliation: CursorSubagentReconciliation,
-  ): void {
-    const clearsInitialSend =
-      reconciliation.clearPendingSend && stored.pendingOperations.some((operation) => operation.kind === "start-run");
-    stored.remoteLifecycle = reconciliation.remoteLifecycle;
-    if (reconciliation.clearPendingSend) {
-      // A lifecycle port can clear only after authoritative absence. Initial
-      // lazy IDs can also be absent from Agent.get before remote creation.
-      stored.pendingOperations = stored.pendingOperations.filter(
-        (operation) => operation.kind !== "start-run" && operation.kind !== "follow-up",
-      );
-      if (clearsInitialSend) {
-        stored.remoteCreated = false;
-        delete stored.currentRunId;
-        delete stored.currentRequestId;
-      }
-    } else if (
-      (stored.remoteLifecycle === "running" || stored.remoteLifecycle === "idle") &&
-      reconciliation.currentRunId !== undefined
-    ) {
-      // A uniquely reconciled run proves send acceptance. Its persisted
-      // idempotency key is no longer pending, but remains in old entries.
-      stored.pendingOperations = stored.pendingOperations.filter(
-        (operation) => operation.kind !== "start-run" && operation.kind !== "follow-up",
-      );
-    }
-    if (stored.remoteLifecycle !== "local" && stored.remoteLifecycle !== "remote-state-unknown") {
-      stored.remoteCreated = true;
-    }
-    if (reconciliation.pendingResult) {
-      const pendingResult = parseCursorPendingResult(reconciliation.pendingResult);
-      if (!pendingResult) throw new Error("Invalid Cursor pending result from reconciliation");
-      stored.pendingResult = {
-        ...pendingResult,
-        ...(pendingResult.state === "available" &&
-        stored.pendingResult.state !== "none" &&
-        stored.pendingResult.runId === pendingResult.runId &&
-        stored.pendingResult.archiveAfterDelivery === true
-          ? { archiveAfterDelivery: true }
-          : {}),
-      };
-    }
-    if (reconciliation.currentRunId !== undefined) {
-      if (!isCursorCloudRunId(reconciliation.currentRunId))
-        throw new Error("Invalid Cursor run identity from reconciliation");
-      stored.currentRunId = reconciliation.currentRunId;
-    }
-    if (reconciliation.currentRequestId !== undefined) {
-      if (!isSafeCursorValue(reconciliation.currentRequestId))
-        throw new Error("Invalid Cursor request identity from reconciliation");
-      stored.currentRequestId = reconciliation.currentRequestId;
-    }
-    if (stored.pendingResult.state !== "none" && stored.pendingResult.runId !== stored.currentRunId) {
-      throw new Error("Cursor pending result does not match the saved run identity");
-    }
-    if (record.cursorOneShotRecovery && stored.pendingResult.state === "available") {
-      // A restored one-shot completed while Pi was absent. Keep its result as a
-      // task until a parent or panel retrieves it, then apply normal archival.
-      stored.lifetime = "task";
-      stored.pendingResult = { ...stored.pendingResult, archiveAfterDelivery: true };
-      record.cursorOneShotRecovery = false;
-    }
-    switch (stored.remoteLifecycle) {
-      case "archived":
-        stored.localLifecycle = "stopped";
-        stored.activeBlocker = undefined;
-        stored.pendingOperations = [];
-        return;
-      case "stopping":
-        stored.localLifecycle = "unavailable";
-        if (!stored.pendingOperations.some((operation) => operation.kind === "cancel-run")) {
-          stored.pendingOperations = [{ kind: "cancel-run", idempotencyKey: randomUUID(), createdAt: Date.now() }];
-        }
-        return;
-      case "archive-started":
-      case "archive-pending":
-        stored.localLifecycle = "unavailable";
-        if (!stored.pendingOperations.some((operation) => operation.kind === "archive")) {
-          stored.pendingOperations = [{ kind: "archive", idempotencyKey: randomUUID(), createdAt: Date.now() }];
-        }
-        return;
-      case "remote-state-unknown":
-        stored.localLifecycle = "unavailable";
-        return;
-      case "local":
-        if (stored.remoteCreated) {
-          stored.remoteLifecycle = "remote-state-unknown";
-          stored.localLifecycle = "unavailable";
-          return;
-        }
-        stored.localLifecycle = "available";
-        return;
-      case "idle":
-        stored.localLifecycle = "available";
-        return;
-      case "running":
-        if (!stored.currentRunId) {
-          stored.remoteLifecycle = "remote-state-unknown";
-          stored.localLifecycle = "unavailable";
-          return;
-        }
-        stored.localLifecycle = "available";
-        return;
-    }
-  }
-
-  private async stopCursor(record: RuntimePersistentSubagent): Promise<PersistentSubagentSummary> {
     if (this.shuttingDown) throw new Error("Persistent subagent registry is shutting down");
-    return this.serializeRecord(record, async () => {
-      const pending = record.stored.runtime === "cursor-cloud" ? record.stored.pendingResult : undefined;
-      if (pending?.state === "available") {
-        throw new Error("Cursor Cloud has an undelivered result. Return or receive it before stopping the subagent");
-      }
-      // This starts after any send acceptance persisted run/request identity.
-      // Older observers cannot overwrite the stopping lifecycle afterwards.
-      record.cursorLease = (record.cursorLease ?? 0) + 1;
-      record.unsubscribe?.();
-      record.unsubscribe = undefined;
-      if (record.controller) {
-        await record.controller.stop();
-        record.controller = undefined;
-        record.observedSettlementRevision = undefined;
-      }
-      const initial = record.stored;
-      if (initial.runtime !== "cursor-cloud") throw new Error("Cursor subagent state changed during stop");
-      if (this.isLocalOnlyCursor(initial)) return this.stopLocalOnlyCursor(record, initial);
-      const reconciled = await this.reconcileCursorNow(record);
-      const stored = record.stored;
-      if (stored.runtime !== "cursor-cloud") throw new Error("Cursor subagent state changed during stop");
-      if (stored.pendingResult.state === "available") {
-        throw new Error("Cursor Cloud has an undelivered result. Return or receive it before stopping the subagent");
-      }
-      if (stored.localLifecycle === "stopped") return this.summary(record);
-      if (reconciled && !stored.remoteCreated && stored.remoteLifecycle === "local") {
-        return this.stopLocalOnlyCursor(record, stored);
-      }
-      if (
-        !stored.remoteCreated &&
-        (stored.remoteLifecycle === "local" || stored.remoteLifecycle === "remote-state-unknown")
-      ) {
-        stored.remoteLifecycle = "remote-state-unknown";
-        stored.localLifecycle = "unavailable";
-        stored.activeBlocker = undefined;
-        stored.lastActiveAt = Date.now();
-        const summary = this.summary(record);
-        this.persistDurable(true);
-        return summary;
-      }
-      if (!this.cursorLifecycle.stop) {
-        throw new Error("Cursor Cloud subagent stop is not available until the Cursor backend is configured");
-      }
-
-      let archiveStarted = stored.remoteLifecycle === "archive-started" || stored.remoteLifecycle === "archive-pending";
-      const persistArchiveStarted = () => {
-        const archive = stored.pendingOperations.find((operation) => operation.kind === "archive") ?? {
-          kind: "archive" as const,
-          idempotencyKey: randomUUID(),
-          createdAt: Date.now(),
-        };
-        stored.pendingOperations = [archive];
-        stored.remoteLifecycle = "archive-started";
-        stored.localLifecycle = "unavailable";
-        stored.activeBlocker = undefined;
-        stored.lastActiveAt = Date.now();
-        archiveStarted = true;
-        this.persistDurable(true);
-      };
-
-      if (archiveStarted) {
-        persistArchiveStarted();
-      } else {
-        const cancellation = stored.pendingOperations.find((operation) => operation.kind === "cancel-run") ?? {
-          kind: "cancel-run" as const,
-          idempotencyKey: randomUUID(),
-          createdAt: Date.now(),
-        };
-        stored.pendingOperations = [cancellation];
-        stored.localLifecycle = "unavailable";
-        stored.remoteLifecycle = "stopping";
-        stored.activeBlocker = undefined;
-        stored.lastActiveAt = Date.now();
-        this.persistDurable(true);
-      }
-
-      let outcome: CursorSubagentStopOutcome;
-      try {
-        outcome = await this.cursorLifecycle.stop(cloneStoredSubagent(stored) as StoredCursorSubagent, {
-          persistArchiveStarted,
-        });
-      } catch (error) {
-        stored.remoteLifecycle = archiveStarted ? "archive-pending" : "remote-state-unknown";
-        stored.localLifecycle = "unavailable";
-        this.persistDurable(true);
-        throw error;
-      }
-      stored.lastActiveAt = Date.now();
-      switch (outcome.state) {
-        case "stopped":
-          stored.pendingOperations = [];
-          stored.remoteLifecycle = "archived";
-          stored.localLifecycle = "stopped";
-          stored.activeBlocker = undefined;
-          this.pruneStoppedRecords();
-          break;
-        case "archive-pending":
-          if (!archiveStarted) persistArchiveStarted();
-          stored.remoteLifecycle = "archive-pending";
-          stored.localLifecycle = "unavailable";
-          break;
-        case "remote-state-unknown":
-          stored.remoteLifecycle = archiveStarted ? "archive-pending" : "remote-state-unknown";
-          stored.localLifecycle = "unavailable";
-          break;
-      }
-      const summary = this.summary(record);
-      this.persistDurable(true);
-      return summary;
-    });
+    if (record.stored.localLifecycle !== "available")
+      throw new Error(`Subagent ${record.stored.name} has been stopped or is stopping`);
   }
 
-  private isLocalOnlyCursor(stored: StoredCursorSubagent): boolean {
-    return (
-      !stored.remoteCreated &&
-      stored.remoteLifecycle === "local" &&
-      !stored.currentRunId &&
-      !stored.currentRequestId &&
-      stored.pendingResult.state === "none" &&
-      stored.pendingOperations.every((operation) => operation.kind === "create-agent")
-    );
-  }
-
-  private stopLocalOnlyCursor(
-    record: RuntimePersistentSubagent,
-    stored: StoredCursorSubagent,
-  ): PersistentSubagentSummary {
-    delete stored.agentId;
-    delete stored.currentRunId;
-    delete stored.currentRequestId;
-    stored.pendingOperations = [];
-    stored.localLifecycle = "stopped";
-    stored.activeBlocker = undefined;
-    stored.lastActiveAt = Date.now();
-    this.pruneStoppedRecords();
-    const summary = this.summary(record);
-    this.persistDurable(true);
-    return summary;
-  }
-
-  private cursorBackendConfiguration(
-    ctx: ExtensionContext,
-    record: RuntimePersistentSubagent,
-  ): CursorCloudBackendConfiguration {
-    if (record.stored.runtime !== "cursor-cloud") throw new Error("Cursor backend configuration requires Cursor state");
-    const initialStored = cloneStoredSubagent(record.stored) as StoredCursorSubagent;
-    const lease = (record.cursorLease ?? 0) + 1;
-    record.cursorLease = lease;
-    return {
-      stored: initialStored,
-      // A connected backend reads this after status reconciliation. It never
-      // obtains a mutable registry reference or overwrites newer state.
-      readStored: () => cloneStoredSubagent(record.stored) as StoredCursorSubagent,
-      // Shutdown rejects new work but lets an already accepted send persist
-      // its run identity before the shutdown operation obtains this record.
-      isCurrent: () => record.cursorLease === lease,
-      runExclusive: async <T>(operation: () => Promise<T>): Promise<T> =>
-        this.serializeRecord(record, async () => {
-          const retainedResult =
-            record.stored.runtime === "cursor-cloud" && record.stored.pendingResult.state === "available";
-          if (
-            this.shuttingDown ||
-            record.cursorLease !== lease ||
-            (record.stored.localLifecycle !== "available" && !retainedResult)
-          ) {
-            throw new Error("Cursor Cloud observer is no longer available for send acceptance");
-          }
-          return operation();
-        }),
-      persist: (next) => {
-        // A detached or stopped controller can finish late. It must not
-        // replace registry state that a newer observer or stop owns.
-        if (record.cursorLease !== lease) return;
-        const parsed = parseStoredSubagent(next);
-        if (!parsed || parsed.runtime !== "cursor-cloud" || parsed.id !== record.stored.id) {
-          throw new Error("Invalid Cursor subagent persistence update");
-        }
-        record.stored = parsed;
-        this.persistDurable(true);
-      },
-      buildInitialPrompt: async (request, signal) => {
-        const current = record.stored;
-        if (current.runtime !== "cursor-cloud")
-          throw new Error("Cursor subagent state changed during prompt preparation");
-        const forkHandoff =
-          current.mode === "fork"
-            ? await createCursorForkHandoffWithPiSummary({
-                context: {
-                  model: ctx.model,
-                  modelRegistry: ctx.modelRegistry,
-                  sessionManager: ctx.sessionManager,
-                },
-                signal: signal ?? new AbortController().signal,
-              })
-            : undefined;
-        return buildCursorCloudBootstrap({
-          mode: current.mode,
-          persona: current.persona,
-          purpose: current.purpose,
-          lifetime: current.lifetime,
-          request,
-          ...(forkHandoff ? { forkHandoff } : {}),
-        });
-      },
-    };
+  private acquireConcurrentSlot(record: RuntimePersistentSubagent): void {
+    if (record.runSlotHeld || record.operation) return;
+    const count = [...this.records.values()].filter(
+      (candidate) => candidate.runSlotHeld || candidate.operation || candidate.controller?.state.busy,
+    ).length;
+    if (count >= MAX_CONCURRENT_SUBAGENTS)
+      throw new Error(
+        `Concurrent subagent limit reached (${MAX_CONCURRENT_SUBAGENTS}). Wait for a running subagent to settle, then retry`,
+      );
+    record.runSlotHeld = true;
   }
 
   private ensureController(ctx: ExtensionContext, record: RuntimePersistentSubagent): SubagentSessionController {
+    if (this.shuttingDown) throw new Error("Persistent subagent registry is shutting down");
     if (record.controller) {
-      const state = record.controller.state;
-      if (state.connected || state.lifecycle === "starting") return record.controller;
+      if (record.controller.state.connected || record.controller.state.lifecycle === "starting")
+        return record.controller;
       record.unsubscribe?.();
       record.unsubscribe = undefined;
       record.controller = undefined;
     }
     const stored = record.stored;
-    const isPi = stored.runtime === "pi";
-    const sessionFile =
-      isPi && stored.sessionFile && fs.existsSync(stored.sessionFile) ? stored.sessionFile : undefined;
-    const clearMissingSessionFile = isPi && stored.sessionFile !== undefined && sessionFile === undefined;
-    if (isPi && !sessionFile && stored.mode === "fork") {
+    const sessionFile = stored.sessionFile && fs.existsSync(stored.sessionFile) ? stored.sessionFile : undefined;
+    if (!sessionFile && stored.mode === "fork") {
       if (!stored.parentSessionFile)
         throw new ForkSourceValidationError("unavailable", "the saved fork has no source session file");
       validateForkSourceFile(stored.parentSessionFile);
     }
-    const args = isPi
-      ? buildSubagentProcessArgs({
-          mode: sessionFile ? "fresh" : stored.mode,
-          parentSessionFile: sessionFile ? undefined : stored.parentSessionFile,
-          sessionFile,
-          sessionDir: stored.sessionDir,
-          sessionName: stored.name,
-          purpose: stored.purpose,
-          lifetime: stored.lifetime,
-          persona: stored.persona,
-          model: stored.model,
-          thinking: stored.thinking,
-          scopedModels: stored.scopedModels,
-          skills: stored.selectedSkillPaths,
-        })
-      : [];
-    const piLaunch =
-      isPi && this.piLaunchPolicy
-        ? validatePiLaunchPolicyResult(
-            this.piLaunchPolicy(
-              Object.freeze({
-                args: Object.freeze([...args]),
-                cwd: stored.cwd,
-                env: Object.freeze({ ...process.env }),
-              }),
-              ctx,
-              deepFreeze(cloneStoredSubagent(stored) as StoredPiSubagent),
-            ),
-          )
-        : undefined;
-    if (clearMissingSessionFile && stored.runtime === "pi") stored.sessionFile = undefined;
-    const promptAttributions = isPi ? (record.promptAttributions ?? this.readPromptAttributions(stored)) : [];
-    if (isPi) record.promptAttributions = promptAttributions;
-    const controller = new SubagentSessionController(
+    const args = buildSubagentProcessArgs({
+      mode: sessionFile ? "fresh" : stored.mode,
+      parentSessionFile: sessionFile ? undefined : stored.parentSessionFile,
+      sessionFile,
+      sessionDir: stored.sessionDir,
+      sessionName: stored.name,
+      purpose: stored.purpose,
+      lifetime: stored.lifetime,
+      persona: stored.persona,
+      model: stored.model,
+      thinking: stored.thinking,
+      scopedModels: stored.scopedModels,
+      skills: stored.selectedSkillPaths,
+    });
+    const launch = this.piLaunchPolicy
+      ? validatePiLaunchPolicyResult(
+          this.piLaunchPolicy(
+            Object.freeze({
+              args: Object.freeze([...args]),
+              cwd: stored.cwd,
+              env: Object.freeze({ ...process.env }),
+            }),
+            ctx,
+            deepFreeze(cloneStoredSubagent(stored)),
+          ),
+        )
+      : undefined;
+    if (stored.sessionFile && !sessionFile) stored.sessionFile = undefined;
+    const attributions = record.promptAttributions ?? this.readPromptAttributions(stored);
+    record.promptAttributions = attributions;
+    const lastRun = stored.lastRunId ? this.runs.get(stored.lastRunId) : undefined;
+    const epoch = this.epoch;
+    const current = (): boolean =>
+      this.epoch === epoch && this.records.get(stored.id) === record && record.controller === controller;
+    const controller: SubagentSessionController = new SubagentSessionController(
       ctx,
       {
-        args: [...(piLaunch?.args ?? args)],
-        cwd: piLaunch?.cwd ?? stored.cwd,
-        ...(piLaunch
-          ? {
-              env: piLaunch.env,
-              ...(piLaunch.invocation ? { invocation: piLaunch.invocation } : {}),
-            }
-          : {}),
+        args: [...(launch?.args ?? args)],
+        cwd: launch?.cwd ?? stored.cwd,
+        ...(launch ? { env: launch.env, ...(launch.invocation ? { invocation: launch.invocation } : {}) } : {}),
         mode: stored.mode,
         persona: stored.persona,
         initialPrompt: "",
-        scopedModels: isPi ? stored.scopedModels : [],
-        promptAttributions,
-        runSlot: {
-          acquire: () => this.acquireConcurrentSlot(record),
-          release: () => this.releaseConcurrentSlot(record),
+        scopedModels: stored.scopedModels,
+        promptAttributions: attributions,
+        canReturnResult: () => {
+          const latest = stored.lastRunId ? this.runs.get(stored.lastRunId) : undefined;
+          return (
+            current() &&
+            stored.localLifecycle === "available" &&
+            !record.operation &&
+            (!latest || latest.state === "completed")
+          );
         },
-        ...(isPi
-          ? {
-              onPromptAccepted: (attribution: SubagentPromptAttribution) => {
-                promptAttributions.push({ ...attribution });
-                this.writePromptAttributions(stored, promptAttributions);
-              },
-              onPromptDelivered: (fingerprint: string) => {
-                if (!record.contextPromptFingerprints?.delete(fingerprint)) return;
-                stored.parentContextProvided = true;
-                this.persist();
-              },
-            }
-          : { cursor: this.cursorBackendConfiguration(ctx, record) }),
+        ...(lastRun
+          ? { restoredReturnText: lastRun.state === "completed" ? (lastRun.result?.text ?? null) : null }
+          : {}),
+        runSlot: {
+          acquire: () => {
+            if (current()) this.acquireConcurrentSlot(record);
+          },
+          release: () => {
+            if (current()) record.runSlotHeld = false;
+          },
+        },
+        onPromptAccepted: (attribution) => {
+          if (!current() || record.operation?.cancelled) return;
+          attributions.push({ ...attribution });
+          const directory = this.artifactDirectory(undefined, true);
+          const target = path.join(directory, `${stored.id}-attributions-${randomUUID()}.json`);
+          if (path.dirname(target) !== directory) throw new Error("Unsafe subagent attribution identity");
+          fs.writeFileSync(target, JSON.stringify({ version: PROMPT_ATTRIBUTION_VERSION, entries: attributions }), {
+            mode: 0o600,
+            flag: "wx",
+          });
+          stored.promptAttributionsRef = target;
+          this.persist();
+          const operation = record.operation;
+          const run = operation ? this.runs.get(operation.id) : undefined;
+          if (operation) operation.dispatchAccepted = true;
+          if (run && !terminalRun(run) && !operation?.cancelled) {
+            void Promise.resolve().then(async () => {
+              for (const message of run.messages ?? []) {
+                if (!current() || record.operation !== operation || operation?.cancelled || !controller.state.busy)
+                  break;
+                await this.dispatchMessage(record, run, message, epoch);
+              }
+            });
+          }
+        },
+        onPromptDelivered: (fingerprint) => {
+          if (!current()) return;
+          if (record.contextPromptFingerprints?.delete(fingerprint)) stored.parentContextProvided = true;
+          const operation = record.operation;
+          const run = operation ? this.runs.get(operation.id) : undefined;
+          const message = run?.messages?.find(
+            (item) =>
+              item.status === "queued" &&
+              this.dispatchedMessages.has(item.id) &&
+              promptFingerprint(item.text) === fingerprint,
+          );
+          if (run && message && !operation?.cancelled && !terminalRun(run)) {
+            message.status = "delivered";
+            message.updatedAt = Date.now();
+            this.saveRunOrFail(run);
+          } else this.persist();
+        },
       },
       this.backendFactory,
     );
     record.controller = controller;
     record.observedSettlementRevision = controller.settlementRevision;
     record.unsubscribe = controller.subscribe(() => {
+      if (!current()) return;
       let changed = this.captureRuntimeState(record);
       if (controller.settlementRevision > (record.observedSettlementRevision ?? 0)) {
         record.observedSettlementRevision = controller.settlementRevision;
         const response = controller.latestSettledAssistantText;
-        if (response !== undefined) {
-          this.updateBlocker(record, response);
+        if (response !== undefined && !record.operation?.cancelled) {
+          stored.activeBlocker = parseSubagentBlockerResponse(response);
           changed = true;
         }
       }
-      if (changed) this.persist();
+      if (changed) {
+        try {
+          this.persist();
+        } catch {
+          /* The run settlement retries the write and records a persistence failure. */
+        }
+      }
     });
     return controller;
   }
 
-  private processSettledBlocker(
-    record: RuntimePersistentSubagent,
-    controller: SubagentSessionController,
-    response: string,
-  ): void {
-    const revision = controller.settlementRevision;
-    if (typeof revision === "number") record.observedSettlementRevision = revision;
-    this.updateBlocker(record, response);
-  }
+  private readonly dispatchedMessages = new Set<string>();
 
-  private updateBlocker(record: RuntimePersistentSubagent, response: string): void {
-    record.stored.activeBlocker = parseSubagentBlockerResponse(response);
-  }
-
-  /** Create an ephemeral token only for an authoritative exposed Cursor completion. */
-  private cursorResultDelivery(
-    record: RuntimePersistentSubagent,
-    controller: SubagentSessionController,
-  ): CursorResultDelivery | undefined {
-    const stored = record.stored;
-    if (stored.runtime !== "cursor-cloud" || stored.pendingResult.state !== "available") return undefined;
-    const exposed = controller.cursorDeliveryForOutcome();
-    if (!exposed || exposed.run.id !== stored.pendingResult.runId) return undefined;
-    const runId = stored.pendingResult.runId;
-    const archiveAfterDelivery = stored.pendingResult.archiveAfterDelivery === true || stored.lifetime === "one-shot";
-    return {
-      runId,
-      archiveAfterDelivery,
-      ...(exposed.completion ? { completion: exposed.completion } : {}),
-      acknowledge: async () => this.acknowledgeCursorResult(record.stored.id, controller, runId, archiveAfterDelivery),
-    };
-  }
-
-  /** Acknowledge one Cursor result after a parent response or editor handoff exists. */
-  private async acknowledgeCursorResult(
-    target: string,
-    controller: SubagentSessionController,
-    runId: string,
-    archiveAfterDelivery: boolean,
-  ): Promise<CursorResultDeliveryAcknowledgement> {
-    const record = this.resolve(target);
-    return this.serializeRecord(record, async () => {
-      const stored = record.stored;
-      if (
-        stored.runtime !== "cursor-cloud" ||
-        record.controller !== controller ||
-        stored.pendingResult.state !== "available" ||
-        stored.pendingResult.runId !== runId
-      ) {
-        return { runId, acknowledged: false, archiveAfterDelivery, summary: this.summary(record) };
-      }
-      const run = { id: runId, runtime: "cursor-cloud" as const, parentOwned: true };
-      await controller.markCursorRunCompletionDelivered(run);
-      // A stale observer or an explicit stop can replace state while delivery is in
-      // progress. Never clear a different result or cleanup state.
-      if (
-        record.stored.runtime === "cursor-cloud" &&
-        record.stored.pendingResult.state === "available" &&
-        record.stored.pendingResult.runId === runId
-      ) {
-        record.stored.pendingResult = { state: "none" };
-      }
-      this.persist();
-      return { runId, acknowledged: true, archiveAfterDelivery, summary: this.summary(record) };
-    });
-  }
-
-  private runtimeMetadata(record: RuntimePersistentSubagent): SubagentRuntimeMetadata {
-    const { stored } = record;
-    if (stored.runtime === "pi") {
-      let resultMetadata: ReturnType<NonNullable<SubagentPiLaunchPolicy["getResultMetadata"]>>;
-      try {
-        resultMetadata = this.piLaunchPolicy?.getResultMetadata?.(
-          deepFreeze(cloneStoredSubagent(stored) as StoredPiSubagent),
-        );
-      } catch {
-        resultMetadata = undefined;
-      }
-      return {
-        kind: "pi",
-        ...(stored.lastRunId ? { runId: stored.lastRunId } : {}),
-        ...(stored.sessionFile ? { resultRef: { kind: "pi-session" as const, path: stored.sessionFile } } : {}),
-        ...(resultMetadata?.liveUsage ? { liveUsage: resultMetadata.liveUsage } : {}),
-        ...(resultMetadata?.report ? { report: resultMetadata.report } : {}),
-      };
+  private artifactDirectory(child?: "runs", create = false): string {
+    if (!this.artifactRoot) throw new Error("Subagent storage has no parent identity");
+    const base = path.dirname(path.dirname(this.artifactRoot));
+    if (create) fs.mkdirSync(base, { recursive: true });
+    let directory = base;
+    for (const name of ["persistent-subagents", path.basename(this.artifactRoot), ...(child ? [child] : [])]) {
+      directory = path.join(directory, name);
+      if (create) fs.mkdirSync(directory, { recursive: true });
+      const stat = fs.lstatSync(directory);
+      if (stat.isSymbolicLink() || !stat.isDirectory()) throw new Error("Unsafe subagent storage directory");
     }
-    return {
-      kind: "cursor-cloud",
-      remote: {
-        ...(stored.agentId ? { agentId: stored.agentId } : {}),
-        ...(stored.currentRunId ? { runId: stored.currentRunId } : {}),
-        ...(stored.currentRequestId ? { requestId: stored.currentRequestId } : {}),
-        remoteCreated: stored.remoteCreated,
-        lifecycle: stored.remoteLifecycle,
-        pendingResult: stored.pendingResult.state,
-        ...(stored.currentModel ? { model: stored.currentModel.id } : {}),
-        repositories: stored.repositories.map((repository) => ({ ...repository })),
-      },
-    };
+    return directory;
+  }
+
+  private readArtifact(target: string, directory: string): unknown {
+    if (
+      !path.isAbsolute(target) ||
+      path.resolve(target) !== target ||
+      fs.realpathSync(path.dirname(target)) !== fs.realpathSync(directory)
+    )
+      throw new Error("Subagent artifact is outside the owning parent storage");
+    const descriptor = fs.openSync(
+      path.join(directory, path.basename(target)),
+      fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW,
+    );
+    try {
+      if (!fs.fstatSync(descriptor).isFile()) throw new Error("Subagent artifact is not a regular file");
+      return JSON.parse(fs.readFileSync(descriptor, "utf8"));
+    } finally {
+      fs.closeSync(descriptor);
+    }
+  }
+
+  private readPromptAttributions(stored: StoredPiSubagent): SubagentPromptAttribution[] {
+    try {
+      const directory = this.artifactDirectory();
+      const target = stored.promptAttributionsRef ?? path.join(directory, `${stored.id}-prompt-attributions.json`);
+      return parsePromptAttributions(this.readArtifact(target, directory));
+    } catch {
+      return [];
+    }
   }
 
   private captureRuntimeState(record: RuntimePersistentSubagent): boolean {
     const state = record.controller?.state;
-    if (!state || record.stored.runtime !== "pi") return false;
+    if (!state) return false;
     let changed = false;
     if (state.sessionFile && fs.existsSync(state.sessionFile) && state.sessionFile !== record.stored.sessionFile) {
       record.stored.sessionFile = state.sessionFile;
-      changed = true;
-    }
-    const runId = state.lastRun?.id ?? state.run?.id;
-    if (
-      typeof runId === "string" &&
-      runId.length <= 256 &&
-      !/[\u0000-\u001f\u007f-\u009f]/.test(runId) &&
-      runId !== record.stored.lastRunId
-    ) {
-      record.stored.lastRunId = runId;
       changed = true;
     }
     if (state.connected && state.model) {
@@ -2335,106 +1777,74 @@ export class PersistentSubagentRegistry {
     return changed;
   }
 
+  private runtimeMetadata(record: RuntimePersistentSubagent): SubagentRuntimeMetadata {
+    const stored = record.stored;
+    let metadata: ReturnType<NonNullable<SubagentPiLaunchPolicy["getResultMetadata"]>>;
+    try {
+      metadata = this.piLaunchPolicy?.getResultMetadata?.(deepFreeze(cloneStoredSubagent(stored)));
+    } catch {
+      metadata = undefined;
+    }
+    return {
+      kind: "pi",
+      ...(stored.lastRunId ? { runId: stored.lastRunId } : {}),
+      ...(stored.sessionFile ? { resultRef: { kind: "pi-session", path: stored.sessionFile } } : {}),
+      ...(metadata?.liveUsage ? { liveUsage: metadata.liveUsage } : {}),
+      ...(metadata?.report ? { report: metadata.report } : {}),
+    };
+  }
+
   private summary(record: RuntimePersistentSubagent): PersistentSubagentSummary {
-    const { stored } = record;
+    const stored = record.stored;
     const state = record.controller?.state;
-    let status: PersistentSubagentStatus;
-    if (stored.localLifecycle === "stopped") status = "stopped";
-    else if (stored.runtime === "cursor-cloud") {
-      switch (stored.remoteLifecycle) {
-        case "stopping":
-        case "archive-started":
-          status = "stopping";
-          break;
-        case "archive-pending":
-          status = "archive-pending";
-          break;
-        case "remote-state-unknown":
-          status = "remote-state-unknown";
-          break;
-        case "running":
-          status = "running";
-          break;
-        case "idle":
-          status = stored.activeBlocker ? "blocked" : "idle";
-          break;
-        case "local":
-          status = stored.activeBlocker ? "blocked" : "dormant";
-          break;
-        case "archived":
-          status = "stopped";
-          break;
-      }
-    } else if (state?.connected && state.busy) status = "running";
-    else if (state?.lifecycle === "starting") status = "starting";
-    else if (stored.activeBlocker) status = "blocked";
-    else if (!record.controller) status = "dormant";
-    else if (state?.connected) status = "idle";
-    else status = "error";
-    const model =
-      stored.runtime === "pi"
-        ? state?.model
-          ? `${state.model.provider}/${state.model.id}`
-          : stored.model
-        : stored.currentModel?.id;
+    const run = record.operation ? this.runs.get(record.operation.id) : undefined;
+    const lastRun = stored.lastRunId ? this.runs.get(stored.lastRunId) : undefined;
+    const status: PersistentSubagentStatus =
+      stored.localLifecycle === "stopped"
+        ? "stopped"
+        : stored.localLifecycle === "unavailable"
+          ? "stopping"
+          : run && !terminalRun(run)
+            ? run.state === "starting"
+              ? "starting"
+              : "running"
+            : state?.connected && state.busy
+              ? "running"
+              : state?.lifecycle === "starting"
+                ? "starting"
+                : stored.activeBlocker || lastRun?.state === "blocked"
+                  ? "blocked"
+                  : !record.controller
+                    ? "dormant"
+                    : state?.connected
+                      ? "idle"
+                      : "error";
     return {
       id: stored.id,
       name: stored.name,
-      runtime: stored.runtime,
+      runtime: "pi",
       purpose: stored.purpose,
       ...(stored.persona ? { persona: stored.persona.name } : {}),
       lifetime: stored.lifetime,
       ...(stored.activeBlocker ? { blocker: { ...stored.activeBlocker } } : {}),
       status,
-      ...(model ? { model } : {}),
-      ...(stored.runtime === "pi"
-        ? {
-            thinking: state?.connected ? state.thinking : stored.thinking,
-            ...(stored.sessionFile ? { sessionFile: stored.sessionFile } : {}),
-          }
-        : {}),
-      ...(stored.runtime === "pi" && stored.lastRunId ? { runId: stored.lastRunId } : {}),
+      ...(state?.model
+        ? { model: `${state.model.provider}/${state.model.id}` }
+        : stored.model
+          ? { model: stored.model }
+          : {}),
+      thinking: state?.connected ? state.thinking : stored.thinking,
+      ...(stored.sessionFile ? { sessionFile: stored.sessionFile } : {}),
+      ...(stored.lastRunId ? { runId: stored.lastRunId } : {}),
       createdAt: stored.createdAt,
       lastActiveAt: stored.lastActiveAt,
     };
   }
 
-  private promptAttributionPath(stored: StoredPiSubagent): string {
-    return path.join(stored.sessionDir, `${stored.id}-prompt-attributions.json`);
-  }
-
-  private readPromptAttributions(stored: StoredPiSubagent): SubagentPromptAttribution[] {
-    try {
-      const value = JSON.parse(fs.readFileSync(this.promptAttributionPath(stored), "utf8")) as unknown;
-      return parsePromptAttributions(value);
-    } catch {
-      return [];
-    }
-  }
-
-  private writePromptAttributions(stored: StoredPiSubagent, attributions: readonly SubagentPromptAttribution[]): void {
-    fs.mkdirSync(stored.sessionDir, { recursive: true });
-    const target = this.promptAttributionPath(stored);
-    const temporary = `${target}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`;
-    try {
-      fs.writeFileSync(
-        temporary,
-        `${JSON.stringify({
-          version: PROMPT_ATTRIBUTION_VERSION,
-          entries: attributions,
-        })}\n`,
-        { mode: 0o600 },
-      );
-      fs.renameSync(temporary, target);
-    } finally {
-      if (fs.existsSync(temporary)) fs.rmSync(temporary, { force: true });
-    }
-  }
-
   private pruneStoppedRecords(): string[] {
     const removedIds: string[] = [];
     const stopped = [...this.records.values()]
-      .filter((record) => record.stored.localLifecycle === "stopped" && !this.hasRetainedCursorResult(record))
+      .filter((record) => record.stored.localLifecycle === "stopped")
       .reverse()
       .sort((left, right) => right.stored.lastActiveAt - left.stored.lastActiveAt);
     for (const record of stopped.slice(MAX_RETAINED_STOPPED_SUBAGENTS)) {
@@ -2482,27 +1892,37 @@ export class PersistentSubagentRegistry {
         ...this.pendingRestoreRemovedIds,
       ]),
     ];
-    if (upserts.length === 0 && removedIds.length === 0) return undefined;
+    const runs = [...this.runReferences.values()].filter(
+      (reference) => this.persistedRunReferences.get(reference.id) !== reference.path,
+    );
+    if (upserts.length === 0 && removedIds.length === 0 && runs.length === 0) return undefined;
     return {
       version: SUBAGENT_REGISTRY_VERSION,
       ownerSessionId: this.ownerSessionId,
       revision: ++this.mutationRevision,
       upserts,
       removedIds,
+      ...(runs.length ? { runs: runs.map((reference) => ({ ...reference })) } : {}),
     };
   }
 
   private markPersisted(): void {
     this.pendingRestoreRemovedIds.clear();
     this.persistedFingerprints.clear();
+    this.persistedRunReferences.clear();
+    for (const reference of this.runReferences.values()) this.persistedRunReferences.set(reference.id, reference.path);
     for (const { stored } of this.records.values()) {
       this.persistedFingerprints.set(stored.id, storedFingerprint(stored));
     }
   }
 
   private ensureOwner(ctx: ExtensionContext): void {
+    if (this.shuttingDown) throw new Error("Persistent subagent registry is shutting down");
     const ownerSessionId = ctx.sessionManager.getSessionId();
-    if (!this.ownerSessionId) this.ownerSessionId = ownerSessionId;
+    if (!this.ownerSessionId) {
+      this.ownerSessionId = ownerSessionId;
+      this.artifactRoot = path.resolve(this.sessionDir(ctx));
+    }
     if (this.ownerSessionId !== ownerSessionId) {
       throw new Error("Persistent subagent registry belongs to a different parent session");
     }

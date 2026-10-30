@@ -4,7 +4,6 @@ import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import {
   type SubagentPromptCompletion as BackendPromptCompletion,
   capAuthoritativeCompletionText,
-  normalizeSubagentRunDurationMs,
   type SubagentBackend,
   type SubagentBackendConnection,
   SubagentBackendError,
@@ -25,21 +24,17 @@ import {
   type SubagentThinkingLevel,
   type SubagentUsage,
 } from "./backend.ts";
-import type { CursorCloudBackendConfiguration } from "./cursor-backend.ts";
 import type { SubagentContextMode, SubagentPersona, SubagentScopedModel } from "./personas.ts";
 import { createPiRpcBackend } from "./pi-backend.ts";
+import type { SubagentReport } from "./report.ts";
 
 const MAX_TOOL_OUTPUT_CHARS = 20_000;
 const MAX_ERROR_CHARS = 2_000;
+const MAX_REMEMBERED_SETTLED_RUNS = 8;
 export const MAX_SUBAGENT_TRANSCRIPT_ITEM_CHARS = 100_000;
 export const MAX_SUBAGENT_TRANSCRIPT_TOTAL_CHARS = 500_000;
-export const MAX_SUBAGENT_PANEL_DETAILS_CHARS = 24_000;
-/** Retry unavailable Cursor panel controls only while an idle panel is open. */
-export const CURSOR_CONTROL_AVAILABILITY_RETRY_MS = 30_000;
-const MAX_SUBAGENT_PANEL_DETAIL_ITEMS = 50;
-const MAX_SUBAGENT_PANEL_DETAIL_TEXT_CHARS = 2_000;
-const MAX_REMEMBERED_SETTLED_RUNS = 8;
 export const MAX_SUBAGENT_TRANSCRIPT_ITEMS = 200;
+export const MAX_SUBAGENT_PANEL_DETAILS_CHARS = 24_000;
 
 export type InputMode = "prompt" | "steer" | "followUp";
 export type SubagentStatusLevel = "info" | "warning" | "error" | "success";
@@ -59,26 +54,6 @@ export function promptFingerprint(text: string): string {
 interface UsageTotals extends Usage {
   turns: number;
   reasoningTokens?: number;
-}
-
-interface UsageSnapshot {
-  readonly values: Omit<UsageTotals, "turns">;
-  readonly revisions: Readonly<
-    Record<
-      | "input"
-      | "output"
-      | "cacheRead"
-      | "cacheWrite"
-      | "totalTokens"
-      | "reasoningTokens"
-      | "costInput"
-      | "costOutput"
-      | "costCacheRead"
-      | "costCacheWrite"
-      | "costTotal",
-      number
-    >
-  >;
 }
 
 export interface UserItem {
@@ -114,12 +89,12 @@ export interface StatusItem {
 
 export type TranscriptItem = UserItem | AssistantItem | ToolItem | StatusItem;
 
-type PanelAttachment = {
+interface PanelAttachment {
   readonly ctx: ExtensionContext;
   readonly refresh: () => void;
   readonly setInput: (text: string) => void;
   readonly getInput?: () => string;
-};
+}
 
 export interface SubagentPanelControlAvailability {
   model: boolean;
@@ -132,21 +107,14 @@ export interface SubagentViewState {
   busy: boolean;
   lifecycle: SubagentControllerLifecycle;
   phase: string;
-  /** The active backend connection, if the backend has completed startup. */
   connection?: SubagentBackendConnection;
-  /** Bounded backend-neutral data for the expandable details view. */
   details?: SubagentBackendPanelDetails;
-  /** The duration of the most recently settled run. */
   durationMs?: number;
-  /** A retained completion can return text but cannot accept a new request. */
   readOnly: boolean;
-  /** This backend can continue the observed settled run with a normal follow-up. */
   canFollowUp: boolean;
-  /** Dynamic idle control availability for the panel. */
   controls: SubagentPanelControlAvailability;
   sessionFile?: string;
   run?: SubagentRun;
-  /** The active or most recently observed run for backend-neutral details. */
   lastRun?: SubagentRun;
   model?: SubagentModel;
   thinking: SubagentThinkingLevel;
@@ -155,7 +123,6 @@ export interface SubagentViewState {
   lastCompletedAssistantText?: string;
   usage: UsageTotals;
   stats?: SubagentSessionStats;
-  /** Render extension data only for a backend that advertises extension UI. */
   extensionUi: boolean;
   extensionStatuses: Map<string, string>;
   extensionWidgets: Map<string, string[]>;
@@ -171,27 +138,20 @@ export interface RunSubagentDialogOptions {
   initialPrompt: string;
   scopedModels: readonly SubagentScopedModel[];
   promptAttributions?: readonly SubagentPromptAttribution[];
+  /** The durable latest run can invalidate an older session-history response. */
+  restoredReturnText?: string | null;
+  /** The registry must settle and persist the current run before panel return. */
+  canReturnResult?: () => boolean;
   onPromptAccepted?: (attribution: SubagentPromptAttribution) => void;
   onPromptDelivered?: (fingerprint: string) => void;
-  /** Limit concurrent work without limiting retained session continuity. */
   runSlot?: {
     acquire(): void;
     release(): void;
   };
-  /** Present only when the registry selected the Cursor Cloud runtime. */
-  cursor?: CursorCloudBackendConfiguration;
 }
 
-/** Controller totals are complete local values even when Cloud events omit fields. */
 export interface SubagentPromptCompletion extends Omit<BackendPromptCompletion, "usage"> {
-  /** Omitted fields were not reported for this prompt. */
   readonly usage: SubagentUsage;
-}
-
-/** A terminal Cursor completion that this controller has exposed to its caller. */
-export interface CursorCompletionDelivery {
-  readonly run: SubagentRun;
-  readonly completion?: SubagentPromptCompletion;
 }
 
 type SettledRun = Omit<SubagentPromptCompletion, "usage"> | Error;
@@ -202,20 +162,16 @@ export interface SubagentPromptDispatch {
 }
 
 interface RunAccumulator {
-  started: boolean;
   assistantText: string;
-  assistantStopReason: string | undefined;
+  assistantStopReason?: string;
   hadAssistant: boolean;
-  failure: Error | undefined;
-  activeAssistant: AssistantItem | undefined;
+  failure?: Error;
+  activeAssistant?: AssistantItem;
   readonly toolsById: Map<string, ToolItem>;
-  readonly policyWarnings: string[];
   truncationReported: boolean;
-  compactionStarted: boolean;
 }
 
 interface SettlementWaiter {
-  after: number;
   run?: SubagentRun;
   resolve: (settlement: Omit<SubagentPromptCompletion, "usage">) => void;
   reject: (error: Error) => void;
@@ -224,8 +180,6 @@ interface SettlementWaiter {
 interface SubagentSubmission {
   accepted: boolean;
   runResult?: SubagentPromptRequestResult;
-  /** Cursor accepted this parent run before reporting cancellation. */
-  acceptedRun?: SubagentRun;
 }
 
 function boundedError(error: unknown): Error {
@@ -234,72 +188,17 @@ function boundedError(error: unknown): Error {
   return new Error(`Subagent error: …${message.slice(-(MAX_ERROR_CHARS - 18))}`);
 }
 
+function completedReturnText(settled: SettledRun | undefined): string | undefined {
+  if (!settled || settled instanceof Error || settled.stopReason === "error" || settled.stopReason === "aborted")
+    return undefined;
+  if (settled.report ? settled.report.outcome !== "completed" : settled.stopReason !== "stop") return undefined;
+  return settled.responseProduced && settled.text.trim() ? settled.text : undefined;
+}
+
 function boundedTranscriptText(text: string): string {
   if (text.length <= MAX_SUBAGENT_TRANSCRIPT_ITEM_CHARS) return text;
   const notice = "\n\n[Panel display truncated; full content remains in the subagent session.]";
   return `${text.slice(0, MAX_SUBAGENT_TRANSCRIPT_ITEM_CHARS - notice.length)}${notice}`;
-}
-
-/** Defend the panel from an adapter that returns oversized optional metadata. */
-function boundedPanelDetails(
-  details: SubagentBackendPanelDetails | undefined,
-): SubagentBackendPanelDetails | undefined {
-  if (!details) return undefined;
-  let remaining = MAX_SUBAGENT_PANEL_DETAILS_CHARS;
-  const text = (value: unknown): string | undefined => {
-    if (typeof value !== "string" || remaining <= 0) return undefined;
-    const bounded = value
-      .replace(/[\u0000-\u001f\u007f]/g, " ")
-      .slice(0, Math.min(MAX_SUBAGENT_PANEL_DETAIL_TEXT_CHARS, remaining));
-    if (!bounded) return undefined;
-    remaining -= bounded.length;
-    return bounded;
-  };
-  const agentId = text(details.agent?.id);
-  const runId = text(details.run?.id);
-  const warnings = (values: readonly string[] | undefined): readonly string[] =>
-    (values ?? []).slice(0, MAX_SUBAGENT_PANEL_DETAIL_ITEMS).flatMap((value) => {
-      const bounded = text(value);
-      return bounded ? [bounded] : [];
-    });
-  // Keep warning categories ahead of long repository or artifact lists. They
-  // describe a delivery constraint and must not be starved by optional data.
-  const runtimeWarnings = warnings(details.runtimeWarnings);
-  const policyWarnings = warnings(details.policyWarnings);
-  const repositories = (details.repositories ?? []).slice(0, MAX_SUBAGENT_PANEL_DETAIL_ITEMS).flatMap((repository) => {
-    const url = text(repository.url);
-    if (!url) return [];
-    const startingRef = text(repository.startingRef);
-    return [{ url, ...(startingRef ? { startingRef } : {}) }];
-  });
-  const artifacts = (details.artifacts ?? []).slice(0, MAX_SUBAGENT_PANEL_DETAIL_ITEMS).flatMap((artifact) => {
-    const id = text(artifact.id);
-    const name = text(artifact.name);
-    if (!id || !name) return [];
-    const path = text(artifact.path);
-    const url = text(artifact.url);
-    const updatedAt = text(artifact.updatedAt);
-    const sizeBytes =
-      typeof artifact.sizeBytes === "number" && Number.isFinite(artifact.sizeBytes) ? artifact.sizeBytes : undefined;
-    return [
-      {
-        id,
-        name,
-        ...(path ? { path } : {}),
-        ...(url ? { url } : {}),
-        ...(sizeBytes === undefined ? {} : { sizeBytes }),
-        ...(updatedAt ? { updatedAt } : {}),
-      },
-    ];
-  });
-  return {
-    ...(agentId ? { agent: { id: agentId } } : {}),
-    ...(runId ? { run: { id: runId } } : {}),
-    ...(repositories.length ? { repositories } : {}),
-    ...(artifacts.length ? { artifacts } : {}),
-    ...(runtimeWarnings.length ? { runtimeWarnings } : {}),
-    ...(policyWarnings.length ? { policyWarnings } : {}),
-  };
 }
 
 export function formatSubagentTokens(value: number): string {
@@ -313,27 +212,19 @@ export class SubagentSessionController {
   readonly state: SubagentViewState;
   private readonly backend: SubagentBackend;
   private readonly refreshCallbacks = new Set<() => void>();
-  /** Panel attachments exclude registry and persistence subscribers. */
   private readonly panelAttachments = new Map<symbol, PanelAttachment>();
-  private panelObservationDisposePromise: Promise<void> | undefined;
-  /** A terminal Cursor run that this attached panel observed live. */
-  private panelObservedCursorTerminalRunKey: string | undefined;
-  /** A retained Cursor result discovered before or after panel observation. */
-  private retainedCursorResultRunKey: string | undefined;
   private refreshTimer: ReturnType<typeof setTimeout> | undefined;
-  private controlAvailabilityRetryTimer: ReturnType<typeof setTimeout> | undefined;
-  private controlAvailabilityRecoveryEpoch = 0;
-  /** Block all new Pi requests after clear_queue until the turn settles. */
   private interruptPending = false;
+  private interruptPromise: Promise<void> | undefined;
   private commandPending = false;
   private runSlotHeld = false;
   private stopping = false;
-  /** Backend startup can replay durable history before this panel observes live work. */
-  private startingBackend = false;
   private startPromise: Promise<void> | undefined;
   private settledRevision = 0;
-  private parentRequestCount = 0;
+  private parentCancellation: AbortController | undefined;
   private latestSettled: SettledRun | undefined;
+  /** A cancelled startup must not restore return text from an older request. */
+  private historyReturnInvalidated = false;
   private lastSubmissionError: Error | undefined;
   private readonly settledWaiters = new Set<SettlementWaiter>();
   private readonly settledRuns = new Map<string, SettledRun>();
@@ -345,33 +236,9 @@ export class SubagentSessionController {
   private activeRun: SubagentRun | undefined;
   private parentPromptDispatch: SubagentPromptDispatch | undefined;
   private readonly runStartedAt = new Map<string, number>();
-  /** Cursor durable result that must return before the next parent dispatch. */
-  private pendingCursorResult: SubagentRun | undefined;
-  /** The complete Cursor result that the registry must mark as delivered. */
-  private cursorResultAwaitingDelivery: SubagentRun | undefined;
-  /** Delivery calls are keyed by run to prevent stale acknowledgement races. */
-  private readonly cursorResultDeliveryPromises = new Map<string, Promise<void>>();
-  /** Terminal Cursor completions read from the authoritative remote completion path. */
-  private readonly authoritativeCursorSettlements = new Map<string, SettledRun>();
-  /** Parent cancellation can discard only a confirmed aborted terminal run. */
-  private readonly cancelledCursorParentRuns = new Set<string>();
   private backendControlAvailability = { model: true, thinking: true };
-  private readonly usageRevisions = {
-    input: 0,
-    output: 0,
-    cacheRead: 0,
-    cacheWrite: 0,
-    totalTokens: 0,
-    reasoningTokens: 0,
-    costInput: 0,
-    costOutput: 0,
-    costCacheRead: 0,
-    costCacheWrite: 0,
-    costTotal: 0,
-  };
-  private promptTail: Promise<void> = Promise.resolve();
   private readonly promptAttributions: SubagentPromptAttribution[];
-  private ctx: ExtensionContext;
+  private readonly ctx: ExtensionContext;
   private readonly options: RunSubagentDialogOptions;
 
   constructor(
@@ -381,17 +248,13 @@ export class SubagentSessionController {
   ) {
     this.ctx = ctx;
     this.options = options;
-    const retainedCursorResult = options.cursor?.stored.pendingResult;
-    if (retainedCursorResult?.state === "available") {
-      this.retainedCursorResultRunKey = `cursor-cloud:${retainedCursorResult.runId}`;
-    }
     this.promptAttributions = [...(options.promptAttributions ?? [])];
     this.state = {
       revision: 0,
       connected: false,
       busy: false,
       lifecycle: "starting",
-      phase: "Starting subagent…",
+      phase: "Starting Pi subagent…",
       readOnly: false,
       canFollowUp: false,
       controls: { model: false, thinking: false },
@@ -416,18 +279,21 @@ export class SubagentSessionController {
       args: options.args,
       ...(options.env ? { env: options.env } : {}),
       ...(options.invocation ? { invocation: options.invocation } : {}),
-      ...(options.cursor ? { cursor: options.cursor } : {}),
       onEvent: (event) => this.handleEvent(event),
       onExit: (details) => {
-        this.clearRefreshTimers();
+        this.clearRefreshTimer();
         if (details.intentional || this.stopping) return;
         this.settlementEpoch++;
         this.settlingRuns.clear();
+        this.runAccumulators.clear();
+        this.activeRun = undefined;
+        this.state.run = undefined;
         this.interruptPending = false;
         this.state.connected = false;
         this.state.busy = false;
         this.releaseRunSlot();
         this.state.lifecycle = "failed";
+        this.clearReturnCandidate();
         this.state.phase = `${details.description ?? "Subagent backend"} exited`;
         const detail =
           details.diagnostics.trim() || `code=${details.code ?? "none"}, signal=${details.signal ?? "none"}`;
@@ -447,20 +313,12 @@ export class SubagentSessionController {
     getInput?: () => string,
   ): () => void {
     const attachment = Symbol("subagent-panel");
-    let detached = false;
     this.panelAttachments.set(attachment, { ctx, refresh, setInput, ...(getInput ? { getInput } : {}) });
     this.refreshCallbacks.add(refresh);
-    this.reconcileControlAvailabilityRecovery();
     return () => {
-      if (detached) return;
-      detached = true;
       this.panelAttachments.delete(attachment);
       this.refreshCallbacks.delete(refresh);
-      if (this.panelAttachments.size === 0) {
-        this.clearPanelObservedCursorResult();
-        this.cancelControlAvailabilityRecovery();
-      }
-      if (this.refreshCallbacks.size === 0) this.clearRefreshTimers();
+      if (this.refreshCallbacks.size === 0) this.clearRefreshTimer();
     };
   }
 
@@ -468,11 +326,10 @@ export class SubagentSessionController {
     this.refreshCallbacks.add(refresh);
     return () => {
       this.refreshCallbacks.delete(refresh);
-      if (this.refreshCallbacks.size === 0) this.clearRefreshTimers();
+      if (this.refreshCallbacks.size === 0) this.clearRefreshTimer();
     };
   }
 
-  /** Return the newest live panel so interactive requests never target a closed panel. */
   private latestPanelAttachment(): PanelAttachment | undefined {
     let latest: PanelAttachment | undefined;
     for (const attachment of this.panelAttachments.values()) latest = attachment;
@@ -484,24 +341,12 @@ export class SubagentSessionController {
   }
 
   get latestSettledAssistantText(): string | undefined {
-    if (!this.latestSettled || this.latestSettled instanceof Error) return undefined;
-    return !this.latestSettled.responseProduced || !this.latestSettled.text.trim()
-      ? undefined
-      : this.latestSettled.text;
+    return this.state.busy ? undefined : completedReturnText(this.latestSettled);
   }
 
-  /** Return the Cursor completion that the current parent outcome has exposed. */
-  cursorDeliveryForOutcome(): CursorCompletionDelivery | undefined {
-    const run = this.cursorResultAwaitingDelivery;
-    return run ? this.cursorDeliveryCandidate(run) : undefined;
-  }
-
-  /** Expose an authoritative completed Cursor result when the panel returns it. */
-  prepareCursorPanelDelivery(run: SubagentRun): CursorCompletionDelivery | undefined {
-    const candidate = this.cursorDeliveryCandidate(run);
-    if (!candidate?.completion) return undefined;
-    this.cursorResultAwaitingDelivery = run;
-    return candidate;
+  private clearReturnCandidate(): void {
+    this.state.lastCompletedAssistantText = undefined;
+    this.latestSettled = undefined;
   }
 
   get capabilities() {
@@ -509,206 +354,67 @@ export class SubagentSessionController {
   }
 
   async start(): Promise<void> {
-    // A deferred last-panel disposal is published before its grace microtask.
-    // Wait for either outcome before checking the old connection state.
-    const panelDisposal = this.panelObservationDisposePromise;
-    if (panelDisposal) await panelDisposal;
     if (this.stopping || this.state.connected) return;
-    if (this.startPromise) return this.startPromise;
-    this.startPromise = this.startInternal();
+    if (!this.startPromise) this.startPromise = this.startInternal();
     return this.startPromise;
   }
 
   private async startInternal(): Promise<void> {
-    if (this.stopping) return;
-    this.startingBackend = true;
     try {
-      if (this.stopping) return;
       await this.backend.start();
       if (this.stopping) return;
       const state = await this.backend.getState();
       if (this.stopping) return;
       this.applyBackendState(state);
-      if (this.backend.capabilities.sessionHistory) {
-        await this.hydrateMessages();
-        if (this.stopping) return;
+      if (this.backend.capabilities.sessionHistory) await this.hydrateMessages();
+      if (this.stopping) return;
+      if (this.options.restoredReturnText !== undefined && !this.historyReturnInvalidated) {
+        this.state.lastCompletedAssistantText = this.options.restoredReturnText ?? undefined;
       }
-      if (this.backend.capabilities.usage) {
-        const stats = await this.backend.getSessionStats();
-        if (this.stopping) return;
-        this.state.stats = stats;
-      }
+      if (this.backend.capabilities.usage) this.state.stats = await this.backend.getSessionStats();
       if (this.stopping) return;
       this.state.connected = true;
       this.state.lifecycle = "ready";
       this.state.phase = "Ready";
       this.touch();
-      const startupDiagnostics = this.backend.getDiagnostics().trim();
-      if (startupDiagnostics)
-        this.addStatus(`Subagent startup diagnostics: ${startupDiagnostics.slice(-8_000)}`, "warning");
-      if (this.options.initialPrompt.trim() && !this.stopping) {
+      const diagnostics = this.backend.getDiagnostics().trim();
+      if (diagnostics) this.addStatus(`Subagent startup diagnostics: ${diagnostics.slice(-8_000)}`, "warning");
+      if (this.options.initialPrompt.trim() && !this.stopping)
         await this.submit(this.options.initialPrompt, "prompt", "human");
-      }
     } catch (error) {
       if (this.stopping) return;
-      this.clearRefreshTimers();
-      this.state.connected = false;
-      this.state.busy = false;
-      this.state.lifecycle = "failed";
-      this.state.phase = "Failed to start";
-      const failure = boundedError(error);
+      this.reportStartupFailure(error);
       await this.backend.stop().catch(() => {});
-      if (this.stopping) return;
-      this.addStatus(failure.message, "error");
-      this.rejectSettledWaiters(failure);
-      throw failure;
-    } finally {
-      this.startingBackend = false;
+      throw boundedError(error);
     }
   }
 
-  /** Hold panel actions while Cursor reconciliation reconnects this controller. */
-  beginCursorPanelReconnect(): void {
-    if (this.backend.runtime !== "cursor-cloud" || this.stopping) return;
-    if (this.state.lifecycle === "starting" && this.startPromise) return;
-    this.startPromise = undefined;
-    this.state.connected = false;
-    this.state.lifecycle = "starting";
-    this.state.phase = "Reconnecting Cursor Cloud state…";
-    this.state.canFollowUp = false;
-    this.touch();
-  }
-
-  /** Record a panel-start failure that occurred before the backend started. */
   reportStartupFailure(error: unknown): void {
     if (this.stopping || this.state.lifecycle === "failed") return;
-    this.clearRefreshTimers();
+    this.clearRefreshTimer();
     this.state.connected = false;
     this.state.busy = false;
     this.state.lifecycle = "failed";
+    this.clearReturnCandidate();
     this.state.phase = "Failed to start";
     const failure = boundedError(error);
     this.addStatus(failure.message, "error");
     this.rejectSettledWaiters(failure);
   }
 
-  /** Read reconciled durable Cursor state before the panel accepts an action. */
-  async synchronizeCursorState(): Promise<void> {
-    if (this.backend.runtime !== "cursor-cloud") return;
-    if (!this.state.connected) {
-      await this.start();
-      return;
-    }
-    await this.refreshState();
-  }
-
-  /** Dispose a Cloud observer only after the last attached panel closes. */
-  async disposePanelObservation(): Promise<void> {
-    if (this.stopping || this.panelAttachments.size > 0) return;
-    if (this.panelObservationDisposePromise) return this.panelObservationDisposePromise;
-    const disposal = (async () => {
-      // Let another dialog attach in the same turn before closing shared observation.
-      await Promise.resolve();
-      if (this.stopping || this.panelAttachments.size > 0) return;
-      await this.disposeObservation();
-    })();
-    this.panelObservationDisposePromise = disposal;
-    try {
-      await disposal;
-    } finally {
-      if (this.panelObservationDisposePromise === disposal) {
-        this.panelObservationDisposePromise = undefined;
-      }
-    }
-  }
-
-  /** Force observer disposal during shutdown or explicit controller cleanup. */
-  async disposeObservation(): Promise<void> {
-    this.clearPanelObservedCursorResult();
-    this.clearRefreshTimers();
-    if (!this.backend.disposeObservation) return;
-    await this.backend.disposeObservation();
-    // A detached Cloud observer has no local completion channel. Recreate it
-    // through registry reconciliation before the next prompt or panel open.
-    this.startPromise = undefined;
-    this.state.connected = false;
-    this.state.busy = false;
-    this.releaseRunSlot();
-    this.state.lifecycle = "stopped";
-    this.state.phase = "Detached";
-    this.state.canFollowUp = false;
-    this.touch();
-  }
-
-  /** Clear a Cursor completion only after the registry has a complete delivery path. */
-  async markCursorRunCompletionDelivered(run?: SubagentRun): Promise<void> {
-    if (this.backend.runtime !== "cursor-cloud") return;
-    const target = run ?? this.cursorResultAwaitingDelivery;
-    if (!target || !this.backend.markRunCompletionDelivered) return;
-    const key = this.runKey(target);
-    const inFlight = this.cursorResultDeliveryPromises.get(key);
-    if (inFlight) return inFlight;
-    const acknowledgesRetainedResult =
-      this.pendingCursorResult !== undefined && this.runKey(this.pendingCursorResult) === key;
-    const delivery = (async () => {
-      await this.backend.markRunCompletionDelivered!(target);
-      if (this.cursorResultAwaitingDelivery && this.runKey(this.cursorResultAwaitingDelivery) === key) {
-        this.cursorResultAwaitingDelivery = undefined;
-      }
-      if (acknowledgesRetainedResult && this.pendingCursorResult && this.runKey(this.pendingCursorResult) === key) {
-        this.pendingCursorResult = undefined;
-        if (this.panelObservedCursorTerminalRunKey === key) this.panelObservedCursorTerminalRunKey = undefined;
-        if (this.retainedCursorResultRunKey === key) this.retainedCursorResultRunKey = undefined;
-        this.state.readOnly = false;
-        this.state.canFollowUp = !this.activeRun && this.backend.capabilities.settledFollowUp;
-        this.touch();
-      }
-      this.authoritativeCursorSettlements.delete(key);
-    })();
-    this.cursorResultDeliveryPromises.set(key, delivery);
-    try {
-      await delivery;
-    } finally {
-      if (this.cursorResultDeliveryPromises.get(key) === delivery) this.cursorResultDeliveryPromises.delete(key);
-    }
-  }
-
-  private rememberAuthoritativeCursorSettlement(run: SubagentRun, settled: SettledRun): void {
-    if (this.backend.runtime !== "cursor-cloud") return;
-    this.authoritativeCursorSettlements.set(this.runKey(run), settled);
-    while (this.authoritativeCursorSettlements.size > MAX_REMEMBERED_SETTLED_RUNS) {
-      const oldest = this.authoritativeCursorSettlements.keys().next().value;
-      if (oldest === undefined) break;
-      this.authoritativeCursorSettlements.delete(oldest);
-    }
-  }
-
-  private cursorDeliveryCandidate(run: SubagentRun): CursorCompletionDelivery | undefined {
-    if (this.backend.runtime !== "cursor-cloud") return undefined;
-    const settled = this.authoritativeCursorSettlements.get(this.runKey(run));
-    if (!settled) return undefined;
-    return {
-      run,
-      ...(settled instanceof Error ? {} : { completion: { ...settled, usage: {} } }),
-    };
-  }
-
-  private exposeCursorCompletionForDelivery(run: SubagentRun): CursorCompletionDelivery | undefined {
-    const candidate = this.cursorDeliveryCandidate(run);
-    if (!candidate) return undefined;
-    this.cursorResultAwaitingDelivery = run;
-    return candidate;
-  }
-
   async stop(): Promise<void> {
     this.stopping = true;
+    this.clearReturnCandidate();
+    this.parentCancellation?.abort(new Error("Subagent process stopped"));
     this.interruptPending = false;
     this.settlementEpoch++;
-    this.clearRefreshTimers();
-    const error = new Error("Subagent process stopped");
-    this.rejectSettledWaiters(error);
+    this.clearRefreshTimer();
+    this.rejectSettledWaiters(new Error("Subagent process stopped"));
     this.settlingRuns.clear();
     this.runAccumulators.clear();
+    this.runStartedAt.clear();
+    this.activeRun = undefined;
+    this.state.run = undefined;
     try {
       await this.backend.stop();
     } finally {
@@ -726,214 +432,61 @@ export class SubagentSessionController {
     text: string,
     signal?: AbortSignal,
     dispatch?: SubagentPromptDispatch,
+    source: SubagentPromptSource = "parent",
   ): Promise<SubagentPromptCompletion> {
-    if (this.backend.runtime === "cursor-cloud") return this.promptAndWaitCursor(text, signal, dispatch);
-    let releasePrompt!: () => void;
-    const previousPrompt = this.promptTail;
-    this.promptTail = new Promise<void>((resolve) => {
-      releasePrompt = resolve;
-    });
-
-    let queueAcquired = false;
+    signal?.throwIfAborted();
+    if (this.parentCancellation || this.commandPending || this.state.busy || this.interruptPending) {
+      throw new SubagentBackendError("BUSY", "Pi already has an active run. Wait for it to settle, then retry.", "pi");
+    }
+    const cancellation = new AbortController();
+    this.parentCancellation = cancellation;
+    this.historyReturnInvalidated = true;
+    this.clearReturnCandidate();
+    const operationSignal = signal ? AbortSignal.any([signal, cancellation.signal]) : cancellation.signal;
     try {
-      await this.waitForPromptOperation(previousPrompt, signal);
-      queueAcquired = true;
-      this.parentRequestCount++;
-      try {
-        signal?.throwIfAborted();
-        await this.waitForPromptOperation(this.start(), signal);
-        signal?.throwIfAborted();
-        const usageBefore = this.usageSnapshot();
-        const after = this.settledRevision;
-        const settlement = this.waitForSettlement(after, signal);
-        const submission = await this.submitInternal(
-          text,
-          this.state.busy ? "followUp" : "prompt",
-          "parent",
-          signal,
-          dispatch,
+      await this.waitForPromptOperation(this.start(), operationSignal);
+      operationSignal.throwIfAborted();
+      if (this.state.busy || this.commandPending || this.interruptPending) {
+        throw new SubagentBackendError(
+          "BUSY",
+          "Pi already has an active run. Wait for it to settle, then retry.",
+          "pi",
         );
-        if (!submission.accepted || !submission.runResult) {
-          const error = this.lastSubmissionError ?? new Error("Subagent prompt was not accepted");
-          this.rejectWaitersAfter(after, error);
-          try {
-            await settlement.promise;
-          } catch {
-            throw error;
-          }
-          throw error;
-        }
-        this.bindSettlementWaiter(settlement.waiter, submission.runResult);
-        const result = await settlement.promise;
-        return { ...result, usage: this.usageSince(usageBefore) };
-      } finally {
-        this.parentRequestCount--;
       }
+      const usageBefore = { ...this.state.usage, cost: { ...this.state.usage.cost } };
+      const settlement = this.waitForSettlement(operationSignal);
+      // Cancellation can reject the waiter before prompt acceptance returns.
+      void settlement.promise.catch(() => {});
+      const submission = await this.submitInternal(text, "prompt", source, operationSignal, dispatch);
+      if (!submission.accepted || !submission.runResult) {
+        const error = this.lastSubmissionError ?? new Error("Subagent prompt was not accepted");
+        this.settledWaiters.delete(settlement.waiter);
+        settlement.waiter.reject(error);
+        throw error;
+      }
+      this.bindSettlementWaiter(settlement.waiter, submission.runResult);
+      const result = await settlement.promise;
+      return { ...result, usage: this.usageSince(usageBefore) };
     } finally {
-      if (queueAcquired) releasePrompt();
-      else void previousPrompt.then(releasePrompt);
+      if (this.parentCancellation === cancellation) this.parentCancellation = undefined;
     }
   }
 
-  private cursorParentPromptInFlight = false;
-
-  /** Cursor rejects concurrent parent prompts instead of entering Pi's local queue. */
-  private async promptAndWaitCursor(
-    text: string,
-    signal?: AbortSignal,
-    dispatch?: SubagentPromptDispatch,
-  ): Promise<SubagentPromptCompletion> {
-    if (this.cursorParentPromptInFlight || this.commandPending) {
-      throw new SubagentBackendError(
-        "BUSY",
-        "Cursor Cloud already has an active run. Wait for it to settle, then retry.",
-        "cursor-cloud",
-      );
-    }
-    this.cursorParentPromptInFlight = true;
-    try {
-      this.parentRequestCount++;
-      try {
-        signal?.throwIfAborted();
-        await this.waitForPromptOperation(this.start(), signal);
-        signal?.throwIfAborted();
-        // A Cursor registry status reconciliation can update durable state
-        // while this controller stays connected. Refresh before accepting.
-        await this.refreshState();
-        signal?.throwIfAborted();
-        // A durable Cursor result remains available until an explicit delivery
-        // acknowledgement. A later request must return it instead of clearing it.
-        const pendingResult = await this.consumeCursorPendingResult(signal);
-        if (pendingResult) {
-          this.exposeCursorCompletionForDelivery(pendingResult.run);
-          return pendingResult.completion;
-        }
-        if (this.state.busy) {
-          throw new SubagentBackendError(
-            "BUSY",
-            "Cursor Cloud already has an active run. Wait for it to settle, then retry.",
-            "cursor-cloud",
-          );
-        }
-        const usageBefore = this.usageSnapshot();
-        const after = this.settledRevision;
-        const settlement = this.waitForSettlement(after, signal);
-        const submission = await this.submitInternal(text, "prompt", "parent", signal, dispatch);
-        if (!submission.accepted || !submission.runResult) {
-          const error = this.lastSubmissionError ?? new Error("Subagent prompt was not accepted");
-          this.rejectWaitersAfter(after, error);
-          try {
-            await settlement.promise;
-          } catch {
-            throw error;
-          }
-          throw error;
-        }
-        this.bindSettlementWaiter(settlement.waiter, submission.runResult);
-        try {
-          const result = await settlement.promise;
-          if (!submission.runResult.handledWithoutRun) {
-            this.exposeCursorCompletionForDelivery(submission.runResult.run);
-          }
-          return { ...result, usage: this.usageSince(usageBefore) };
-        } catch (error) {
-          // A terminal Cursor error is a delivered parent outcome only when
-          // it came from an authoritative completion. A cancellation has no
-          // delivery receipt unless that completion is confirmed aborted.
-          if (!submission.runResult.handledWithoutRun) {
-            if (signal?.aborted) {
-              this.cancelledCursorParentRuns.add(this.runKey(submission.runResult.run));
-              await this.discardCancelledCursorCompletionIfAborted(submission.runResult.run).catch(() => {});
-            } else {
-              this.exposeCursorCompletionForDelivery(submission.runResult.run);
-            }
-          }
-          throw error;
-        }
-      } finally {
-        this.parentRequestCount--;
-      }
-    } finally {
-      this.cursorParentPromptInFlight = false;
-    }
-  }
-
-  private usageSnapshot(): UsageSnapshot {
-    const { input, output, cacheRead, cacheWrite, totalTokens, reasoningTokens, cost } = this.state.usage;
+  private usageSince(before: Usage): SubagentUsage {
+    const current = this.state.usage;
     return {
-      values: {
-        input,
-        output,
-        cacheRead,
-        cacheWrite,
-        totalTokens,
-        ...(reasoningTokens !== undefined ? { reasoningTokens } : {}),
-        cost: { ...cost },
+      input: Math.max(0, current.input - before.input),
+      output: Math.max(0, current.output - before.output),
+      cacheRead: Math.max(0, current.cacheRead - before.cacheRead),
+      cacheWrite: Math.max(0, current.cacheWrite - before.cacheWrite),
+      totalTokens: Math.max(0, current.totalTokens - before.totalTokens),
+      cost: {
+        input: Math.max(0, current.cost.input - before.cost.input),
+        output: Math.max(0, current.cost.output - before.cost.output),
+        cacheRead: Math.max(0, current.cost.cacheRead - before.cost.cacheRead),
+        cacheWrite: Math.max(0, current.cost.cacheWrite - before.cost.cacheWrite),
+        total: Math.max(0, current.cost.total - before.cost.total),
       },
-      revisions: { ...this.usageRevisions },
-    };
-  }
-
-  private usageSince(before: UsageSnapshot): SubagentUsage {
-    const current = this.usageSnapshot();
-    if (this.backend.runtime === "pi") {
-      // Pi tool accounting requires complete Usage values. Keep the historic
-      // zero-valued shape when Pi emitted no usage event for this response.
-      return {
-        input: Math.max(0, current.values.input - before.values.input),
-        output: Math.max(0, current.values.output - before.values.output),
-        cacheRead: Math.max(0, current.values.cacheRead - before.values.cacheRead),
-        cacheWrite: Math.max(0, current.values.cacheWrite - before.values.cacheWrite),
-        totalTokens: Math.max(0, current.values.totalTokens - before.values.totalTokens),
-        cost: {
-          input: Math.max(0, current.values.cost.input - before.values.cost.input),
-          output: Math.max(0, current.values.cost.output - before.values.cost.output),
-          cacheRead: Math.max(0, current.values.cost.cacheRead - before.values.cost.cacheRead),
-          cacheWrite: Math.max(0, current.values.cost.cacheWrite - before.values.cost.cacheWrite),
-          total: Math.max(0, current.values.cost.total - before.values.cost.total),
-        },
-      };
-    }
-    const changed = <T extends keyof UsageSnapshot["revisions"]>(field: T): boolean =>
-      current.revisions[field] !== before.revisions[field];
-    return {
-      ...(changed("input") ? { input: Math.max(0, current.values.input - before.values.input) } : {}),
-      ...(changed("output") ? { output: Math.max(0, current.values.output - before.values.output) } : {}),
-      ...(changed("cacheRead") ? { cacheRead: Math.max(0, current.values.cacheRead - before.values.cacheRead) } : {}),
-      ...(changed("cacheWrite")
-        ? { cacheWrite: Math.max(0, current.values.cacheWrite - before.values.cacheWrite) }
-        : {}),
-      ...(changed("totalTokens")
-        ? { totalTokens: Math.max(0, current.values.totalTokens - before.values.totalTokens) }
-        : {}),
-      ...(changed("reasoningTokens")
-        ? { reasoningTokens: Math.max(0, (current.values.reasoningTokens ?? 0) - (before.values.reasoningTokens ?? 0)) }
-        : {}),
-      ...(changed("costInput") ||
-      changed("costOutput") ||
-      changed("costCacheRead") ||
-      changed("costCacheWrite") ||
-      changed("costTotal")
-        ? {
-            cost: {
-              ...(changed("costInput")
-                ? { input: Math.max(0, current.values.cost.input - before.values.cost.input) }
-                : {}),
-              ...(changed("costOutput")
-                ? { output: Math.max(0, current.values.cost.output - before.values.cost.output) }
-                : {}),
-              ...(changed("costCacheRead")
-                ? { cacheRead: Math.max(0, current.values.cost.cacheRead - before.values.cost.cacheRead) }
-                : {}),
-              ...(changed("costCacheWrite")
-                ? { cacheWrite: Math.max(0, current.values.cost.cacheWrite - before.values.cost.cacheWrite) }
-                : {}),
-              ...(changed("costTotal")
-                ? { total: Math.max(0, current.values.cost.total - before.values.cost.total) }
-                : {}),
-            },
-          }
-        : {}),
     };
   }
 
@@ -966,41 +519,26 @@ export class SubagentSessionController {
       this.addStatus("The subagent is aborting. Wait for it to settle.", "warning");
       return { accepted: false };
     }
-    if (this.state.readOnly) {
-      this.setTransientStatus(
-        "This completed result is read-only. Return it before sending another prompt.",
-        "warning",
-      );
-      return { accepted: false };
-    }
-
-    const mode = requestedMode ?? (this.state.busy ? "steer" : this.state.canFollowUp ? "followUp" : "prompt");
+    const mode = requestedMode ?? (this.state.busy ? "steer" : "prompt");
     const wasBusy = this.state.busy;
     if (mode === "prompt" && wasBusy) {
-      const message = "The subagent is busy; steer it or queue a follow-up instead.";
-      if (this.state.phase === "Aborting…" || this.state.phase === "Finishing…") {
-        this.addStatus(message, "warning");
-      } else {
-        this.setTransientStatus(message, "warning");
-      }
+      this.addStatus("The subagent is busy; steer it or queue a follow-up instead.", "warning");
       return { accepted: false };
     }
-    if (mode === "followUp" && !wasBusy && !this.backend.capabilities.settledFollowUp) {
+    if (mode === "followUp" && !wasBusy) {
       this.setTransientStatus("The subagent is idle; submit this as a normal prompt.", "warning");
       return { accepted: false };
     }
     const sendAsPrompt = mode === "prompt" || (mode === "steer" && !wasBusy);
-    const startsRun = sendAsPrompt || (mode === "followUp" && !wasBusy);
     if (!sendAsPrompt && mode === "steer" && !this.backend.capabilities.steering) {
       this.setTransientStatus("The subagent backend does not support steering.", "warning");
       return { accepted: false };
     }
-    if (mode === "followUp" && wasBusy && !this.backend.capabilities.queuedFollowUp) {
+    if (mode === "followUp" && !this.backend.capabilities.queuedFollowUp) {
       this.setTransientStatus("The subagent backend does not support queued follow-ups.", "warning");
       return { accepted: false };
     }
-    if (startsRun && !this.acquireRunSlot()) return { accepted: false };
-
+    if (sendAsPrompt && !this.acquireRunSlot()) return { accepted: false };
     this.commandPending = true;
     this.appendItem({
       kind: "user",
@@ -1008,33 +546,29 @@ export class SubagentSessionController {
       mode: sendAsPrompt ? "prompt" : mode,
       source,
     });
-    if (sendAsPrompt || (mode === "followUp" && !wasBusy)) {
+    if (sendAsPrompt) {
+      this.historyReturnInvalidated = true;
+      this.clearReturnCandidate();
       this.state.busy = true;
       this.state.canFollowUp = false;
       this.state.phase = "Starting turn…";
-    } else if (mode === "steer") {
-      this.state.phase = "Steering queued";
-    } else {
-      this.state.phase = "Follow-up queued";
-    }
+    } else this.state.phase = mode === "steer" ? "Steering queued" : "Follow-up queued";
     this.touch();
-
-    const previousParentPromptDispatch = this.parentPromptDispatch;
-    if (dispatch && startsRun) this.parentPromptDispatch = dispatch;
+    if (dispatch && sendAsPrompt) this.parentPromptDispatch = dispatch;
     try {
+      signal?.throwIfAborted();
       let runResult: SubagentPromptRequestResult | undefined;
       if (mode === "followUp") {
-        signal?.throwIfAborted();
         if (dispatch) dispatch.dispatched = true;
         runResult = await this.backend.followUp(message, signal);
       } else if (sendAsPrompt) {
-        signal?.throwIfAborted();
         if (dispatch) dispatch.dispatched = true;
         runResult = await this.backend.prompt(message, signal);
       } else await this.backend.steer(message);
+      signal?.throwIfAborted();
       if (runResult?.handledWithoutRun) this.completeHandledPrompt();
       else if (runResult?.run) {
-        if (dispatch && startsRun) dispatch.run = runResult.run;
+        if (dispatch && sendAsPrompt) dispatch.run = runResult.run;
         if (!this.isSettlingOrSettled(runResult.run)) this.activateRun(runResult.run);
       }
       const attribution = { source, fingerprint: promptFingerprint(message) };
@@ -1042,46 +576,27 @@ export class SubagentSessionController {
       try {
         this.options.onPromptAccepted?.(attribution);
       } catch (error) {
-        this.addStatus(
-          `Could not persist prompt attribution: ${error instanceof Error ? error.message : String(error)}`,
-          "warning",
-        );
+        this.addStatus(`Could not persist prompt attribution: ${boundedError(error).message}`, "warning");
       }
       return { accepted: true, ...(runResult ? { runResult } : {}) };
     } catch (error) {
-      const acceptedRun =
-        error instanceof SubagentBackendError && error.acceptedRun?.runtime === "cursor-cloud"
-          ? error.acceptedRun
-          : undefined;
-      // Agent.send can accept and emit a run before the cancellation check makes
-      // backend.prompt reject. Retain that run identity for terminal inspection.
-      if (acceptedRun && !this.isSettlingOrSettled(acceptedRun)) this.activateRun(acceptedRun);
-      if (acceptedRun && dispatch && startsRun) dispatch.run = acceptedRun;
-      if (acceptedRun && error instanceof SubagentBackendError && error.code === "CANCELLED") {
-        this.cancelledCursorParentRuns.add(this.runKey(acceptedRun));
-        await this.discardCancelledCursorCompletionIfAborted(acceptedRun).catch(() => {});
-      }
       this.lastSubmissionError = boundedError(error);
-      if (startsRun && !this.activeRun) {
-        this.interruptPending = false;
-        this.releaseRunSlot();
-      }
-      if (startsRun) {
+      if (sendAsPrompt) {
         if (this.activeRun) {
           this.state.busy = true;
           this.state.phase = signal?.aborted ? "Aborting…" : "Finishing…";
         } else {
           this.state.busy = wasBusy;
           this.state.phase = "Prompt was not accepted";
+          this.releaseRunSlot();
         }
       }
       this.addStatus(this.lastSubmissionError.message, "error");
-      return { accepted: false, ...(acceptedRun ? { acceptedRun } : {}) };
+      return { accepted: false };
     } finally {
       this.commandPending = false;
-      if (dispatch && startsRun && this.parentPromptDispatch === dispatch) {
-        this.parentPromptDispatch = previousParentPromptDispatch;
-      }
+      if (!this.activeRun && !this.interruptPromise) this.interruptPending = false;
+      if (this.parentPromptDispatch === dispatch) this.parentPromptDispatch = undefined;
     }
   }
 
@@ -1105,24 +620,45 @@ export class SubagentSessionController {
   }
 
   async interrupt(): Promise<void> {
-    if (!this.state.busy || !this.state.connected || this.interruptPending) return;
+    this.historyReturnInvalidated = true;
+    this.clearReturnCandidate();
+    this.parentCancellation?.abort(new Error("Subagent response aborted"));
+    await this.abortBackendRun();
+  }
+
+  private async abortBackendRun(): Promise<void> {
+    if (this.interruptPromise) return this.interruptPromise;
+    if (!this.state.busy || !this.state.connected || this.interruptPending || this.stopping) return;
     this.interruptPending = true;
+    this.clearReturnCandidate();
+    if (this.activeRun) {
+      const accumulator = this.getActiveRunAccumulator(this.activeRun);
+      if (accumulator) accumulator.failure ??= new Error("Subagent response aborted");
+    }
     this.state.phase = "Aborting…";
     this.touch();
+    const interrupt = (async () => {
+      try {
+        this.restoreClearedQueue(await this.backend.clearQueue?.());
+      } catch {
+        // An unavailable clear_queue command must not prevent abort.
+      }
+      try {
+        await this.backend.abort();
+      } catch (error) {
+        this.interruptPending = false;
+        this.addStatus(boundedError(error).message, "error");
+      }
+    })();
+    this.interruptPromise = interrupt;
     try {
-      this.restoreClearedQueue(await this.backend.clearQueue?.());
-    } catch {
-      // An older or unavailable clear_queue command must not prevent abort.
-    }
-    try {
-      await this.backend.abort();
-    } catch (error) {
-      this.interruptPending = false;
-      this.addStatus(error instanceof Error ? error.message : String(error), "error");
+      await interrupt;
+    } finally {
+      if (this.interruptPromise === interrupt) this.interruptPromise = undefined;
+      if (!this.activeRun && !this.commandPending) this.interruptPending = false;
     }
   }
 
-  /** Restore Pi queue text before abort removes the active turn. */
   private restoreClearedQueue(queue: SubagentClearedQueue | undefined): void {
     if (!queue) return;
     const queuedText = [...queue.steering, ...queue.followUp].filter((text) => text.trim()).join("\n\n");
@@ -1139,7 +675,11 @@ export class SubagentSessionController {
   }
 
   returnText(): string | undefined {
-    if (this.parentRequestCount > 0) {
+    if (this.options.canReturnResult?.() === false) {
+      this.setTransientStatus("The latest run has no completed, saved result to return.", "warning");
+      return undefined;
+    }
+    if (this.parentCancellation) {
       this.setTransientStatus("This response will return to the parent agent automatically.", "info");
       return undefined;
     }
@@ -1157,13 +697,13 @@ export class SubagentSessionController {
   async selectModel(): Promise<void> {
     if (!this.canChangeRuntime("model", "model", this.backend.capabilities.modelControls)) return;
     try {
-      const availableModels = await this.backend.getAvailableModels();
+      const available = await this.backend.getAvailableModels();
       const scope = this.options.scopedModels;
       const models =
         scope.length === 0
-          ? availableModels
+          ? available
           : scope.flatMap((scoped) => {
-              const model = availableModels.find(
+              const model = available.find(
                 (candidate) => candidate.provider === scoped.provider && candidate.id === scoped.id,
               );
               return model ? [model] : [];
@@ -1172,15 +712,13 @@ export class SubagentSessionController {
         this.setTransientStatus("No subagent model is available in the parent model scope.", "warning");
         return;
       }
-
       const choices = models.map((model) => `${model.name ? `${model.name} — ` : ""}${model.provider}/${model.id}`);
       const selected = await (this.latestPanelAttachment()?.ctx ?? this.ctx).ui.select(
         "Select subagent model",
         choices,
       );
       if (!selected) return;
-      const index = choices.indexOf(selected);
-      const model = models[index];
+      const model = models[choices.indexOf(selected)];
       if (!model) return;
       this.state.phase = "Changing model…";
       this.touch();
@@ -1193,7 +731,7 @@ export class SubagentSessionController {
       await this.refreshState();
       this.addStatus(`Subagent model: ${model.provider}/${model.id}`, "info");
     } catch (error) {
-      this.addStatus(error instanceof Error ? error.message : String(error), "error");
+      this.addStatus(boundedError(error).message, "error");
     }
   }
 
@@ -1210,7 +748,7 @@ export class SubagentSessionController {
       await this.refreshState();
       this.addStatus(`Subagent model: ${result.model.provider}/${result.model.id}`, "info");
     } catch (error) {
-      this.addStatus(error instanceof Error ? error.message : String(error), "error");
+      this.addStatus(boundedError(error).message, "error");
     }
   }
 
@@ -1225,7 +763,7 @@ export class SubagentSessionController {
       this.state.thinking = result.level;
       this.addStatus(`Subagent thinking: ${result.level}`, "info");
     } catch (error) {
-      this.addStatus(error instanceof Error ? error.message : String(error), "error");
+      this.addStatus(boundedError(error).message, "error");
     }
   }
 
@@ -1248,10 +786,6 @@ export class SubagentSessionController {
       this.setTransientStatus("The subagent process is not connected.", "error");
       return false;
     }
-    if (this.state.readOnly) {
-      this.setTransientStatus(`This completed result is read-only. Return it before changing its ${label}.`, "warning");
-      return false;
-    }
     if (this.state.busy) {
       this.setTransientStatus(`Wait for the subagent to settle before changing its ${label}.`, "warning");
       return false;
@@ -1263,12 +797,8 @@ export class SubagentSessionController {
     return true;
   }
 
-  /** Cancel only the caller's wait, not a shared queue or startup operation. */
-  private async waitForPromptOperation(operation: Promise<void>, signal?: AbortSignal): Promise<void> {
-    if (!signal) {
-      await operation;
-      return;
-    }
+  /** Cancel only this wait. The shared startup operation remains available. */
+  private async waitForPromptOperation(operation: Promise<void>, signal: AbortSignal): Promise<void> {
     let abort: (() => void) | undefined;
     try {
       await Promise.race([
@@ -1284,34 +814,32 @@ export class SubagentSessionController {
     }
   }
 
-  private waitForSettlement(
-    after: number,
-    signal?: AbortSignal,
-  ): { waiter: SettlementWaiter; promise: Promise<Omit<SubagentPromptCompletion, "usage">> } {
+  private waitForSettlement(signal: AbortSignal): {
+    waiter: SettlementWaiter;
+    promise: Promise<Omit<SubagentPromptCompletion, "usage">>;
+  } {
     let waiter!: SettlementWaiter;
     const promise = new Promise<Omit<SubagentPromptCompletion, "usage">>((resolve, reject) => {
       const abort = () => {
         this.settledWaiters.delete(waiter);
-        void this.interrupt();
-        reject(signal?.reason instanceof Error ? signal.reason : new Error("Subagent prompt aborted"));
+        void this.abortBackendRun();
+        reject(signal.reason instanceof Error ? signal.reason : new Error("Subagent prompt aborted"));
       };
       waiter = {
-        after,
         resolve: (value) => {
-          signal?.removeEventListener("abort", abort);
+          signal.removeEventListener("abort", abort);
           resolve(value);
         },
         reject: (error) => {
-          signal?.removeEventListener("abort", abort);
+          signal.removeEventListener("abort", abort);
           reject(error);
         },
       };
-      if (signal?.aborted) {
-        abort();
-        return;
+      if (signal.aborted) abort();
+      else {
+        signal.addEventListener("abort", abort, { once: true });
+        this.settledWaiters.add(waiter);
       }
-      if (signal) signal.addEventListener("abort", abort, { once: true });
-      this.settledWaiters.add(waiter);
     });
     return { waiter, promise };
   }
@@ -1325,73 +853,14 @@ export class SubagentSessionController {
     }
     waiter.run = result.run;
     const settled = this.settledRuns.get(this.runKey(result.run));
-    if (settled) {
-      this.settleWaiter(waiter, settled);
-      return;
-    }
-    if (this.settlingRuns.has(this.runKey(result.run))) return;
-    this.activateRun(result.run);
-  }
-
-  private resolveSettledWaiters(run: SubagentRun, settled: SettledRun): void {
-    for (const waiter of [...this.settledWaiters]) {
-      if (!waiter.run || this.runKey(waiter.run) !== this.runKey(run)) continue;
-      this.settleWaiter(waiter, settled);
-    }
-  }
-
-  private resolveResponseWaiters(run: SubagentRun): void {
-    const accumulator = this.getActiveRunAccumulator(run);
-    if (!accumulator?.hadAssistant || accumulator.assistantStopReason !== "stop" || !accumulator.assistantText.trim()) {
-      return;
-    }
-    const waiters = [...this.settledWaiters].filter(
-      (waiter) => waiter.run && this.runKey(waiter.run) === this.runKey(run),
-    );
-    if (waiters.length === 0) return;
-
-    const fallback: SettledRun = accumulator.failure ?? {
-      text: accumulator.assistantText,
-      responseProduced: true,
-      handledWithoutAgent: false,
-      ...(accumulator.assistantStopReason ? { stopReason: accumulator.assistantStopReason } : {}),
-    };
-    void this.resolveResponseWaitersInternal(run, waiters, fallback);
-  }
-
-  private async resolveResponseWaitersInternal(
-    run: SubagentRun,
-    waiters: readonly SettlementWaiter[],
-    fallback: SettledRun,
-  ): Promise<void> {
-    let response = fallback;
-    try {
-      const completion = this.backend.getRunCompletion ? await this.backend.getRunCompletion(run) : undefined;
-      if (completion) response = this.settlementFromCompletion(completion, fallback);
-    } catch {
-      // The normalized response remains available when authoritative retrieval fails.
-    }
-    for (const waiter of waiters) {
-      if (!this.settledWaiters.has(waiter)) continue;
-      if (!waiter.run || this.runKey(waiter.run) !== this.runKey(run)) continue;
-      this.settleWaiter(waiter, response);
-    }
+    if (settled) this.settleWaiter(waiter, settled);
+    else if (!this.settlingRuns.has(this.runKey(result.run))) this.activateRun(result.run);
   }
 
   private settleWaiter(waiter: SettlementWaiter, settled: SettledRun): void {
     this.settledWaiters.delete(waiter);
     if (settled instanceof Error) waiter.reject(settled);
     else waiter.resolve(settled);
-  }
-
-  private rememberSettledRun(run: SubagentRun, settled: SettledRun): void {
-    const key = this.runKey(run);
-    this.settledRuns.set(key, settled);
-    while (this.settledRuns.size > MAX_REMEMBERED_SETTLED_RUNS) {
-      const first = this.settledRuns.keys().next().value;
-      if (first === undefined) break;
-      this.settledRuns.delete(first);
-    }
   }
 
   private runKey(run: SubagentRun): string {
@@ -1404,114 +873,38 @@ export class SubagentSessionController {
   }
 
   private activateRun(run: SubagentRun): void {
-    if (this.parentPromptDispatch && !this.parentPromptDispatch.run) this.parentPromptDispatch.run = run;
     if (this.isSettlingOrSettled(run)) return;
-    if (this.activeRun && this.runKey(this.activeRun) !== this.runKey(run)) return;
-    const isNewRun = !this.activeRun;
+    if (this.activeRun && !this.isActiveRun(run)) return;
+    if (this.parentPromptDispatch && !this.parentPromptDispatch.run) this.parentPromptDispatch.run = run;
+    const isNew = !this.activeRun;
     this.activeRun = run;
     this.state.run = run;
     this.state.lastRun = run;
     this.state.canFollowUp = false;
-    if (isNewRun) {
+    if (isNew) {
+      this.historyReturnInvalidated = true;
       this.state.durationMs = undefined;
-      if (this.backend.runtime === "cursor-cloud") this.panelObservedCursorTerminalRunKey = undefined;
-      this.replaceCursorRunDetails(run);
+      this.clearReturnCandidate();
     }
     const key = this.runKey(run);
     if (!this.runStartedAt.has(key)) this.runStartedAt.set(key, Date.now());
-    if (!this.isParentOwned(run)) this.clearObservationOnlyReturnState();
-    this.getRunAccumulator(run);
-  }
-
-  /** Replace terminal Cursor metadata before a new run can render stale values. */
-  private replaceCursorRunDetails(run: SubagentRun, completion?: SubagentRunCompletion): void {
-    if (this.backend.runtime !== "cursor-cloud") return;
-    const previous = this.state.details;
-    this.state.details = boundedPanelDetails({
-      ...(previous?.agent ? { agent: previous.agent } : {}),
-      run: { id: run.id },
-      ...(previous?.repositories?.length ? { repositories: previous.repositories } : {}),
-      ...(completion?.artifacts?.length ? { artifacts: completion.artifacts } : {}),
-      ...(completion?.runtimeWarnings?.length
-        ? { runtimeWarnings: completion.runtimeWarnings }
-        : previous?.runtimeWarnings?.length
-          ? { runtimeWarnings: previous.runtimeWarnings }
-          : {}),
-      ...(completion?.policyWarnings?.length ? { policyWarnings: completion.policyWarnings } : {}),
-    });
-  }
-
-  private isParentOwned(run: SubagentRun): boolean {
-    return run.parentOwned !== false;
-  }
-
-  /** Retain a live terminal Cursor observation only for the attached panel that saw it. */
-  private observeCursorTerminalRunInPanel(run: SubagentRun): void {
-    if (
-      this.backend.runtime !== "cursor-cloud" ||
-      this.startingBackend ||
-      !this.isParentOwned(run) ||
-      this.panelAttachments.size === 0
-    )
-      return;
-    const key = this.runKey(run);
-    if (this.retainedCursorResultRunKey === key) return;
-    this.panelObservedCursorTerminalRunKey = key;
-  }
-
-  /** Apply durable delivery safety unless this panel observed the exact terminal run. */
-  private reconcileCursorReadOnly(pendingResult: SubagentRun | undefined): void {
-    if (this.backend.runtime !== "cursor-cloud") return;
-    if (!pendingResult) {
-      this.retainedCursorResultRunKey = undefined;
-      this.state.readOnly = false;
-      return;
-    }
-    const key = this.runKey(pendingResult);
-    const observedInPanel =
-      this.panelAttachments.size > 0 &&
-      this.panelObservedCursorTerminalRunKey === key &&
-      this.retainedCursorResultRunKey !== key;
-    if (!observedInPanel) this.retainedCursorResultRunKey = key;
-    this.state.readOnly = !observedInPanel;
-    if (this.state.readOnly) this.state.canFollowUp = false;
-  }
-
-  /** Drop a panel-only observation so a later open must deliver the durable result. */
-  private clearPanelObservedCursorResult(): void {
-    if (!this.panelObservedCursorTerminalRunKey) return;
-    const observedKey = this.panelObservedCursorTerminalRunKey;
-    this.panelObservedCursorTerminalRunKey = undefined;
-    this.retainedCursorResultRunKey = observedKey;
-    this.state.readOnly = true;
-    this.state.canFollowUp = false;
-    this.touch();
-  }
-
-  /** An external observation must never reuse a prior local panel return value. */
-  private clearObservationOnlyReturnState(): void {
-    this.state.lastCompletedAssistantText = undefined;
-    this.state.canFollowUp = false;
-    this.latestSettled = undefined;
   }
 
   private beginRun(run: SubagentRun): RunAccumulator | undefined {
-    if (this.isSettlingOrSettled(run)) return undefined;
-    if (this.activeRun && this.runKey(this.activeRun) !== this.runKey(run)) return undefined;
+    if (this.isSettlingOrSettled(run) || (this.activeRun && !this.isActiveRun(run))) return undefined;
     this.activateRun(run);
-    const accumulator = this.getRunAccumulator(run);
-    if (!accumulator.started) {
-      accumulator.started = true;
-      accumulator.assistantText = "";
-      accumulator.assistantStopReason = undefined;
-      accumulator.hadAssistant = false;
-      accumulator.failure = undefined;
-      accumulator.activeAssistant = undefined;
-      accumulator.toolsById.clear();
-      accumulator.policyWarnings.length = 0;
-      accumulator.truncationReported = false;
-      accumulator.compactionStarted = false;
+    const key = this.runKey(run);
+    let accumulator = this.runAccumulators.get(key);
+    if (!accumulator) {
+      accumulator = {
+        assistantText: "",
+        hadAssistant: false,
+        toolsById: new Map(),
+        truncationReported: false,
+      };
+      this.runAccumulators.set(key, accumulator);
     }
+    if (this.interruptPending) accumulator.failure ??= new Error("Subagent response aborted");
     return accumulator;
   }
 
@@ -1520,28 +913,8 @@ export class SubagentSessionController {
   }
 
   private getActiveRunAccumulator(run: SubagentRun): RunAccumulator | undefined {
-    return this.isActiveRun(run) ? this.getRunAccumulator(run) : undefined;
-  }
-
-  private getRunAccumulator(run: SubagentRun): RunAccumulator {
-    const key = this.runKey(run);
-    let accumulator = this.runAccumulators.get(key);
-    if (!accumulator) {
-      accumulator = {
-        started: false,
-        assistantText: "",
-        assistantStopReason: undefined,
-        hadAssistant: false,
-        failure: undefined,
-        activeAssistant: undefined,
-        toolsById: new Map(),
-        policyWarnings: [],
-        truncationReported: false,
-        compactionStarted: false,
-      };
-      this.runAccumulators.set(key, accumulator);
-    }
-    return accumulator;
+    if (!this.isActiveRun(run)) return undefined;
+    return this.runAccumulators.get(this.runKey(run)) ?? this.beginRun(run);
   }
 
   private reportRunTruncation(accumulator: RunAccumulator): void {
@@ -1551,7 +924,8 @@ export class SubagentSessionController {
   }
 
   private completeHandledPrompt(): void {
-    this.interruptPending = false;
+    if (!this.interruptPromise) this.interruptPending = false;
+    this.clearReturnCandidate();
     this.latestSettled = { text: "", responseProduced: false, handledWithoutAgent: true };
     this.state.busy = false;
     this.releaseRunSlot();
@@ -1563,72 +937,22 @@ export class SubagentSessionController {
   }
 
   private settlementFromCompletion(completion: SubagentRunCompletion, fallback: SettledRun): SettledRun {
-    const fallbackCompletion = fallback instanceof Error ? undefined : fallback;
-    const stopReason = completion.stopReason ?? fallbackCompletion?.stopReason;
-    if (stopReason === "error") {
-      return boundedError(
-        completion.errorMessage || (fallback instanceof Error ? fallback.message : "Subagent response failed"),
-      );
-    }
+    // A report cannot turn a failed or aborted run into a successful run.
+    if (fallback instanceof Error) return fallback;
+    const stopReason = completion.stopReason ?? fallback.stopReason;
+    if (stopReason === "error") return boundedError(completion.errorMessage || "Subagent response failed");
     if (stopReason === "aborted") return new Error("Subagent response aborted");
-    if (fallback instanceof Error && completion.stopReason === undefined) return fallback;
-    const text = capAuthoritativeCompletionText(completion.text);
+    const text = capAuthoritativeCompletionText(
+      completion.report?.result ?? completion.report?.summary ?? completion.text,
+    );
     return {
       text: text.text,
-      responseProduced: completion.responseProduced,
+      responseProduced: completion.report !== undefined || completion.responseProduced,
       handledWithoutAgent: false,
+      ...(completion.report ? { report: completion.report } : {}),
       ...(stopReason ? { stopReason } : {}),
-      ...(completion.artifacts?.length ? { artifacts: completion.artifacts } : {}),
-      ...(completion.policyWarnings?.length
-        ? { policyWarnings: [...new Set(completion.policyWarnings)].slice(0, 4) }
-        : {}),
-      ...(completion.runtimeWarnings?.length
-        ? { runtimeWarnings: [...new Set(completion.runtimeWarnings)].slice(0, 4) }
-        : {}),
       ...(completion.truncated || text.truncated ? { truncated: true as const } : {}),
     };
-  }
-
-  /** Clear only a confirmed aborted Cursor completion after parent cancellation. */
-  private async discardCancelledCursorCompletionIfAborted(run: SubagentRun): Promise<void> {
-    if (this.backend.runtime !== "cursor-cloud" || !this.backend.getRunCompletion) return;
-    const completion = await this.backend.getRunCompletion(run);
-    if (completion?.stopReason !== "aborted") return;
-    await this.markCursorRunCompletionDelivered(run);
-  }
-
-  /** Return a durable Cursor result before a new parent prompt can dispatch. */
-  private async consumeCursorPendingResult(
-    signal?: AbortSignal,
-  ): Promise<{ readonly run: SubagentRun; readonly completion: SubagentPromptCompletion } | undefined> {
-    const run = this.pendingCursorResult;
-    if (this.backend.runtime !== "cursor-cloud" || !run || !this.backend.getRunCompletion) return undefined;
-    const completion = await this.backend.getRunCompletion(run);
-    if (!completion) {
-      throw new SubagentBackendError(
-        "BACKEND_FAILED",
-        "Cursor Cloud has an undelivered result that could not be recovered. Open the subagent or refresh status before retrying.",
-        "cursor-cloud",
-      );
-    }
-    const settled = this.settlementFromCompletion(completion, {
-      text: "",
-      responseProduced: false,
-      handledWithoutAgent: false,
-    });
-    this.state.durationMs = normalizeSubagentRunDurationMs(completion.durationMs);
-    this.rememberAuthoritativeCursorSettlement(run, settled);
-    if (signal?.aborted) {
-      if (completion.stopReason === "aborted") await this.markCursorRunCompletionDelivered(run);
-      throw signal.reason instanceof Error ? signal.reason : new Error("Subagent prompt aborted");
-    }
-    if (settled instanceof Error) {
-      // A terminal Cursor error still needs a post-persistence receipt. Keep its
-      // durable completion until the caller returns the failure ToolResult.
-      this.exposeCursorCompletionForDelivery(run);
-      throw settled;
-    }
-    return { run, completion: { ...settled, usage: completion.usage ?? {} } };
   }
 
   private async finalizeRunSettlement(
@@ -1636,100 +960,51 @@ export class SubagentSessionController {
     fallback: SettledRun,
     sequence: number,
     epoch: number,
-    aborted = false,
+    aborted: boolean,
   ): Promise<void> {
-    const parentOwned = this.isParentOwned(run);
-    let settled = parentOwned
-      ? fallback
-      : {
-          text: "",
-          responseProduced: false,
-          handledWithoutAgent: false,
-        };
-    let completion: SubagentRunCompletion | undefined;
+    let settled = fallback;
     try {
-      completion = parentOwned && this.backend.getRunCompletion ? await this.backend.getRunCompletion(run) : undefined;
-      if (completion) {
-        settled = this.settlementFromCompletion(completion, fallback);
-        this.rememberAuthoritativeCursorSettlement(run, settled);
-      }
+      const completion = await this.backend.getRunCompletion?.(run);
+      if (completion) settled = this.settlementFromCompletion(completion, fallback);
     } catch (error) {
-      const failure = boundedError(error);
-      if (!this.stopping && epoch === this.settlementEpoch && !this.activeRun) {
-        this.addStatus(boundedError(`Could not read full subagent completion: ${failure.message}`).message, "warning");
+      if (!this.stopping && epoch === this.settlementEpoch) {
+        this.addStatus(`Could not read full subagent completion: ${boundedError(error).message}`, "warning");
       }
     }
-    if (aborted) {
-      settled =
-        fallback instanceof Error
-          ? fallback
-          : settled instanceof Error
-            ? settled
-            : new Error("Subagent response aborted");
-    }
+    if (aborted && !(settled instanceof Error)) settled = new Error("Subagent response aborted");
     if (this.stopping || epoch !== this.settlementEpoch) return;
-
-    const runKey = this.runKey(run);
-    const startedAt = this.runStartedAt.get(runKey);
-    this.runStartedAt.delete(runKey);
-    if (this.backend.runtime === "cursor-cloud") {
-      this.state.durationMs = normalizeSubagentRunDurationMs(completion?.durationMs);
-      this.replaceCursorRunDetails(run, completion);
-    } else if (startedAt !== undefined) {
-      this.state.durationMs = Math.max(0, Date.now() - startedAt);
-    } else {
-      this.state.durationMs = undefined;
+    const key = this.runKey(run);
+    const startedAt = this.runStartedAt.get(key);
+    this.runStartedAt.delete(key);
+    this.settlingRuns.delete(key);
+    this.settledRuns.set(key, settled);
+    while (this.settledRuns.size > MAX_REMEMBERED_SETTLED_RUNS) {
+      const oldest = this.settledRuns.keys().next().value;
+      if (oldest === undefined) break;
+      this.settledRuns.delete(oldest);
     }
-    if (this.cancelledCursorParentRuns.has(runKey)) {
-      this.cancelledCursorParentRuns.delete(runKey);
-      // Parent cancellation is not a result delivery. It can clear only an
-      // authoritative aborted completion, which makes task and persistent
-      // agents reusable without replaying a cancellation as a follow-up.
-      if (completion?.stopReason === "aborted") {
-        try {
-          await this.markCursorRunCompletionDelivered(run);
-        } catch {
-          // Keep the durable completion if local persistence did not finish.
-        }
-      }
+    for (const waiter of [...this.settledWaiters]) {
+      if (waiter.run && this.runKey(waiter.run) === key) this.settleWaiter(waiter, settled);
     }
-
-    this.settlingRuns.delete(runKey);
-    this.rememberSettledRun(run, settled);
-    this.resolveSettledWaiters(run, settled);
-    const isLatestSettlement = sequence >= this.latestSettledSequence;
-    if (isLatestSettlement) {
+    const isLatest = sequence >= this.latestSettledSequence;
+    if (isLatest) {
       this.latestSettledSequence = sequence;
       this.latestSettled = settled;
     }
-    if (!this.activeRun) {
-      this.interruptPending = false;
+    if (!this.activeRun && this.settlingRuns.size === 0) {
+      if (!this.interruptPromise) this.interruptPending = false;
       this.state.busy = false;
       this.releaseRunSlot();
-      this.state.canFollowUp = parentOwned && !this.state.readOnly && this.backend.capabilities.settledFollowUp;
+      if (isLatest) this.state.durationMs = startedAt === undefined ? undefined : Math.max(0, Date.now() - startedAt);
       this.state.phase = "Ready for another prompt";
-      if (!parentOwned) {
-        this.clearObservationOnlyReturnState();
-      } else if (
-        isLatestSettlement &&
-        !(settled instanceof Error) &&
-        settled.stopReason === "stop" &&
-        settled.text.trim()
-      ) {
-        this.state.lastCompletedAssistantText = settled.text;
+      if (isLatest) {
+        this.state.lastCompletedAssistantText = completedReturnText(settled);
+        if (!(settled instanceof Error) && settled.report) this.appendReport(settled.report);
       }
       void this.refreshStats();
     }
     this.settledRevision++;
     this.touch();
-  }
-
-  private rejectWaitersAfter(after: number, error: Error): void {
-    for (const waiter of [...this.settledWaiters]) {
-      if (waiter.after !== after) continue;
-      this.settledWaiters.delete(waiter);
-      waiter.reject(error);
-    }
   }
 
   private rejectSettledWaiters(error: Error): void {
@@ -1740,126 +1015,93 @@ export class SubagentSessionController {
   private async hydrateMessages(): Promise<void> {
     const messages = await this.backend.getHistory();
     if (this.stopping || messages.length === 0 || this.state.items.length > 0) return;
-
-    const hydratedUsers = messages.flatMap((message, messageIndex) =>
-      message.role === "user" && message.text ? [{ messageIndex, text: message.text }] : [],
-    );
-    const sourceByMessageIndex = new Map<number, TranscriptPromptSource>();
-    let attributionCursor = this.promptAttributions.length - 1;
-    for (let index = hydratedUsers.length - 1; index >= 0; index--) {
-      const user = hydratedUsers[index]!;
-      const fingerprint = promptFingerprint(user.text);
-      let matchedAttribution = -1;
-      for (let candidate = attributionCursor; candidate >= 0; candidate--) {
-        if (this.promptAttributions[candidate]?.fingerprint === fingerprint) {
-          matchedAttribution = candidate;
-          break;
-        }
-      }
-      if (matchedAttribution >= 0) {
-        sourceByMessageIndex.set(user.messageIndex, this.promptAttributions[matchedAttribution]!.source);
-        attributionCursor = matchedAttribution - 1;
-      } else {
-        sourceByMessageIndex.set(user.messageIndex, this.options.mode === "fork" ? "context" : "unknown");
+    const sources = new Map<number, TranscriptPromptSource>();
+    let cursor = this.promptAttributions.length - 1;
+    for (let index = messages.length - 1; index >= 0; index--) {
+      const message = messages[index];
+      if (message?.role !== "user") continue;
+      const fingerprint = promptFingerprint(message.text);
+      for (let candidate = cursor; candidate >= 0; candidate--) {
+        const attribution = this.promptAttributions[candidate];
+        if (attribution?.fingerprint !== fingerprint) continue;
+        sources.set(index, attribution.source);
+        cursor = candidate - 1;
+        break;
       }
     }
-
-    for (const [messageIndex, message] of messages.entries()) {
+    let currentReport: SubagentReport | undefined;
+    let rejectedReport = false;
+    let failedResponse = false;
+    for (const [index, message] of messages.entries()) {
       if (message.role === "user") {
+        this.clearReturnCandidate();
+        currentReport = undefined;
+        rejectedReport = false;
+        failedResponse = false;
         this.appendItem({
           kind: "user",
           text: boundedTranscriptText(message.text),
           mode: "prompt",
-          source: sourceByMessageIndex.get(messageIndex) ?? (this.options.mode === "fork" ? "context" : "unknown"),
+          source: sources.get(index) ?? (this.options.mode === "fork" ? "context" : "unknown"),
         });
-        continue;
+      } else if (message.role === "report") {
+        this.clearReturnCandidate();
+        currentReport = message.report;
+        rejectedReport = currentReport === undefined;
+        if (currentReport) {
+          this.appendReport(currentReport);
+          if (!failedResponse && currentReport.outcome === "completed") {
+            this.state.lastCompletedAssistantText = currentReport.result ?? currentReport.summary;
+          }
+        } else this.addStatus(message.errorMessage ?? "The saved subagent report is invalid.", "error");
+      } else {
+        this.clearReturnCandidate();
+        this.appendItem({
+          kind: "assistant",
+          text: boundedTranscriptText(message.text),
+          thinking: boundedTranscriptText(message.thinking),
+          streaming: false,
+          ...(message.stopReason ? { stopReason: message.stopReason } : {}),
+          ...(message.errorMessage ? { errorMessage: boundedError(message.errorMessage).message } : {}),
+        });
+        if (message.stopReason === "error" || message.stopReason === "aborted") failedResponse = true;
+        if (!failedResponse && !rejectedReport && message.stopReason === "stop" && message.text.trim()) {
+          this.state.lastCompletedAssistantText = currentReport
+            ? currentReport.outcome === "completed"
+              ? (currentReport.result ?? currentReport.summary)
+              : undefined
+            : message.text;
+        }
       }
-      const item: AssistantItem = {
-        kind: "assistant",
-        text: boundedTranscriptText(message.text),
-        thinking: boundedTranscriptText(message.thinking),
-        streaming: false,
-        ...(message.stopReason ? { stopReason: message.stopReason } : {}),
-        ...(message.errorMessage ? { errorMessage: boundedError(message.errorMessage).message } : {}),
-      };
-      this.appendItem(item);
-      if (item.stopReason === "stop" && message.text.trim()) this.state.lastCompletedAssistantText = message.text;
     }
+    if (this.historyReturnInvalidated) this.clearReturnCandidate();
   }
 
   private async refreshState(): Promise<void> {
     const state = await this.backend.getState();
+    if (this.stopping) return;
     this.applyBackendState(state);
     this.touch();
   }
 
   private applyBackendState(state: SubagentBackendState): void {
-    this.pendingCursorResult = state.pendingResult;
     this.state.connection = state.connection;
-    this.state.details = boundedPanelDetails(state.details);
     this.backendControlAvailability = {
       model: state.controlAvailability?.model ?? true,
       thinking: state.controlAvailability?.thinking ?? true,
     };
     if (state.run) this.activateRun(state.run);
-    if (
-      this.backend.runtime === "cursor-cloud" &&
-      state.pendingResult &&
-      this.activeRun &&
-      this.runKey(this.activeRun) === this.runKey(state.pendingResult)
-    ) {
-      this.observeCursorTerminalRunInPanel(state.pendingResult);
-    }
-    this.reconcileCursorReadOnly(state.pendingResult);
-    if (
-      this.backend.runtime === "cursor-cloud" &&
-      this.activeRun &&
-      this.state.details?.run?.id !== this.activeRun.id
-    ) {
-      this.replaceCursorRunDetails(this.activeRun);
-    }
-    // Cursor durable reconciliation is authoritative. It can settle a run while
-    // this connected controller still has a stale local observer. Do not only
-    // clear the active run: a parent waiter still needs the retained completion.
-    if (!state.run && this.backend.runtime === "cursor-cloud" && this.activeRun) {
-      const activeRun = this.activeRun;
-      if (state.pendingResult && this.runKey(state.pendingResult) === this.runKey(activeRun)) {
-        const accumulator = this.runAccumulators.get(this.runKey(activeRun));
-        const fallback: SettledRun = this.isParentOwned(activeRun)
-          ? (accumulator?.failure ?? {
-              text: accumulator?.assistantText ?? "",
-              responseProduced: accumulator?.hadAssistant ?? false,
-              handledWithoutAgent: false,
-              ...(accumulator?.assistantStopReason ? { stopReason: accumulator.assistantStopReason } : {}),
-              ...(accumulator?.policyWarnings.length ? { policyWarnings: [...accumulator.policyWarnings] } : {}),
-            })
-          : { text: "", responseProduced: false, handledWithoutAgent: false };
-        this.activeRun = undefined;
-        this.state.run = undefined;
-        this.state.busy = true;
-        this.state.phase = "Finalizing turn…";
-        this.settlingRuns.add(this.runKey(activeRun));
-        this.runAccumulators.delete(this.runKey(activeRun));
-        const sequence = ++this.settlementSequence;
-        const epoch = this.settlementEpoch;
-        void this.finalizeRunSettlement(activeRun, fallback, sequence, epoch);
-      } else {
-        this.runAccumulators.delete(this.runKey(activeRun));
-        this.activeRun = undefined;
-        this.state.run = undefined;
-        this.releaseRunSlot();
-      }
-    }
     if (state.model) this.state.model = state.model;
     this.state.sessionFile = this.backend.capabilities.sessionFile ? state.sessionFile : undefined;
     this.state.thinking = state.thinkingLevel;
-    // A state refresh for a settled run must not clear a newer active run.
-    if (!this.activeRun || (state.run && this.isActiveRun(state.run))) {
+    // A delayed idle read must not clear a newer run or its finalization gate.
+    if (!this.activeRun && this.settlingRuns.size === 0 && !this.commandPending) {
       this.state.busy = state.isStreaming || state.isCompacting;
     }
   }
 
   private handleEvent(event: SubagentBackendEvent): void {
+    if (this.stopping || this.state.lifecycle === "failed" || this.state.lifecycle === "stopped") return;
     switch (event.type) {
       case "extension_ui_request":
         if (!this.backend.capabilities.extensionUi) {
@@ -1879,13 +1121,12 @@ export class SubagentSessionController {
         this.state.phase = this.state.busy ? "Subagent is working…" : "Ready for another prompt";
         this.touch();
         return;
-      case "run_started": {
+      case "run_started":
         if (!this.beginRun(event.run)) return;
         this.state.busy = true;
         this.state.phase = "Subagent is working…";
         this.touch();
         return;
-      }
       case "run_ended":
         if (!this.isActiveRun(event.run)) return;
         this.state.phase = event.willRetry ? "Turn ended; retrying…" : "Finishing…";
@@ -1894,18 +1135,12 @@ export class SubagentSessionController {
       case "run_settled": {
         const accumulator = this.getActiveRunAccumulator(event.run);
         if (!accumulator) return;
-        this.observeCursorTerminalRunInPanel(event.run);
-        const parentOwned = this.isParentOwned(event.run);
-        const aborted = this.backend.runtime === "pi" && parentOwned && event.aborted === true;
-        const fallback: SettledRun = parentOwned
-          ? (accumulator.failure ?? {
-              text: accumulator.assistantText,
-              responseProduced: accumulator.hadAssistant,
-              handledWithoutAgent: false,
-              ...(accumulator.assistantStopReason ? { stopReason: accumulator.assistantStopReason } : {}),
-              ...(accumulator.policyWarnings.length ? { policyWarnings: [...accumulator.policyWarnings] } : {}),
-            })
-          : { text: "", responseProduced: false, handledWithoutAgent: false };
+        const fallback: SettledRun = accumulator.failure ?? {
+          text: accumulator.assistantText,
+          responseProduced: accumulator.hadAssistant,
+          handledWithoutAgent: false,
+          ...(accumulator.assistantStopReason ? { stopReason: accumulator.assistantStopReason } : {}),
+        };
         this.activeRun = undefined;
         this.state.run = undefined;
         this.state.busy = true;
@@ -1913,9 +1148,8 @@ export class SubagentSessionController {
         this.settlingRuns.add(this.runKey(event.run));
         this.runAccumulators.delete(this.runKey(event.run));
         const sequence = ++this.settlementSequence;
-        const epoch = this.settlementEpoch;
         this.touch();
-        void this.finalizeRunSettlement(event.run, fallback, sequence, epoch, aborted);
+        void this.finalizeRunSettlement(event.run, fallback, sequence, this.settlementEpoch, event.aborted === true);
         return;
       }
       case "message_started":
@@ -1927,11 +1161,6 @@ export class SubagentSessionController {
       case "message_completed":
         this.handleMessageEnd(event);
         return;
-      case "turn_completed":
-        if (!this.isActiveRun(event.run)) return;
-        this.state.phase = "Turn complete";
-        this.touch();
-        return;
       case "tool_started":
         this.handleToolStart(event);
         return;
@@ -1941,24 +1170,35 @@ export class SubagentSessionController {
       case "tool_completed":
         this.handleToolEnd(event);
         return;
+      case "turn_completed":
+        if (!this.isActiveRun(event.run)) return;
+        this.state.phase = "Turn complete";
+        this.touch();
+        return;
       case "queue_changed":
         if (!this.isActiveRun(event.run)) return;
         if (event.steering || event.followUp)
           this.state.phase = `Queued: ${event.steering} steer, ${event.followUp} follow-up`;
         this.touch();
         return;
-      case "compaction_started": {
-        const accumulator = this.getActiveRunAccumulator(event.run);
-        if (!accumulator) return;
-        accumulator.compactionStarted = true;
+      case "compaction_started":
+        if (!this.isActiveRun(event.run)) return;
         this.state.busy = true;
         this.state.phase = `Compacting (${event.reason})…`;
         this.addStatus(this.state.phase, "warning");
-        if (this.backend.runtime === "pi") this.resolveResponseWaiters(event.run);
         return;
-      }
       case "compaction_completed":
-        this.handleCompactionEnd(event);
+        if (!this.isActiveRun(event.run)) return;
+        this.addUsage(event.usage, false);
+        if (event.errorMessage) this.addStatus(`Compaction failed: ${event.errorMessage}`, "error");
+        else if (event.aborted) this.addStatus("Compaction aborted", "warning");
+        else
+          this.addStatus(
+            `Compaction complete${event.tokensBefore || event.estimatedTokensAfter ? ` (${formatSubagentTokens(event.tokensBefore)} → ~${formatSubagentTokens(event.estimatedTokensAfter)})` : ""}`,
+            "success",
+          );
+        this.state.phase = event.willRetry ? "Compacted; retrying turn…" : "Ready";
+        this.touch();
         return;
       case "retry_started":
         if (!this.isActiveRun(event.run)) return;
@@ -2004,20 +1244,10 @@ export class SubagentSessionController {
         this.setTransientStatus(event.status, "info");
         return;
       case "runtime_warning":
-        if (!this.isParentOwned(event.run) || !this.isActiveRun(event.run)) return;
+      case "policy_warning":
+        if (!this.isActiveRun(event.run)) return;
         this.addStatus(event.warning, "warning");
         return;
-      case "policy_warning": {
-        if (!this.isParentOwned(event.run)) return;
-        const accumulator = this.getActiveRunAccumulator(event.run);
-        if (!accumulator) return;
-        const warning = event.warning.slice(0, MAX_ERROR_CHARS);
-        if (!accumulator.policyWarnings.includes(warning) && accumulator.policyWarnings.length < 4) {
-          accumulator.policyWarnings.push(warning);
-        }
-        this.addStatus(`Cursor Cloud policy warning: ${warning}`, "warning");
-        return;
-      }
       case "thinking_changed":
         this.state.thinking = event.level;
         this.touch();
@@ -2026,18 +1256,15 @@ export class SubagentSessionController {
   }
 
   private handleMessageStart(event: Extract<SubagentBackendEvent, { type: "message_started" }>): void {
-    if (!this.isParentOwned(event.run)) return;
     const accumulator = this.getActiveRunAccumulator(event.run);
     if (!accumulator) return;
     const { message } = event;
+    this.clearReturnCandidate();
     if (message.role === "user") {
       try {
         this.options.onPromptDelivered?.(message.fullTextFingerprint ?? promptFingerprint(message.text));
       } catch (error) {
-        this.addStatus(
-          `Could not persist delivered prompt state: ${error instanceof Error ? error.message : String(error)}`,
-          "warning",
-        );
+        this.addStatus(`Could not persist delivered prompt state: ${boundedError(error).message}`, "warning");
       }
       if (message.truncated) this.reportRunTruncation(accumulator);
       return;
@@ -2056,9 +1283,9 @@ export class SubagentSessionController {
   }
 
   private handleMessageUpdate(event: Extract<SubagentBackendEvent, { type: "message_delta" }>): void {
-    if (!this.isParentOwned(event.run)) return;
     const accumulator = this.getActiveRunAccumulator(event.run);
     if (!accumulator) return;
+    this.clearReturnCandidate();
     if (!accumulator.activeAssistant) {
       accumulator.activeAssistant = { kind: "assistant", text: "", thinking: "", streaming: true };
       this.appendItem(accumulator.activeAssistant);
@@ -2076,61 +1303,45 @@ export class SubagentSessionController {
       this.state.phase = tool ? `Preparing ${tool}…` : "Preparing tool call…";
     }
     if (event.truncated) this.reportRunTruncation(accumulator);
-    // A stream can grow an existing item after appendItem performed its trim.
     this.trimTranscript();
     this.touch(true);
   }
 
   private handleMessageEnd(event: Extract<SubagentBackendEvent, { type: "message_completed" }>): void {
-    if (!this.isParentOwned(event.run)) return;
     const accumulator = this.getActiveRunAccumulator(event.run);
     if (!accumulator) return;
     const { message } = event;
-    const item = accumulator.activeAssistant ?? {
-      kind: "assistant" as const,
+    const item: AssistantItem = accumulator.activeAssistant ?? {
+      kind: "assistant",
       text: "",
       thinking: "",
       streaming: false,
     };
-    if (!accumulator.activeAssistant || !this.state.items.includes(item)) this.appendItem(item);
+    if (!this.state.items.includes(item)) this.appendItem(item);
     item.text = boundedTranscriptText(message.text);
     item.thinking = boundedTranscriptText(message.thinking);
     item.streaming = false;
     item.stopReason = message.stopReason;
     item.errorMessage = message.errorMessage ? boundedError(message.errorMessage).message : undefined;
     accumulator.activeAssistant = undefined;
-    // Cursor tool telemetry can arrive after live answer chunks. Keep the
-    // authoritative completed answer after that activity in the panel.
-    if (this.backend.runtime === "cursor-cloud") {
-      const itemIndex = this.state.items.indexOf(item);
-      if (itemIndex >= 0 && itemIndex < this.state.items.length - 1) {
-        this.state.items.splice(itemIndex, 1);
-        this.state.items.push(item);
-      }
-    }
-
     this.addUsage(message.usage, true);
     accumulator.assistantText = message.text;
-    accumulator.assistantStopReason = item.stopReason;
+    accumulator.assistantStopReason = message.stopReason;
     accumulator.hadAssistant = true;
     this.trimTranscript();
     if (message.truncated) this.reportRunTruncation(accumulator);
-    if (item.stopReason === "stop" && message.text.trim()) this.state.lastCompletedAssistantText = message.text;
-    if (item.stopReason === "error") {
+    this.clearReturnCandidate();
+    if (message.stopReason === "error") {
       accumulator.failure = boundedError(item.errorMessage || "Subagent response failed");
       this.state.phase = "Response failed";
-    } else if (item.stopReason === "aborted") {
+    } else if (message.stopReason === "aborted") {
       accumulator.failure = new Error("Subagent response aborted");
       this.state.phase = "Response aborted";
     } else this.state.phase = "Finalizing turn…";
     this.touch();
-    if (this.backend.runtime === "pi" && accumulator.compactionStarted) {
-      this.resolveResponseWaiters(event.run);
-    }
   }
 
   private handleToolStart(event: Extract<SubagentBackendEvent, { type: "tool_started" }>): void {
-    if (!this.isParentOwned(event.run)) return;
     const accumulator = this.getActiveRunAccumulator(event.run);
     if (!accumulator) return;
     const item: ToolItem = {
@@ -2149,7 +1360,6 @@ export class SubagentSessionController {
   }
 
   private handleToolUpdate(event: Extract<SubagentBackendEvent, { type: "tool_updated" }>): void {
-    if (!this.isParentOwned(event.run)) return;
     const accumulator = this.getActiveRunAccumulator(event.run);
     const item = accumulator?.toolsById.get(event.toolCallId);
     if (!accumulator || !item) return;
@@ -2160,7 +1370,6 @@ export class SubagentSessionController {
   }
 
   private handleToolEnd(event: Extract<SubagentBackendEvent, { type: "tool_completed" }>): void {
-    if (!this.isParentOwned(event.run)) return;
     const accumulator = this.getActiveRunAccumulator(event.run);
     const item = accumulator?.toolsById.get(event.toolCallId);
     if (!accumulator || !item) return;
@@ -2173,127 +1382,72 @@ export class SubagentSessionController {
     this.touch();
   }
 
-  private handleCompactionEnd(event: Extract<SubagentBackendEvent, { type: "compaction_completed" }>): void {
-    const accumulator = this.getActiveRunAccumulator(event.run);
-    if (!accumulator) return;
-    this.addUsage(event.usage, false);
-    if (event.truncated) this.reportRunTruncation(accumulator);
-    if (event.errorMessage) this.addStatus(`Compaction failed: ${event.errorMessage}`, "error");
-    else if (event.aborted) this.addStatus("Compaction aborted", "warning");
-    else
-      this.addStatus(
-        `Compaction complete${event.tokensBefore || event.estimatedTokensAfter ? ` (${formatSubagentTokens(event.tokensBefore)} → ~${formatSubagentTokens(event.estimatedTokensAfter)})` : ""}`,
-        "success",
-      );
-    this.state.phase = event.willRetry ? "Compacted; retrying turn…" : "Ready";
-    this.touch();
-  }
-
   private addUsage(usage: SubagentUsage | undefined, countTurn: boolean): void {
-    // Cursor can complete without a usage event. Pi retains its historic behavior:
-    // a turn exists only when Pi supplied complete usage for that assistant message.
-    if (!usage) {
-      if (countTurn && this.backend.runtime === "cursor-cloud") this.state.usage.turns++;
-      return;
-    }
+    if (!usage) return;
     if (countTurn) this.state.usage.turns++;
-    if (usage.input !== undefined) {
-      this.state.usage.input += usage.input;
-      this.usageRevisions.input++;
+    for (const field of ["input", "output", "cacheRead", "cacheWrite", "totalTokens"] as const) {
+      this.state.usage[field] += usage[field] ?? 0;
     }
-    if (usage.output !== undefined) {
-      this.state.usage.output += usage.output;
-      this.usageRevisions.output++;
-    }
-    if (usage.cacheRead !== undefined) {
-      this.state.usage.cacheRead += usage.cacheRead;
-      this.usageRevisions.cacheRead++;
-    }
-    if (usage.cacheWrite !== undefined) {
-      this.state.usage.cacheWrite += usage.cacheWrite;
-      this.usageRevisions.cacheWrite++;
-    }
-    if (usage.totalTokens !== undefined) {
-      this.state.usage.totalTokens += usage.totalTokens;
-      this.usageRevisions.totalTokens++;
-    }
-    if (usage.reasoningTokens !== undefined) {
+    if (usage.reasoningTokens !== undefined)
       this.state.usage.reasoningTokens = (this.state.usage.reasoningTokens ?? 0) + usage.reasoningTokens;
-      this.usageRevisions.reasoningTokens++;
-    }
-    if (usage.cost?.input !== undefined) {
-      this.state.usage.cost.input += usage.cost.input;
-      this.usageRevisions.costInput++;
-    }
-    if (usage.cost?.output !== undefined) {
-      this.state.usage.cost.output += usage.cost.output;
-      this.usageRevisions.costOutput++;
-    }
-    if (usage.cost?.cacheRead !== undefined) {
-      this.state.usage.cost.cacheRead += usage.cost.cacheRead;
-      this.usageRevisions.costCacheRead++;
-    }
-    if (usage.cost?.cacheWrite !== undefined) {
-      this.state.usage.cost.cacheWrite += usage.cost.cacheWrite;
-      this.usageRevisions.costCacheWrite++;
-    }
-    if (usage.cost?.total !== undefined) {
-      this.state.usage.cost.total += usage.cost.total;
-      this.usageRevisions.costTotal++;
+    for (const field of ["input", "output", "cacheRead", "cacheWrite", "total"] as const) {
+      this.state.usage.cost[field] += usage.cost?.[field] ?? 0;
     }
   }
 
   private async refreshStats(): Promise<void> {
+    const sequence = this.settlementSequence;
     try {
-      if (this.backend.capabilities.usage) this.state.stats = await this.backend.getSessionStats();
-      const backendState = await this.backend.getState();
-      this.applyBackendState(backendState);
-      this.state.phase = "Ready for another prompt";
+      const stats = this.backend.capabilities.usage ? await this.backend.getSessionStats() : undefined;
+      const state = await this.backend.getState();
+      if (this.stopping || this.activeRun || this.commandPending || sequence !== this.settlementSequence) return;
+      if (stats) this.state.stats = stats;
+      this.applyBackendState(state);
       this.touch();
     } catch (error) {
-      if (!this.stopping) this.addStatus(error instanceof Error ? error.message : String(error), "error");
+      if (!this.stopping) this.addStatus(boundedError(error).message, "error");
     }
   }
 
   private async handleExtensionUi(request: SubagentExtensionUiRequest): Promise<void> {
-    if (!this.backend.capabilities.extensionUi) return;
     try {
       if (request.truncated) this.addStatus("Subagent extension UI request was truncated for panel state.", "warning");
       const panel = this.latestPanelAttachment();
       const ui = panel?.ctx.ui ?? this.ctx.ui;
       switch (request.method) {
-        case "select": {
-          const value = await ui.select(
-            request.title,
-            [...request.options],
-            request.timeout ? { timeout: request.timeout } : undefined,
+        case "select":
+          this.respondValue(
+            request.id,
+            await ui.select(
+              request.title,
+              [...request.options],
+              request.timeout ? { timeout: request.timeout } : undefined,
+            ),
           );
-          this.respondValue(request.id, value);
           return;
-        }
-        case "confirm": {
-          const confirmed = await ui.confirm(
-            request.title,
-            request.message,
-            request.timeout ? { timeout: request.timeout } : undefined,
+        case "confirm":
+          this.backend.respondToExtensionUI({
+            id: request.id,
+            confirmed: await ui.confirm(
+              request.title,
+              request.message,
+              request.timeout ? { timeout: request.timeout } : undefined,
+            ),
+          });
+          return;
+        case "input":
+          this.respondValue(
+            request.id,
+            await ui.input(
+              request.title,
+              request.placeholder,
+              request.timeout ? { timeout: request.timeout } : undefined,
+            ),
           );
-          this.backend.respondToExtensionUI({ id: request.id, confirmed });
           return;
-        }
-        case "input": {
-          const value = await ui.input(
-            request.title,
-            request.placeholder,
-            request.timeout ? { timeout: request.timeout } : undefined,
-          );
-          this.respondValue(request.id, value);
+        case "editor":
+          this.respondValue(request.id, await ui.editor(request.title, request.prefill));
           return;
-        }
-        case "editor": {
-          const value = await ui.editor(request.title, request.prefill);
-          this.respondValue(request.id, value);
-          return;
-        }
         case "notify":
           this.addStatus(
             request.message,
@@ -2312,24 +1466,31 @@ export class SubagentSessionController {
           return;
         case "set_editor_text":
           if (panel) panel.setInput(request.text);
-          else this.ctx.ui.setEditorText(request.text);
+          else ui.setEditorText(request.text);
           return;
         case "setTitle":
           return;
       }
     } catch (error) {
-      if (!this.stopping)
-        this.addStatus(
-          `Subagent extension UI failed: ${error instanceof Error ? error.message : String(error)}`,
-          "error",
-        );
+      if (!this.stopping) this.addStatus(`Subagent extension UI failed: ${boundedError(error).message}`, "error");
     }
   }
 
   private respondValue(id: string, value: string | undefined): void {
-    if (!this.backend.capabilities.extensionUi) return;
     const response: SubagentExtensionUiResponse = value === undefined ? { id, cancelled: true } : { id, value };
     this.backend.respondToExtensionUI(response);
+  }
+
+  /** Show validated tool details without changing the saved model transcript. */
+  private appendReport(report: SubagentReport): void {
+    this.appendItem({
+      kind: "assistant",
+      text: boundedTranscriptText(report.result ?? report.summary),
+      thinking: "",
+      streaming: false,
+      stopReason: report.outcome === "completed" ? "stop" : "error",
+      ...(report.outcome === "completed" ? {} : { errorMessage: `Subagent report: ${report.outcome}` }),
+    });
   }
 
   private appendItem(item: TranscriptItem): void {
@@ -2338,47 +1499,25 @@ export class SubagentSessionController {
   }
 
   private trimTranscript(): void {
-    let totalChars = this.state.items.reduce((total, item) => {
-      switch (item.kind) {
-        case "user":
-          return total + item.text.length;
-        case "assistant":
-          return total + item.text.length + item.thinking.length + (item.errorMessage?.length ?? 0);
-        case "tool":
-          return total + item.args.length + item.output.length;
-        case "status":
-          return total + item.text.length;
-      }
-      return total;
-    }, 0);
+    const itemChars = (item: TranscriptItem): number => {
+      if (item.kind === "assistant") return item.text.length + item.thinking.length + (item.errorMessage?.length ?? 0);
+      if (item.kind === "tool") return item.args.length + item.output.length;
+      return item.text.length;
+    };
+    let total = this.state.items.reduce((sum, item) => sum + itemChars(item), 0);
     const protectedItems = new Set<TranscriptItem>(
-      [...this.runAccumulators.values()].flatMap((accumulator) =>
-        accumulator.activeAssistant ? [accumulator.activeAssistant] : [],
-      ),
+      [...this.runAccumulators.values()].flatMap((value) => (value.activeAssistant ? [value.activeAssistant] : [])),
     );
     while (
       this.state.items.length > 1 &&
-      (this.state.items.length > MAX_SUBAGENT_TRANSCRIPT_ITEMS || totalChars > MAX_SUBAGENT_TRANSCRIPT_TOTAL_CHARS)
+      (this.state.items.length > MAX_SUBAGENT_TRANSCRIPT_ITEMS || total > MAX_SUBAGENT_TRANSCRIPT_TOTAL_CHARS)
     ) {
       const index = this.state.items.findIndex((item) => !protectedItems.has(item));
       if (index < 0) break;
       const [removed] = this.state.items.splice(index, 1);
       if (!removed) break;
+      total -= itemChars(removed);
       this.state.omittedItems++;
-      switch (removed.kind) {
-        case "user":
-          totalChars -= removed.text.length;
-          break;
-        case "assistant":
-          totalChars -= removed.text.length + removed.thinking.length + (removed.errorMessage?.length ?? 0);
-          break;
-        case "tool":
-          totalChars -= removed.args.length + removed.output.length;
-          break;
-        case "status":
-          totalChars -= removed.text.length;
-          break;
-      }
     }
   }
 
@@ -2387,86 +1526,26 @@ export class SubagentSessionController {
     this.touch();
   }
 
-  private updatePanelControls(): void {
-    const idle = this.state.connected && !this.state.busy && !this.state.readOnly;
+  private clearRefreshTimer(): void {
+    if (this.refreshTimer) clearTimeout(this.refreshTimer);
+    this.refreshTimer = undefined;
+  }
+
+  private touch(throttled = false): void {
+    const idle = this.state.connected && !this.state.busy;
     this.state.controls.model =
       idle && this.backend.capabilities.modelControls && this.backendControlAvailability.model;
     this.state.controls.thinking =
       idle && this.backend.capabilities.thinkingControls && this.backendControlAvailability.thinking;
-  }
-
-  private shouldRecoverControlAvailability(): boolean {
-    return (
-      !this.stopping &&
-      this.backend.runtime === "cursor-cloud" &&
-      this.backend.capabilities.modelControls &&
-      this.state.connected &&
-      !this.state.busy &&
-      !this.state.readOnly &&
-      !this.state.controls.model &&
-      this.panelAttachments.size > 0
-    );
-  }
-
-  private reconcileControlAvailabilityRecovery(): void {
-    if (!this.shouldRecoverControlAvailability()) {
-      this.cancelControlAvailabilityRecovery();
-      return;
-    }
-    if (this.controlAvailabilityRetryTimer) return;
-    const epoch = this.controlAvailabilityRecoveryEpoch;
-    let timer: ReturnType<typeof setTimeout>;
-    timer = setTimeout(() => {
-      if (this.controlAvailabilityRetryTimer !== timer) return;
-      this.controlAvailabilityRetryTimer = undefined;
-      if (epoch !== this.controlAvailabilityRecoveryEpoch || !this.shouldRecoverControlAvailability()) return;
-      void this.refreshControlAvailability(epoch);
-    }, CURSOR_CONTROL_AVAILABILITY_RETRY_MS);
-    this.controlAvailabilityRetryTimer = timer;
-  }
-
-  private async refreshControlAvailability(epoch: number): Promise<void> {
-    try {
-      const state = await this.backend.getState();
-      if (epoch !== this.controlAvailabilityRecoveryEpoch || !this.shouldRecoverControlAvailability()) return;
-      this.applyBackendState(state);
-      this.touch();
-    } catch {
-      if (epoch === this.controlAvailabilityRecoveryEpoch) this.reconcileControlAvailabilityRecovery();
-    }
-  }
-
-  private cancelControlAvailabilityRecovery(): void {
-    this.controlAvailabilityRecoveryEpoch++;
-    if (!this.controlAvailabilityRetryTimer) return;
-    clearTimeout(this.controlAvailabilityRetryTimer);
-    this.controlAvailabilityRetryTimer = undefined;
-  }
-
-  private clearRefreshTimers(): void {
-    if (this.refreshTimer) {
-      clearTimeout(this.refreshTimer);
-      this.refreshTimer = undefined;
-    }
-    this.cancelControlAvailabilityRecovery();
-  }
-
-  private touch(throttled = false): void {
-    this.updatePanelControls();
-    this.reconcileControlAvailabilityRecovery();
     this.state.revision++;
     if (!throttled) {
-      if (this.refreshTimer) {
-        clearTimeout(this.refreshTimer);
+      this.clearRefreshTimer();
+      for (const refresh of this.refreshCallbacks) refresh();
+    } else if (!this.refreshTimer) {
+      this.refreshTimer = setTimeout(() => {
         this.refreshTimer = undefined;
-      }
-      for (const refresh of this.refreshCallbacks) refresh();
-      return;
+        for (const refresh of this.refreshCallbacks) refresh();
+      }, 16);
     }
-    if (this.refreshTimer) return;
-    this.refreshTimer = setTimeout(() => {
-      this.refreshTimer = undefined;
-      for (const refresh of this.refreshCallbacks) refresh();
-    }, 16);
   }
 }

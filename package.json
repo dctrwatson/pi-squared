@@ -34,10 +34,10 @@
     "clean": "echo 'nothing to clean'",
     "build": "echo 'nothing to build'",
     "audit:prod": "node ./scripts/audit-prod.mjs",
-    "test": "env -u CURSOR_API_KEY node --experimental-strip-types --test --test-concurrency=$(node -p \"Math.min(8, require('node:os').availableParallelism())\") tests/extensions/*.test.mjs tests/skills/*.test.mjs",
-    "test:quick": "env -u CURSOR_API_KEY node --experimental-strip-types --test $(find tests/extensions -name '*.test.mjs' ! -name 'workspace-*')",
-    "test:extensions": "env -u CURSOR_API_KEY node --experimental-strip-types --test tests/extensions/*.test.mjs",
-    "test:skills": "env -u CURSOR_API_KEY node --test tests/skills/*.test.mjs"
+    "test": "node --experimental-strip-types --test --test-concurrency=$(node -p \"Math.min(8, require('node:os').availableParallelism())\") tests/extensions/*.test.mjs tests/skills/*.test.mjs",
+    "test:quick": "node --experimental-strip-types --test $(find tests/extensions -name '*.test.mjs' ! -name 'workspace-*')",
+    "test:extensions": "node --experimental-strip-types --test tests/extensions/*.test.mjs",
+    "test:skills": "node --test tests/skills/*.test.mjs"
   },
   "peerDependencies": {
     "@earendil-works/pi-agent-core": ">=1.4.0",
@@ -53,11 +53,10 @@
     "@earendil-works/pi-coding-agent": "^1.4.0",
     "@earendil-works/pi-tui": "^1.4.0",
     "@types/node": "^25.2.1",
-    "typebox": "^1.1.32",
     "typescript": "^5.7.2"
   },
   "dependencies": {
-    "@cursor/sdk": "1.0.28",
-    "jiti": "2.7.0"
+    "jiti": "2.7.0",
+    "typebox": "^1.1.32"
   }
 }

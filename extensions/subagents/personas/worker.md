@@ -1,8 +1,8 @@
 ---
 name: worker
 description: Apply explicitly assigned owned changes or state-changing workflows within ownership; preserve concurrent work and validate
-model: openai-codex/gpt-6-luna
-thinking: max
+model: openai-codex/gpt-6.1-sol
+thinking: medium
 context-requirements: Provide the objective, acceptance criteria, ownership, constraints, concurrent work, and required validation.
 ---
 

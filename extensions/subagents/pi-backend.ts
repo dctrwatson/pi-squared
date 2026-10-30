@@ -4,6 +4,7 @@ import {
   AUTHORITATIVE_COMPLETION_TRUNCATION_NOTICE,
   capAuthoritativeCompletionText,
   MAX_AUTHORITATIVE_COMPLETION_BYTES,
+  type SubagentAssistantMessage,
   type SubagentBackend,
   SubagentBackendError,
   type SubagentBackendEvent,
@@ -22,7 +23,9 @@ import {
   type SubagentThinkingLevel,
   type SubagentUiPromptKind,
   type SubagentUsage,
+  type SubagentUserMessage,
 } from "./backend.ts";
+import { isSubagentReport, SUBAGENT_REPORT_TOOL_NAME } from "./report.ts";
 import { SubagentRpcClient, type SubagentRpcClientOptions, type SubagentRpcOutput } from "./rpc.ts";
 
 const PI_CAPABILITIES = {
@@ -217,11 +220,11 @@ function formatToolArgs(name: string, args: unknown): string {
   return text;
 }
 
-function historyMessage(value: unknown): SubagentHistoryMessage | undefined {
+function historyMessage(value: unknown): SubagentUserMessage | SubagentAssistantMessage | undefined {
   if (!isRecord(value)) return undefined;
   if (value.role === "user") {
     const text = messageText(value);
-    return text ? { role: "user", text } : undefined;
+    return { role: "user", text };
   }
   if (value.role !== "assistant") return undefined;
   return {
@@ -382,7 +385,7 @@ function clearedQueue(value: unknown): SubagentClearedQueue | undefined {
   return { steering, followUp, ...(truncated ? { truncated: true as const } : {}) };
 }
 
-function eventMessage(value: unknown): SubagentHistoryMessage | undefined {
+function eventMessage(value: unknown): SubagentUserMessage | SubagentAssistantMessage | undefined {
   const message = historyMessage(value);
   if (!message) return undefined;
   if (message.role === "user") {
@@ -654,6 +657,9 @@ export class PiRpcBackend implements SubagentBackend {
   private lastRun: { readonly id: string; readonly runtime: "pi" } | undefined;
   private readonly extensionUiResponseIds = new Map<string, string>();
   private readonly runCompletions = new Map<string, SubagentRunCompletion>();
+  private readonly reportCalls = new Map<string, string>();
+  /** A new prompt must not pass an earlier clear_queue and abort operation. */
+  private cancellationCleanup: Promise<void> = Promise.resolve();
   /** Share a clear_queue response with simultaneous parent cancellation handlers. */
   private clearQueuePromise: Promise<SubagentClearedQueue | undefined> | undefined;
   private runCount = 0;
@@ -674,6 +680,7 @@ export class PiRpcBackend implements SubagentBackend {
       onExit: (details) => {
         this.extensionUiResponseIds.clear();
         this.runCompletions.clear();
+        this.reportCalls.clear();
         this.options.onExit({
           description: "Subagent process",
           code: details.code,
@@ -695,6 +702,7 @@ export class PiRpcBackend implements SubagentBackend {
     } finally {
       this.extensionUiResponseIds.clear();
       this.runCompletions.clear();
+      this.reportCalls.clear();
     }
   }
 
@@ -703,8 +711,10 @@ export class PiRpcBackend implements SubagentBackend {
   }
 
   async prompt(message: string, signal?: AbortSignal): Promise<SubagentPromptRequestResult> {
-    const runCount = this.runCount;
+    signal?.throwIfAborted();
     return await this.withPromptCancellation(signal, async () => {
+      await this.callWithSignal(() => this.cancellationCleanup, signal);
+      const runCount = this.runCount;
       await this.callWithSignal(() => this.rpc.prompt(message, signal), signal);
       // Pi accepts ordinary prompts before agent_start. Keep this Pi-only
       // reconciliation here so backend-neutral controllers do not use timing.
@@ -718,8 +728,10 @@ export class PiRpcBackend implements SubagentBackend {
   }
 
   async followUp(message: string, signal?: AbortSignal): Promise<SubagentPromptRequestResult> {
-    const runCount = this.runCount;
+    signal?.throwIfAborted();
     return await this.withPromptCancellation(signal, async () => {
+      await this.callWithSignal(() => this.cancellationCleanup, signal);
+      const runCount = this.runCount;
       await this.callWithSignal(() => this.rpc.followUp(message, signal), signal);
       return await this.promptResult(runCount, false, signal);
     });
@@ -767,10 +779,40 @@ export class PiRpcBackend implements SubagentBackend {
     const value = await this.call(() => this.rpc.getMessages());
     const messages =
       isRecord(value) && Array.isArray(value.messages) ? value.messages : Array.isArray(value) ? value : [];
-    return messages.flatMap((message) => {
+    const history: SubagentHistoryMessage[] = [];
+    const reportCalls = new Set<string>();
+    for (const message of messages) {
+      if (!isRecord(message)) continue;
+      if (message.role === "user" || message.role === "assistant") reportCalls.clear();
+      if (message.role === "assistant" && Array.isArray(message.content)) {
+        for (const part of message.content) {
+          if (
+            isRecord(part) &&
+            part.type === "toolCall" &&
+            part.name === SUBAGENT_REPORT_TOOL_NAME &&
+            typeof part.id === "string"
+          )
+            reportCalls.add(part.id);
+        }
+      }
+      if (message.role === "toolResult") {
+        const matchedCall = typeof message.toolCallId === "string" && reportCalls.delete(message.toolCallId);
+        if (
+          message.toolName === SUBAGENT_REPORT_TOOL_NAME &&
+          matchedCall &&
+          message.isError === false &&
+          isSubagentReport(message.details)
+        ) {
+          history.push({ role: "report", report: message.details });
+        } else if (matchedCall || message.toolName === SUBAGENT_REPORT_TOOL_NAME) {
+          history.push({ role: "report", errorMessage: "The saved subagent report is invalid or failed." });
+        }
+        continue;
+      }
       const normalized = historyMessage(message);
-      return normalized ? [normalized] : [];
-    });
+      if (normalized) history.push(normalized);
+    }
+    return history;
   }
 
   async getSessionStats(): Promise<SubagentSessionStats> {
@@ -846,8 +888,13 @@ export class PiRpcBackend implements SubagentBackend {
     if (output.type === "agent_settled") {
       const run = this.activeRun;
       if (!run) return;
-      this.options.onEvent({ type: "run_settled", run, ...(output.aborted === true ? { aborted: true } : {}) });
+      if (output.aborted === true) {
+        const completion = this.runCompletions.get(this.runKey(run));
+        if (completion) this.runCompletions.set(this.runKey(run), { ...completion, stopReason: "aborted" });
+      }
+      this.reportCalls.clear();
       this.activeRun = undefined;
+      this.options.onEvent({ type: "run_settled", run, ...(output.aborted === true ? { aborted: true } : {}) });
       return;
     }
     const request = extensionUiRequest(output, (id) => this.normalizeExtensionUiId(id));
@@ -860,7 +907,27 @@ export class PiRpcBackend implements SubagentBackend {
       });
       return;
     }
-    const run = this.isRunScopedOutput(output) ? this.ensureOutputRun() : this.activeRun;
+    // Tool results and completed messages cannot start a run. A late result must
+    // not create a new run or attach an old report to the next prompt.
+    const completionOutput =
+      output.type === "message_end" ||
+      output.type === "message_update" ||
+      output.type === "queue_update" ||
+      (typeof output.type === "string" && output.type.startsWith("tool_execution_"));
+    const run = this.isRunScopedOutput(output) && !completionOutput ? this.ensureOutputRun() : this.activeRun;
+    if (
+      output.type === "tool_execution_start" &&
+      run &&
+      typeof output.toolCallId === "string" &&
+      output.toolName === SUBAGENT_REPORT_TOOL_NAME &&
+      output.parentToolCallId === undefined
+    ) {
+      this.reportCalls.set(output.toolCallId, this.runKey(run));
+    }
+    if (output.type === "tool_execution_end") {
+      if (run) this.rememberRunReport(run, output);
+      if (typeof output.toolCallId === "string") this.reportCalls.delete(output.toolCallId);
+    }
     if (output.type === "message_end" && run) this.rememberRunCompletion(run, output.message);
     const event = normalizeOutput(output, run);
     if (event) this.options.onEvent(event);
@@ -925,7 +992,8 @@ export class PiRpcBackend implements SubagentBackend {
         // The abort below is still useful when the response channel is closed.
       }
     }
-    void this.clearQueue()
+    this.cancellationCleanup = this.cancellationCleanup
+      .then(() => this.clearQueue())
       .then(() => this.call(() => this.rpc.abort()))
       .catch(() => {});
   }
@@ -947,6 +1015,7 @@ export class PiRpcBackend implements SubagentBackend {
       return await operation();
     } finally {
       signal.removeEventListener("abort", cancel);
+      if (cancelled) await this.cancellationCleanup;
     }
   }
 
@@ -977,9 +1046,11 @@ export class PiRpcBackend implements SubagentBackend {
 
   private rememberRunCompletion(run: SubagentRun, value: unknown): void {
     if (!isRecord(value) || value.role !== "assistant") return;
-    const text = capAuthoritativeCompletionText(messageText(value));
     const key = this.runKey(run);
+    const report = this.runCompletions.get(key)?.report;
+    const text = capAuthoritativeCompletionText(report?.result ?? report?.summary ?? messageText(value));
     this.runCompletions.set(key, {
+      ...(report ? { report } : {}),
       text: text.text,
       responseProduced: true,
       ...(typeof value.stopReason === "string"
@@ -988,6 +1059,35 @@ export class PiRpcBackend implements SubagentBackend {
       ...(typeof value.errorMessage === "string"
         ? { errorMessage: boundedText(value.errorMessage, MAX_NORMALIZED_ERROR_CHARS).text }
         : {}),
+      ...(text.truncated ? { truncated: true as const } : {}),
+    });
+    while (this.runCompletions.size > MAX_RETAINED_RUN_COMPLETIONS) {
+      const first = this.runCompletions.keys().next().value;
+      if (first === undefined) break;
+      this.runCompletions.delete(first);
+    }
+  }
+
+  private rememberRunReport(run: SubagentRun, output: SubagentRpcOutput): void {
+    if (
+      output.toolName !== SUBAGENT_REPORT_TOOL_NAME ||
+      typeof output.toolCallId !== "string" ||
+      this.reportCalls.get(output.toolCallId) !== this.runKey(run) ||
+      output.isError !== false ||
+      !isRecord(output.result) ||
+      output.result.isError === true ||
+      !isSubagentReport(output.result.details)
+    )
+      return;
+    const report = output.result.details;
+    const text = capAuthoritativeCompletionText(report.result ?? report.summary);
+    const key = this.runKey(run);
+    const previous = this.runCompletions.get(key);
+    this.runCompletions.set(key, {
+      ...previous,
+      report,
+      text: text.text,
+      responseProduced: true,
       ...(text.truncated ? { truncated: true as const } : {}),
     });
     while (this.runCompletions.size > MAX_RETAINED_RUN_COMPLETIONS) {

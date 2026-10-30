@@ -1,6 +1,12 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { InMemoryCredentialStore, fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-works/pi-ai";
+import { createAgentSession, DefaultResourceLoader, ModelRuntime, SessionManager, SettingsManager } from "@earendil-works/pi-coding-agent";
 
 const {
   PiRpcBackend,
@@ -82,6 +88,221 @@ function makePiBackend({
   });
   return { backend, events, emit, extensionUiResponses, abortCalls: () => abortCalls, rpcCalls };
 }
+
+const reportToolName = "subagent_report";
+const makeReport = (result = "Exact requested output") => ({ outcome: "completed", summary: "Task complete", result,
+  changed_files: [], validation: [], risks: [], artifacts: [] });
+
+function emitReport(emit, report, { id = "report-call", toolName = reportToolName, isError = false, resultError = false } = {}) {
+  emit({ type: "tool_execution_start", toolName, toolCallId: id, args: report });
+  emit({ type: "tool_execution_end", toolName, toolCallId: id, isError,
+    result: { content: [{ type: "text", text: "Final report recorded." }], details: report, ...(resultError ? { isError: true } : {}) } });
+}
+
+test("a reopened panel recovers an actual saved report-only SDK response", async (t) => {
+  const cwd = await mkdtemp(join(tmpdir(), "pi-report-history-"));
+  t.after(() => rm(cwd, { recursive: true, force: true }));
+  const settingsManager = SettingsManager.inMemory({ defaultTools: [], compaction: { enabled: false }, retry: { enabled: false } });
+  const resourceLoader = new DefaultResourceLoader({ cwd, agentDir: join(cwd, "agent"), settingsManager,
+    noExtensions: true, noSkills: true, noPromptTemplates: true, noThemes: true, noContextFiles: true,
+    systemPrompt: "", appendSystemPrompt: [],
+    additionalExtensionPaths: [fileURLToPath(new URL("../../extensions/subagents/child-support.ts", import.meta.url))] });
+  await resourceLoader.reload();
+  assert.deepEqual(resourceLoader.getExtensions().errors, []);
+  const provider = fauxProvider({ provider: "saved-report-history" });
+  const modelRuntime = await ModelRuntime.create({ credentials: new InMemoryCredentialStore(), modelsPath: null,
+    allowModelNetwork: false, refreshOnCreate: false });
+  modelRuntime.registerNativeProvider(provider.provider);
+  const sessionManager = SessionManager.create(cwd, join(cwd, "sessions"));
+  const { session } = await createAgentSession({ cwd, agentDir: join(cwd, "agent"), resourceLoader, settingsManager,
+    modelRuntime, sessionManager, model: provider.getModel() });
+  t.after(() => session.dispose());
+  const errors = [];
+  await session.bindExtensions({ mode: "print", onError: (error) => errors.push(error) });
+  const report = makeReport("  {\"exact\":true}\n");
+  provider.setResponses([
+    fauxAssistantMessage("Older assistant success"),
+    fauxAssistantMessage(fauxToolCall(reportToolName, report), { stopReason: "toolUse" }),
+  ]);
+  await session.prompt("Previous request");
+  await session.prompt("Return exact JSON");
+  assert.deepEqual(errors, []);
+  const messages = SessionManager.open(session.sessionFile).getBranch().filter((entry) => entry.type === "message").map((entry) => entry.message);
+  assert.equal(messages.at(-1).role, "toolResult");
+  assert.equal(messages.at(-1).toolName, reportToolName);
+  const { backend } = makePiBackend({ messages, state: { thinkingLevel: "off", isStreaming: false, isCompacting: false } });
+  const history = await backend.getHistory();
+  assert.deepEqual(history.at(-1), { role: "report", report });
+  const controller = new SubagentSessionController({ ui: {} }, {
+    args: [], cwd, mode: "fresh", initialPrompt: "", scopedModels: [],
+  }, () => backend);
+  await controller.start();
+  assert.equal(controller.returnText(), report.result);
+  assert.equal(controller.state.items.at(-1).text, report.result);
+  await controller.stop();
+});
+
+async function savedReportMessages(t, report, { toolName = reportToolName, isError = false, details = report,
+  resultId = "report-call", callName = toolName, suffix = [] } = {}) {
+  const cwd = await mkdtemp(join(tmpdir(), "pi-report-messages-"));
+  t.after(() => rm(cwd, { recursive: true, force: true }));
+  const manager = SessionManager.create(cwd, join(cwd, "sessions"));
+  manager.appendMessage({ role: "user", content: "Older request", timestamp: 1 });
+  manager.appendMessage(fauxAssistantMessage("Older successful response"));
+  manager.appendMessage({ role: "user", content: "Current request", timestamp: 2 });
+  manager.appendMessage(fauxAssistantMessage(fauxToolCall(callName, report, { id: "report-call" }), { stopReason: "toolUse" }));
+  manager.appendMessage({ role: "toolResult", toolName, toolCallId: resultId, content: [{ type: "text", text: "Final report recorded." }],
+    details, isError, timestamp: 3 });
+  for (const message of suffix) manager.appendMessage(message);
+  return SessionManager.open(manager.getSessionFile()).getBranch().filter((entry) => entry.type === "message").map((entry) => entry.message);
+}
+
+test("saved report history requires valid successful details, an exact tool name, and the matching current call", async (t) => {
+  for (const variant of ["valid", "failed-tool", "invalid", "oversized", "wrong-name", "wrong-call", "stale-call"]) {
+    const report = makeReport("r".repeat(MAX_NORMALIZED_MESSAGE_TEXT_CHARS + 100_000));
+    const messages = await savedReportMessages(t, report, {
+      isError: variant === "failed-tool",
+      details: variant === "invalid" ? { ...report, outcome: "success" }
+        : variant === "oversized" ? makeReport("x".repeat(MAX_RETAINED_RUN_COMPLETION_BYTES + 1)) : report,
+      toolName: variant === "wrong-name" ? "not_subagent_report" : reportToolName,
+      callName: variant === "wrong-call" ? "other_tool" : reportToolName,
+      resultId: variant === "stale-call" ? "previous-report-call" : "report-call",
+    });
+    const { backend } = makePiBackend({ messages, state: { thinkingLevel: "off", isStreaming: false, isCompacting: false } });
+    const history = await backend.getHistory();
+    const restoredReports = history.filter((message) => message.role === "report");
+    if (variant === "valid") assert.deepEqual(restoredReports, [{ role: "report", report }]);
+    else assert.equal(restoredReports.some((message) => message.report), false, variant);
+    const controller = new SubagentSessionController({ ui: {} }, { args: [], cwd: "/tmp", mode: "fresh", initialPrompt: "", scopedModels: [] }, () => backend);
+    await controller.start();
+    assert.equal(controller.returnText(), variant === "valid" ? report.result : undefined, variant);
+    if (variant === "valid") assert.ok(controller.state.items.at(-1).text.length < report.result.length);
+    await controller.stop();
+  }
+});
+
+test("saved reports cannot hide a later failed, aborted, incomplete, or unsuccessful response", async (t) => {
+  for (const variant of ["failed-report", "blocked-report", "error", "aborted", "new-request", "new-response"]) {
+    const report = { ...makeReport(), outcome: variant === "failed-report" ? "failed" : variant === "blocked-report" ? "blocked" : "completed" };
+    const suffix = variant === "new-request" ? [{ role: "user", content: "New request", timestamp: 4 }]
+      : variant === "error" || variant === "aborted" ? [fauxAssistantMessage("Partial response", { stopReason: variant })]
+        : variant === "new-response" ? [fauxAssistantMessage(fauxToolCall("read", { path: "file" }), { stopReason: "toolUse" })] : [];
+    const messages = await savedReportMessages(t, report, { suffix });
+    const { backend } = makePiBackend({ messages, state: { thinkingLevel: "off", isStreaming: false, isCompacting: false } });
+    const controller = new SubagentSessionController({ ui: {} }, { args: [], cwd: "/tmp", mode: "fresh", initialPrompt: "", scopedModels: [] }, () => backend);
+    await controller.start();
+    assert.equal(controller.returnText(), undefined, variant);
+    await controller.stop();
+  }
+});
+
+test("PiRpcBackend captures validated report details before display truncation and ignores later free text", async () => {
+  const { backend, events, emit } = makePiBackend();
+  emit({ type: "agent_start" });
+  const run = events[0].run;
+  const report = makeReport("r".repeat(MAX_NORMALIZED_MESSAGE_TEXT_CHARS + 10_000));
+  emitReport(emit, report);
+  emit({ type: "message_end", message: { role: "assistant", content: "Not the requested result", stopReason: "stop" } });
+  emit({ type: "agent_settled" });
+  const completion = await backend.getRunCompletion(run);
+  assert.deepEqual(completion.report, report);
+  assert.equal(completion.text, report.result);
+  const tool = events.find((event) => event.type === "tool_completed");
+  assert.equal(tool.output, "Final report recorded.");
+  assert.ok(!JSON.stringify(events).includes(report.result), "raw report data stays outside display telemetry");
+});
+
+test("PiRpcBackend does not require assistant text after a successful report", async () => {
+  const { backend, events, emit } = makePiBackend();
+  emit({ type: "agent_start" });
+  const run = events[0].run;
+  const report = makeReport();
+  delete report.result;
+  emitReport(emit, report);
+  emit({ type: "agent_settled" });
+  assert.deepEqual(await backend.getRunCompletion(run), { text: report.summary, responseProduced: true, report });
+});
+
+test("PiRpcBackend accepts reports only from successful exact-name tool result details", async () => {
+  for (const variant of ["absent", "args-only", "invalid", "oversized", "failed", "result-error", "wrong-name", "missing-start", "name-mismatch"]) {
+    const { backend, events, emit } = makePiBackend();
+    emit({ type: "agent_start" });
+    const run = events[0].run;
+    if (variant === "args-only") emit({ type: "tool_execution_start", toolName: reportToolName, toolCallId: "args", args: makeReport() });
+    else if (variant === "missing-start") emit({ type: "tool_execution_end", toolName: reportToolName, toolCallId: "missing", isError: false, result: { details: makeReport() } });
+    else if (variant === "name-mismatch") {
+      emit({ type: "tool_execution_start", toolName: "other_tool", toolCallId: "mismatch", args: {} });
+      emit({ type: "tool_execution_end", toolName: reportToolName, toolCallId: "mismatch", isError: false, result: { details: makeReport() } });
+    } else if (variant !== "absent") emitReport(emit,
+      variant === "invalid" ? { ...makeReport(), outcome: "success" }
+        : variant === "oversized" ? makeReport("x".repeat(MAX_RETAINED_RUN_COMPLETION_BYTES + 1)) : makeReport(),
+      { isError: variant === "failed", resultError: variant === "result-error", toolName: variant === "wrong-name" ? "subagent_report_extra" : reportToolName });
+    emit({ type: "message_end", message: { role: "assistant", content: "Legacy visible response", stopReason: "stop" } });
+    emit({ type: "agent_settled" });
+    const completion = await backend.getRunCompletion(run);
+    assert.equal(completion.report, undefined, variant);
+    assert.equal(completion.text, "Legacy visible response", variant);
+  }
+});
+
+test("PiRpcBackend rejects stale report results across exact run boundaries", async () => {
+  const { backend, events, emit } = makePiBackend();
+  emit({ type: "agent_start" });
+  const runA = events[0].run;
+  emit({ type: "tool_execution_start", toolName: reportToolName, toolCallId: "old", args: makeReport() });
+  emit({ type: "agent_settled", aborted: true });
+  emit({ type: "tool_execution_end", toolName: reportToolName, toolCallId: "old", isError: false, result: { details: makeReport() } });
+  assert.equal(events.filter((event) => event.type === "run_started").length, 1, "late results cannot create a phantom run");
+  emit({ type: "agent_start" });
+  const runB = events.filter((event) => event.type === "run_started").at(-1).run;
+  emit({ type: "tool_execution_end", toolName: reportToolName, toolCallId: "old", isError: false, result: { details: makeReport() } });
+  assert.equal(await backend.getRunCompletion(runB), undefined);
+  const currentReport = makeReport("Current result");
+  emitReport(emit, currentReport, { id: "new" });
+  emit({ type: "agent_settled" });
+  assert.equal((await backend.getRunCompletion(runA))?.report, undefined);
+  assert.deepEqual((await backend.getRunCompletion(runB)).report, currentReport);
+});
+
+test("PiRpcBackend fences cancellation cleanup before the next prompt", async () => {
+  let releaseClear;
+  let promptStarted;
+  const started = new Promise((resolve) => { promptStarted = resolve; });
+  const queue = new Promise((resolve) => { releaseClear = resolve; });
+  const promptTexts = [];
+  const { backend, rpcCalls } = makePiBackend({
+    state: { thinkingLevel: "off", isStreaming: false, isCompacting: false },
+    clearQueueResult: queue,
+    onPrompt(message, _emit, _state, signal) {
+      promptTexts.push(message);
+      if (message === "First") {
+        promptStarted();
+        return new Promise((_resolve, reject) => signal.addEventListener("abort", () => reject(signal.reason), { once: true }));
+      }
+    },
+  });
+  const abort = new AbortController();
+  const first = backend.prompt("First", abort.signal);
+  const cancelled = assert.rejects(first, /cancel first/);
+  await started;
+  abort.abort(new Error("cancel first"));
+  const next = backend.prompt("Next");
+  await new Promise(setImmediate);
+  assert.deepEqual(promptTexts, ["First"], "new dispatch waits for the previous clear_queue and abort");
+  releaseClear({ steering: [], followUp: [] });
+  await cancelled;
+  assert.deepEqual(await next, { handledWithoutRun: true });
+  assert.deepEqual(rpcCalls, ["clear_queue", "abort"]);
+  assert.deepEqual(promptTexts, ["First", "Next"]);
+});
+
+test("PiRpcBackend abort settlement overrides successful report completion", async () => {
+  const { backend, events, emit } = makePiBackend();
+  emit({ type: "agent_start" });
+  emitReport(emit, makeReport());
+  emit({ type: "agent_settled", aborted: true });
+  assert.equal((await backend.getRunCompletion(events[0].run)).stopReason, "aborted");
+});
 
 test("PiRpcBackend normalizes Pi RPC output with the active run", async () => {
   const { backend, events, emit } = makePiBackend();

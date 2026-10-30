@@ -1,8 +1,8 @@
 import type { Usage } from "@earendil-works/pi-ai";
-import type { CursorCloudBackendConfiguration } from "./cursor-backend.ts";
+import type { SubagentReport } from "./report.ts";
 
 /** The runtime that owns a subagent session. */
-export type SubagentRuntime = "pi" | "cursor-cloud";
+export type SubagentRuntime = "pi";
 
 export type SubagentThinkingLevel = "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
 
@@ -42,8 +42,6 @@ export interface SubagentBackendConnection {
 export interface SubagentRun {
   readonly id: string;
   readonly runtime: SubagentRuntime;
-  /** False for external work that cannot return to the parent. Omitted means true. */
-  readonly parentOwned?: boolean;
 }
 
 export interface SubagentModel {
@@ -54,10 +52,7 @@ export interface SubagentModel {
   readonly reasoning?: boolean;
 }
 
-/**
- * Cloud telemetry can omit fields until billing and final usage settle. Omitted
- * values are unknown; a reported zero is retained as zero.
- */
+/** Omitted usage values are unknown. A reported zero stays zero. */
 export interface SubagentUsage {
   readonly input?: number;
   readonly output?: number;
@@ -109,8 +104,6 @@ export interface SubagentBackendState {
   readonly details?: SubagentBackendPanelDetails;
   /** Optional selected-model control availability. */
   readonly controlAvailability?: SubagentBackendControlAvailability;
-  /** A durable terminal result that has not returned to the parent yet. */
-  readonly pendingResult?: SubagentRun;
   readonly model?: SubagentModel;
   readonly thinkingLevel: SubagentThinkingLevel;
   readonly isStreaming: boolean;
@@ -140,15 +133,6 @@ export interface SubagentClearedQueue {
 export const MAX_AUTHORITATIVE_COMPLETION_BYTES = 1_024 * 1_024;
 export const AUTHORITATIVE_COMPLETION_TRUNCATION_NOTICE =
   "\n\n[Full response is limited to 1 MiB. Open the subagent session for the remaining content.]";
-/** Reject implausible remote durations before they reach shared panel state. */
-export const MAX_SUBAGENT_RUN_DURATION_MS = 365 * 24 * 60 * 60 * 1_000;
-
-export function normalizeSubagentRunDurationMs(value: unknown): number | undefined {
-  return typeof value === "number" && Number.isFinite(value) && value >= 0 && value <= MAX_SUBAGENT_RUN_DURATION_MS
-    ? value
-    : undefined;
-}
-
 export function capAuthoritativeCompletionText(text: string): { readonly text: string; readonly truncated: boolean } {
   if (Buffer.byteLength(text, "utf8") <= MAX_AUTHORITATIVE_COMPLETION_BYTES) return { text, truncated: false };
   const contentBytes =
@@ -165,6 +149,7 @@ export function capAuthoritativeCompletionText(text: string): { readonly text: s
 }
 
 export interface SubagentPromptCompletion {
+  readonly report?: SubagentReport;
   readonly text: string;
   readonly usage: SubagentUsage;
   readonly responseProduced: boolean;
@@ -182,6 +167,7 @@ export interface SubagentPromptCompletion {
 
 /** This is final response data outside the bounded event telemetry channel. */
 export interface SubagentRunCompletion {
+  readonly report?: SubagentReport;
   /** This text has no more than MAX_AUTHORITATIVE_COMPLETION_BYTES UTF-8 bytes. */
   readonly text: string;
   readonly responseProduced: boolean;
@@ -219,7 +205,14 @@ export interface SubagentAssistantMessage {
   readonly truncated?: true;
 }
 
-export type SubagentHistoryMessage = SubagentUserMessage | SubagentAssistantMessage;
+/** A saved report result. A rejected result has no report and cannot supply return text. */
+export interface SubagentReportMessage {
+  readonly role: "report";
+  readonly report?: SubagentReport;
+  readonly errorMessage?: string;
+}
+
+export type SubagentHistoryMessage = SubagentUserMessage | SubagentAssistantMessage | SubagentReportMessage;
 
 export type SubagentUiPromptKind = "select" | "confirm" | "input" | "editor" | "custom";
 
@@ -397,8 +390,6 @@ export interface SubagentBackendOptions {
   readonly env?: SubagentProcessEnvironment;
   /** Optional complete spawn invocation for a Pi child process. */
   readonly invocation?: SubagentProcessInvocation;
-  /** Cursor-only state and durable persistence callbacks. */
-  readonly cursor?: CursorCloudBackendConfiguration;
   readonly onEvent: (event: SubagentBackendEvent) => void;
   readonly onExit: (details: SubagentBackendExit) => void;
 }
@@ -418,11 +409,6 @@ export interface SubagentBackend {
   abort(): Promise<void>;
   getState(): Promise<SubagentBackendState>;
   getRunCompletion?(run: SubagentRun): Promise<SubagentRunCompletion | undefined>;
-  /** Clear a durable result only after a parent receives it. */
-  markRunCompletionDelivered?(run: SubagentRun): Promise<void>;
-  /** Stop local observation but do not stop remote work. */
-  disposeObservation?(): Promise<void>;
-  getArtifacts?(): Promise<readonly SubagentArtifact[]>;
   getHistory(): Promise<readonly SubagentHistoryMessage[]>;
   getSessionStats(): Promise<SubagentSessionStats>;
   getAvailableModels(): Promise<readonly SubagentModel[]>;
@@ -435,28 +421,16 @@ export interface SubagentBackend {
 
 export type SubagentBackendFactory = (options: SubagentBackendOptions) => SubagentBackend;
 
-export type SubagentBackendErrorCode =
-  | "AUTH_REQUIRED"
-  | "GIT_PRECONDITION"
-  | "REPOSITORY_UNAVAILABLE"
-  | "MODEL_UNAVAILABLE"
-  | "BUSY"
-  | "REMOTE_NOT_FOUND"
-  | "POLICY_VIOLATION"
-  | "CANCELLED"
-  | "BACKEND_FAILED";
+export type SubagentBackendErrorCode = "MODEL_UNAVAILABLE" | "BUSY" | "CANCELLED" | "BACKEND_FAILED";
 
 export class SubagentBackendError extends Error {
   readonly code: SubagentBackendErrorCode;
   readonly runtime: SubagentRuntime;
-  /** A Cursor run was accepted before this request failed or was cancelled. */
-  readonly acceptedRun?: SubagentRun;
 
-  constructor(code: SubagentBackendErrorCode, message: string, runtime: SubagentRuntime, acceptedRun?: SubagentRun) {
+  constructor(code: SubagentBackendErrorCode, message: string, runtime: SubagentRuntime) {
     super(message);
     this.name = "SubagentBackendError";
     this.code = code;
     this.runtime = runtime;
-    this.acceptedRun = acceptedRun;
   }
 }

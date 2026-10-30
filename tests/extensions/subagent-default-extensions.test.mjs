@@ -12,7 +12,6 @@ function extensionPaths(args) {
 
 const persona = (extensions) => ({
   name: "extension-check",
-  runtime: "pi",
   systemPrompt: "Inspect selected resources.",
   extensions,
   skills: [],
@@ -26,6 +25,9 @@ test("subagent process-argument capability advertises default extension paths", 
 test("subagent builder uses shared extension defaults unless explicitly overridden", () => {
   const omitted = buildSubagentProcessArgs({ mode: "fresh" });
   assert.deepEqual(extensionPaths(omitted), [...SUBAGENT_EXTENSION_PATHS]);
+  assert.equal(SUBAGENT_EXTENSION_PATHS.length, 3);
+  assert.ok(SUBAGENT_EXTENSION_PATHS.some((path) => path.endsWith("/subagents/child-support.ts")));
+  assert.equal(SUBAGENT_EXTENSION_PATHS.some((path) => path.endsWith("/subagents/index.ts")), false);
 
   const explicitDefaults = buildSubagentProcessArgs({ mode: "fresh", defaultExtensionPaths: [...SUBAGENT_EXTENSION_PATHS] });
   assert.deepEqual(extensionPaths(explicitDefaults), [...SUBAGENT_EXTENSION_PATHS]);
