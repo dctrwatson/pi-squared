@@ -121,7 +121,12 @@ validation. Parameter and output schemas must pass the host TypeBox schema check
 TypeBox union schemas are supported. Tool names must not conflict with host tools,
 other tools in the adapter, or tools from already loaded bundles.
 
-Pi 1.4.0 tool fields are supported. `namespace.aliases` must be an array of
+Pi 1.5.0 validates tool arguments with `@earendil-works/pi-schema`. Use JSON
+Schema constraints for runtime validation. TypeBox-only refinements, codecs,
+`BigInt`, `Undefined`, and registered formats do not apply to tool arguments.
+Schema validation during bundle registration does not add these runtime checks.
+
+Pi 1.5.0 tool fields are supported. `namespace.aliases` must be an array of
 strings. `reachesTools` must be a function that returns `"all"` or an array of
 input words that can identify tools or namespaces. The loader preserves these
 fields during registration and reload; it does not call `reachesTools` during

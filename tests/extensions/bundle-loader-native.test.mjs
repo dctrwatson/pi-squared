@@ -248,6 +248,7 @@ async function createSandbox(t, bundles) {
         settingsManager,
         additionalExtensionPaths: [BUNDLE_EXTENSION, ...additionalExtensionPaths],
         extensionFactories,
+        noSkills: true,
         noPromptTemplates: true,
         noThemes: true,
         noContextFiles: true,
@@ -787,6 +788,7 @@ test("AgentSessionRuntime new, resume, and fork do not restore a process-local b
       resourceLoaderOptions: {
         additionalExtensionPaths: [BUNDLE_EXTENSION],
         extensionFactories,
+        noSkills: true,
         noPromptTemplates: true,
         noThemes: true,
         noContextFiles: true,

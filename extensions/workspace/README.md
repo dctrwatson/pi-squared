@@ -54,6 +54,10 @@ The picker reads local Git, session, and lease state only. It does not call `gh`
 
 The tool always creates an inactive managed workspace, equivalent to `/ws new <branch>`, and returns its source directory. On macOS, call `launch_pi` with that directory to start its bound Pi session. On Linux, run `piw --current` in that directory.
 
+`launch_pi` limits combined AppleScript output to 16 KiB. If output exceeds this
+limit, Pi terminates the command and reports an unknown tab state. Check Ghostty
+before you retry; the tab can already be open.
+
 `workspace_link_pr` links an existing GitHub PR to the active workspace. Its `pr` parameter accepts a PR URL or number. The tool is available only when Pi owns the workspace. The `publish-pr` skill calls it after PR creation. The PR must use the same repository and head branch. Linking preserves the checkout, session, labels, and lease. A different existing PR link is not replaced.
 
 ## Prompt guidance

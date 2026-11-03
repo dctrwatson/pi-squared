@@ -221,6 +221,9 @@ export class SubagentSessionController {
   private stopping = false;
   private startPromise: Promise<void> | undefined;
   private settledRevision = 0;
+  // Part counts keep prompt cost sources separate from earlier session costs.
+  private usageParts = 0;
+  private estimatedCostParts = 0;
   private parentCancellation: AbortController | undefined;
   private latestSettled: SettledRun | undefined;
   /** A cancelled startup must not restore return text from an older request. */
@@ -453,7 +456,12 @@ export class SubagentSessionController {
           "pi",
         );
       }
-      const usageBefore = { ...this.state.usage, cost: { ...this.state.usage.cost } };
+      const usageBefore = {
+        ...this.state.usage,
+        cost: { ...this.state.usage.cost },
+        parts: this.usageParts,
+        estimatedCostParts: this.estimatedCostParts,
+      };
       const settlement = this.waitForSettlement(operationSignal);
       // Cancellation can reject the waiter before prompt acceptance returns.
       void settlement.promise.catch(() => {});
@@ -472,7 +480,7 @@ export class SubagentSessionController {
     }
   }
 
-  private usageSince(before: Usage): SubagentUsage {
+  private usageSince(before: Usage & { parts: number; estimatedCostParts: number }): SubagentUsage {
     const current = this.state.usage;
     return {
       input: Math.max(0, current.input - before.input),
@@ -486,6 +494,9 @@ export class SubagentSessionController {
         cacheRead: Math.max(0, current.cost.cacheRead - before.cost.cacheRead),
         cacheWrite: Math.max(0, current.cost.cacheWrite - before.cost.cacheWrite),
         total: Math.max(0, current.cost.total - before.cost.total),
+        ...(this.usageParts > before.parts
+          ? { totalFromProvider: this.estimatedCostParts === before.estimatedCostParts }
+          : {}),
       },
     };
   }
@@ -1384,6 +1395,9 @@ export class SubagentSessionController {
 
   private addUsage(usage: SubagentUsage | undefined, countTurn: boolean): void {
     if (!usage) return;
+    this.usageParts++;
+    if (usage.cost?.totalFromProvider !== true) this.estimatedCostParts++;
+    this.state.usage.cost.totalFromProvider = this.estimatedCostParts === 0;
     if (countTurn) this.state.usage.turns++;
     for (const field of ["input", "output", "cacheRead", "cacheWrite", "totalTokens"] as const) {
       this.state.usage[field] += usage[field] ?? 0;

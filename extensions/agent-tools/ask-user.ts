@@ -626,37 +626,40 @@ export async function executeAskUser(
   signal?.addEventListener("abort", abort, { once: true });
 
   try {
-    return await ctx.ui.custom<AskUserResult>((tui, theme, keybindings, done) => {
-      let settled = false;
-      const finish = (result: AskUserResult): void => {
-        if (settled) return;
-        settled = true;
-        done(result);
-      };
-      active.finish = finish;
-      const editorTheme: EditorTheme = {
-        borderColor: (text) => theme.fg("accent", text),
-        selectList: {
-          selectedPrefix: (text) => theme.fg("accent", text),
-          selectedText: (text) => theme.fg("accent", text),
-          description: (text) => theme.fg("muted", text),
-          scrollInfo: (text) => theme.fg("dim", text),
-          noMatch: (text) => theme.fg("warning", text),
-        },
-      };
-      const editor = new Editor(tui, editorTheme);
-      editor.disableSubmit = true;
-      if (signal?.aborted) abort();
-      return new AskUserPromptComponent(
-        input,
-        theme,
-        editor,
-        keybindings,
-        () => tui.requestRender(),
-        finish,
-        () => finish(askUserCancelled()),
-      );
-    });
+    return await ctx.ui.custom<AskUserResult>(
+      (tui, theme, keybindings, done) => {
+        let settled = false;
+        const finish = (result: AskUserResult): void => {
+          if (settled) return;
+          settled = true;
+          done(result);
+        };
+        active.finish = finish;
+        const editorTheme: EditorTheme = {
+          borderColor: (text) => theme.fg("accent", text),
+          selectList: {
+            selectedPrefix: (text) => theme.fg("accent", text),
+            selectedText: (text) => theme.fg("accent", text),
+            description: (text) => theme.fg("muted", text),
+            scrollInfo: (text) => theme.fg("dim", text),
+            noMatch: (text) => theme.fg("warning", text),
+          },
+        };
+        const editor = new Editor(tui, editorTheme);
+        editor.disableSubmit = true;
+        if (signal?.aborted) abort();
+        return new AskUserPromptComponent(
+          input,
+          theme,
+          editor,
+          keybindings,
+          () => tui.requestRender(),
+          finish,
+          () => finish(askUserCancelled()),
+        );
+      },
+      { blocked: { kind: "question", message: input.prompt } },
+    );
   } catch {
     return cancellationRecorded
       ? askUserFailure("INVOCATION_CANCELLED", "The ask_user invocation was cancelled.")

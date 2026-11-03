@@ -764,3 +764,22 @@ test("PiRpcBackend returns a full final response through the controller completi
   assert.equal(controller.state.lastCompletedAssistantText, fullResponse);
   await controller.stop();
 });
+
+test("PiRpcBackend preserves boolean provider cost metadata in history, messages, and compaction", async () => {
+  for (const flag of [true, false, undefined, "true", 1, null]) {
+    const cost = { total: 0.25, ...(flag === undefined ? {} : { totalFromProvider: flag }) };
+    const message = { role: "assistant", content: "Done", stopReason: "stop", usage: { cost } };
+    const { backend, events, emit } = makePiBackend({ messages: [message] });
+    emit({ type: "agent_start" });
+    emit({ type: "message_end", message });
+    emit({ type: "compaction_end", result: { usage: { cost } } });
+    const history = await backend.getHistory();
+    const costs = [history[0].usage.cost, events[1].message.usage.cost, events[2].usage.cost];
+    for (const parsed of costs) {
+      assert.equal(parsed.total, 0.25);
+      assert.equal(parsed.totalFromProvider, typeof flag === "boolean" ? flag : undefined);
+      assert.equal(Object.hasOwn(parsed, "totalFromProvider"), typeof flag === "boolean");
+    }
+    await backend.stop();
+  }
+});

@@ -169,6 +169,7 @@ function usageFrom(value: unknown): SubagentUsage | undefined {
       cacheRead: numberOrZero(cost.cacheRead),
       cacheWrite: numberOrZero(cost.cacheWrite),
       total: numberOrZero(cost.total),
+      ...(typeof cost.totalFromProvider === "boolean" ? { totalFromProvider: cost.totalFromProvider } : {}),
     },
   };
 }

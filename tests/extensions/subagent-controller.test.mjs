@@ -637,3 +637,47 @@ test("streaming trim protects an active bounded assistant after later tools and 
   assert.ok(harness.controller.state.omittedItems > 0);
   await harness.controller.stop();
 });
+
+test("cost totals are provider-reported only when every usage part is provider-reported", async () => {
+  for (const flags of [[true, true], [true, false], [false, true], [true, undefined], [undefined, true]]) {
+    const harness = makeControllerHarness();
+    const pending = harness.controller.promptAndWait("Work");
+    await waitFor(() => harness.calls.prompt.length === 1);
+    const run = harness.currentRun();
+    for (const [index, flag] of flags.entries()) {
+      const usage = { cost: { total: index + 1, ...(flag === undefined ? {} : { totalFromProvider: flag }) } };
+      harness.emit(index === 0 ? { type: "usage_update", run, usage } : {
+        type: "compaction_completed", run, usage, aborted: false, willRetry: false,
+        tokensBefore: 0, estimatedTokensAfter: 0,
+      });
+    }
+    harness.complete(run, "Done");
+    const result = await pending;
+    const expected = flags.every((flag) => flag === true);
+    assert.equal(result.usage.cost.total, 3);
+    assert.equal(result.usage.cost.totalFromProvider, expected, JSON.stringify(flags));
+    assert.equal(harness.controller.state.usage.cost.totalFromProvider, expected);
+    await harness.controller.stop();
+  }
+});
+
+test("prompt cost metadata excludes earlier usage, including zero-cost estimates", async () => {
+  const harness = makeControllerHarness();
+  for (const [index, flags] of [[true], [undefined], [true, true], [true, false], []].entries()) {
+    const pending = harness.controller.promptAndWait(`Request ${index}`);
+    await waitFor(() => harness.calls.prompt.length === index + 1);
+    const run = harness.currentRun();
+    for (const flag of flags) {
+      harness.emit({ type: "message_completed", run, message: {
+        role: "assistant", text: "Done", thinking: "", stopReason: "stop",
+        usage: { cost: { total: 0, ...(flag === undefined ? {} : { totalFromProvider: flag }) } },
+      } });
+    }
+    harness.settle(run);
+    const result = await pending;
+    assert.equal(result.usage.cost.total, 0);
+    assert.equal(result.usage.cost.totalFromProvider, flags.length ? flags.every((flag) => flag === true) : undefined);
+    assert.equal(harness.controller.state.usage.cost.totalFromProvider, index === 0);
+  }
+  await harness.controller.stop();
+});

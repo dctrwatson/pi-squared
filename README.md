@@ -2,7 +2,7 @@
 
 Repository for [Pi](https://buildwithpi.ai/) skills, extensions, and system prompts.
 
-Requires Pi 1.4.0 or newer and Node.js 22.19.0 or newer.
+Requires Pi 1.5.0 or newer and Node.js 22.19.0 or newer.
 
 ## Validation
 

@@ -81,7 +81,7 @@ test("launch_pi opens a Ghostty tab after confirmation", async () => {
     assert.deepEqual(calls, [{
       command: "/usr/bin/osascript",
       args: ["-e", GHOSTTY_TAB_SCRIPT, "--", cwd, buildPiwStartupInput("Start the worker.")],
-      execOptions: { signal },
+      execOptions: { signal, maxBuffer: 16 * 1_024 },
     }]);
     assert.deepEqual(result.details, {
       ok: true,
@@ -110,6 +110,26 @@ test("launch_pi reports Ghostty launch errors", async () => {
     }), /Could not open the Ghostty tab: Application isn't running\./);
   } finally {
     await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("launch_pi reports incomplete output without claiming a launch result", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "pi-launch-pi-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  for (const code of [0, 1]) {
+    const { tool, calls } = register(
+      { platform: "darwin" },
+      { code, stdout: "partial output", stderr: "", killed: true, truncated: true },
+    );
+    await assert.rejects(tool.execute("tool-1", {
+      cwd: root,
+      prompt: "Start the worker.",
+    }, undefined, undefined, {
+      cwd: root,
+      ui: { confirm: async () => true },
+    }), /output exceeded 16384 bytes; the tab state is unknown\. Check Ghostty before retrying\./);
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].execOptions.maxBuffer, 16 * 1_024);
   }
 });
 

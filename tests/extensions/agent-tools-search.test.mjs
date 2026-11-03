@@ -587,10 +587,10 @@ test("Pi codemode loadout uses concise search output summaries", () => {
     getNamespace: () => undefined,
   };
   const descriptions = codemode.prepareLoadout(loadout).descriptions;
-  const sharedFields = "ok, tool, error?: { code, message }, result_count?, shown_count?, preview?, capture?, artifact?: { path, metadata_path, format, capture, captured_records, captured_bytes, expires_at }, structured_truncated?, structured_record_count?";
+  const sharedFields = "error?: { code, message }, result_count?, shown_count?, preview?, capture?, artifact?: { path, metadata_path, format: \"text\", capture, captured_records, captured_bytes, expires_at }, structured_truncated?, structured_record_count?";
   const expected = {
-    find: `{ ${sharedFields}, records?, result_limit? }`,
-    grep: `{ ${sharedFields}, mode?, records?, match_limit?, lines_truncated?, total_matching_lines?, captured_matching_lines?, exists?, termination? }`,
+    find: `{ ok, tool: "find", ${sharedFields}, records?, result_limit? }`,
+    grep: `{ ok, tool: "grep", ${sharedFields}, mode?, records?, match_limit?, lines_truncated?, total_matching_lines?, captured_matching_lines?, exists?, termination? }`,
   };
   for (const [name, summary] of Object.entries(expected)) {
     const description = descriptions[name];

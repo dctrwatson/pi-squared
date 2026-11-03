@@ -4,6 +4,7 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 
 export const LAUNCH_PI_TOOL = "launch_pi";
+const MAX_LAUNCH_OUTPUT_BYTES = 16 * 1_024;
 
 export const GHOSTTY_TAB_SCRIPT = `on run argv
     set targetCwd to item 1 of argv
@@ -88,8 +89,13 @@ export function registerLaunchPi(pi: ExtensionAPI, options: LaunchPiOptions = {}
       const result = await pi.exec(
         "/usr/bin/osascript",
         ["-e", GHOSTTY_TAB_SCRIPT, "--", cwd, buildPiwStartupInput(params.prompt)],
-        { signal },
+        { signal, maxBuffer: MAX_LAUNCH_OUTPUT_BYTES },
       );
+      if (result.truncated) {
+        throw new Error(
+          `Ghostty launch output exceeded ${MAX_LAUNCH_OUTPUT_BYTES} bytes; the tab state is unknown. Check Ghostty before retrying.`,
+        );
+      }
       if (result.code !== 0) throw new Error(`Could not open the Ghostty tab: ${launchError(result)}`);
 
       return {

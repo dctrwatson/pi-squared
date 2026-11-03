@@ -12,12 +12,13 @@
 
 import type { ProviderHeaders, UserMessage } from "@earendil-works/pi-ai";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { BorderedLoader, keyHint, rawKeyHint } from "@earendil-works/pi-coding-agent";
+import { BorderedLoader, rawKeyHint } from "@earendil-works/pi-coding-agent";
 import {
   Editor,
   type EditorTheme,
   type Focusable,
   Key,
+  type Keybinding,
   matchesKey,
   truncateToWidth,
   wrapTextWithAnsi,
@@ -449,287 +450,292 @@ export default function (pi: ExtensionAPI) {
       }
 
       // Show wizard UI for answering questions
-      const result = await ctx.ui.custom<Map<number, string> | null>((tui, theme, keybindings, done) => {
-        const state: QAState = {
-          questions,
-          answers: new Map(),
-          currentIndex: 0,
-        };
+      const result = await ctx.ui.custom<Map<number, string> | null>(
+        (tui, theme, keybindings, done) => {
+          const keyHint = (action: Keybinding, label: string) =>
+            rawKeyHint(keybindings.getKeys(action).join("/") || "unbound", label);
+          const state: QAState = {
+            questions,
+            answers: new Map(),
+            currentIndex: 0,
+          };
 
-        const editorTheme: EditorTheme = {
-          borderColor: (s) => theme.fg("accent", s),
-          selectList: {
-            selectedPrefix: (t) => theme.fg("accent", t),
-            selectedText: (t) => theme.fg("accent", t),
-            description: (t) => theme.fg("muted", t),
-            scrollInfo: (t) => theme.fg("dim", t),
-            noMatch: (t) => theme.fg("warning", t),
-          },
-        };
-        const editor = new Editor(tui, editorTheme);
+          const editorTheme: EditorTheme = {
+            borderColor: (s) => theme.fg("accent", s),
+            selectList: {
+              selectedPrefix: (t) => theme.fg("accent", t),
+              selectedText: (t) => theme.fg("accent", t),
+              description: (t) => theme.fg("muted", t),
+              scrollInfo: (t) => theme.fg("dim", t),
+              noMatch: (t) => theme.fg("warning", t),
+            },
+          };
+          const editor = new Editor(tui, editorTheme);
 
-        // Pre-fill editor with existing answer if any
-        const existingAnswer = state.answers.get(state.currentIndex);
-        if (existingAnswer) {
-          editor.setText(existingAnswer);
-        }
-
-        let cachedWidth: number | undefined;
-        let cachedLines: string[] | undefined;
-
-        function refresh() {
-          cachedWidth = undefined;
-          cachedLines = undefined;
-          tui.requestRender();
-        }
-
-        function saveAnswer(index: number, value: string) {
-          const text = value.trim();
-          if (text) state.answers.set(index, text);
-          else state.answers.delete(index);
-        }
-
-        function saveCurrentAnswer() {
-          saveAnswer(state.currentIndex, editor.getText());
-        }
-
-        function advanceToNext(submittedValue?: string) {
-          // Save the submitted value if provided, otherwise get from editor.
-          saveAnswer(state.currentIndex, submittedValue ?? editor.getText());
-
-          // Find next unanswered question after current
-          let nextIndex = -1;
-          for (let i = state.currentIndex + 1; i < state.questions.length; i++) {
-            if (!state.answers.has(i)) {
-              nextIndex = i;
-              break;
-            }
+          // Pre-fill editor with existing answer if any
+          const existingAnswer = state.answers.get(state.currentIndex);
+          if (existingAnswer) {
+            editor.setText(existingAnswer);
           }
 
-          // If none found after, look from beginning
-          if (nextIndex === -1) {
-            for (let i = 0; i < state.currentIndex; i++) {
+          let cachedWidth: number | undefined;
+          let cachedLines: string[] | undefined;
+
+          function refresh() {
+            cachedWidth = undefined;
+            cachedLines = undefined;
+            tui.requestRender();
+          }
+
+          function saveAnswer(index: number, value: string) {
+            const text = value.trim();
+            if (text) state.answers.set(index, text);
+            else state.answers.delete(index);
+          }
+
+          function saveCurrentAnswer() {
+            saveAnswer(state.currentIndex, editor.getText());
+          }
+
+          function advanceToNext(submittedValue?: string) {
+            // Save the submitted value if provided, otherwise get from editor.
+            saveAnswer(state.currentIndex, submittedValue ?? editor.getText());
+
+            // Find next unanswered question after current
+            let nextIndex = -1;
+            for (let i = state.currentIndex + 1; i < state.questions.length; i++) {
               if (!state.answers.has(i)) {
                 nextIndex = i;
                 break;
               }
             }
-          }
 
-          // If all answered, stay on current question
-          if (nextIndex === -1) {
+            // If none found after, look from beginning
+            if (nextIndex === -1) {
+              for (let i = 0; i < state.currentIndex; i++) {
+                if (!state.answers.has(i)) {
+                  nextIndex = i;
+                  break;
+                }
+              }
+            }
+
+            // If all answered, stay on current question
+            if (nextIndex === -1) {
+              refresh();
+              return;
+            }
+
+            state.currentIndex = nextIndex;
+            const answer = state.answers.get(nextIndex) || "";
+            editor.setText(answer);
             refresh();
-            return;
           }
 
-          state.currentIndex = nextIndex;
-          const answer = state.answers.get(nextIndex) || "";
-          editor.setText(answer);
-          refresh();
-        }
+          // Enter saves answer and advances to next unanswered question
+          // Shift+Enter adds newlines for multi-line answers.
+          editor.onSubmit = (value) => {
+            advanceToNext(value);
+          };
 
-        // Enter saves answer and advances to next unanswered question
-        // Shift+Enter adds newlines for multi-line answers.
-        editor.onSubmit = (value) => {
-          advanceToNext(value);
-        };
-
-        function allAnswered(): boolean {
-          return state.questions.every((_, i) => state.answers.has(i));
-        }
-
-        function navigateTo(index: number) {
-          if (index < 0 || index >= state.questions.length) return;
-          saveCurrentAnswer();
-          state.currentIndex = index;
-          const answer = state.answers.get(index) || "";
-          editor.setText(answer);
-          refresh();
-        }
-
-        function submit() {
-          saveCurrentAnswer();
-          if (allAnswered()) {
-            done(state.answers);
-          } else {
-            // Find first unanswered question
-            for (let i = 0; i < state.questions.length; i++) {
-              if (!state.answers.has(i)) {
-                navigateTo(i);
-                break;
-              }
-            }
-          }
-        }
-
-        function handleInput(data: string) {
-          // Respect the configured selection-cancel binding.
-          if (keybindings.matches(data, "tui.select.cancel")) {
-            done(null);
-            return;
+          function allAnswered(): boolean {
+            return state.questions.every((_, i) => state.answers.has(i));
           }
 
-          // Ctrl+Enter to submit all answers
-          if (matchesKey(data, Key.ctrl("return"))) {
-            submit();
-            return;
-          }
-
-          // Tab / Shift+Tab to navigate questions
-          if (keybindings.matches(data, "tui.input.tab")) {
+          function navigateTo(index: number) {
+            if (index < 0 || index >= state.questions.length) return;
             saveCurrentAnswer();
-            const next = (state.currentIndex + 1) % state.questions.length;
-            navigateTo(next);
-            return;
+            state.currentIndex = index;
+            const answer = state.answers.get(index) || "";
+            editor.setText(answer);
+            refresh();
           }
-          if (matchesKey(data, Key.shift("tab"))) {
+
+          function submit() {
             saveCurrentAnswer();
-            const prev = (state.currentIndex - 1 + state.questions.length) % state.questions.length;
-            navigateTo(prev);
-            return;
-          }
-
-          // Pass to editor (Enter advances, Shift+Enter adds newline)
-          editor.handleInput(data);
-          refresh();
-        }
-
-        // Focusable implementation — propagate focus to embedded editor for IME support
-        let _focused = false;
-
-        function render(width: number): string[] {
-          if (cachedLines && cachedWidth === width) return cachedLines;
-
-          const safeWidth = Math.max(1, width);
-          const lines: string[] = [];
-          const add = (s: string) => lines.push(truncateToWidth(s, safeWidth));
-
-          const total = state.questions.length;
-          const current = state.currentIndex;
-          const currentQ = state.questions[current];
-
-          // Top border
-          add(theme.fg("accent", "─".repeat(safeWidth)));
-
-          // Header: Title + Progress dots
-          const title = theme.fg("accent", theme.bold(" Answering Questions "));
-          const dots = state.questions
-            .map((_, i) => {
-              const isAnswered = state.answers.has(i);
-              const isCurrent = i === current;
-              if (isCurrent) {
-                return theme.fg("accent", "◉");
-              } else if (isAnswered) {
-                return theme.fg("success", "●");
-              } else {
-                return theme.fg("dim", "○");
-              }
-            })
-            .join(" ");
-          const counter = theme.fg("muted", ` (${current + 1}/${total})`);
-          add(`${title}${dots}${counter}`);
-
-          // Sidebar: Question list (compact)
-          lines.push("");
-          for (let i = 0; i < state.questions.length; i++) {
-            const q = state.questions[i];
-            if (!q) continue;
-            const isCurrent = i === current;
-            const isAnswered = state.answers.has(i);
-
-            const marker = isCurrent ? theme.fg("accent", "▶") : " ";
-            const status = isAnswered ? theme.fg("success", "✓") : theme.fg("dim", "○");
-            const qNum = `Q${i + 1}`;
-
-            // Truncate question text for sidebar
-            const maxQLen = Math.max(8, safeWidth - 12);
-            let qText = q.question.split("\n")[0] ?? ""; // First line only for sidebar
-            if (qText.length > maxQLen) {
-              qText = `${qText.substring(0, maxQLen - 3)}...`;
-            }
-
-            if (isCurrent) {
-              add(` ${marker} ${status} ${theme.fg("accent", `${qNum}: ${qText}`)}`);
+            if (allAnswered()) {
+              done(state.answers);
             } else {
-              const color = isAnswered ? "muted" : "text";
-              add(` ${marker} ${status} ${theme.fg(color, `${qNum}: ${qText}`)}`);
-            }
-          }
-
-          // Separator
-          lines.push("");
-          add(theme.fg("dim", "─".repeat(safeWidth)));
-          lines.push("");
-
-          // Current question (full text, word-wrapped)
-          const qPrefix = `Q${current + 1}: `;
-          const indent = " ".repeat(qPrefix.length + 1); // +1 for leading space
-          const wrapWidth = Math.max(1, safeWidth - indent.length);
-          const questionLines = currentQ ? questionDisplayText(currentQ).split("\n") : [];
-          let firstLine = true;
-          for (const qLine of questionLines) {
-            if (qLine.trim() === "") {
-              lines.push("");
-              continue;
-            }
-            const wrapped = wrapTextWithAnsi(qLine, wrapWidth);
-            for (const wl of wrapped) {
-              if (firstLine) {
-                add(` ${theme.fg("accent", theme.bold(qPrefix))}${wl}`);
-                firstLine = false;
-              } else {
-                add(`${indent}${wl}`);
+              // Find first unanswered question
+              for (let i = 0; i < state.questions.length; i++) {
+                if (!state.answers.has(i)) {
+                  navigateTo(i);
+                  break;
+                }
               }
             }
           }
 
-          // Answer editor
-          lines.push("");
-          add(` ${theme.fg("muted", "Your answer:")}`);
-          const editorLines = editor.render(Math.max(1, safeWidth - 2));
-          for (const line of editorLines) {
-            add(` ${line}`);
+          function handleInput(data: string) {
+            // Respect the configured selection-cancel binding.
+            if (keybindings.matches(data, "tui.select.cancel")) {
+              done(null);
+              return;
+            }
+
+            // Ctrl+Enter to submit all answers
+            if (matchesKey(data, Key.ctrl("return"))) {
+              submit();
+              return;
+            }
+
+            // Tab / Shift+Tab to navigate questions
+            if (keybindings.matches(data, "tui.input.tab")) {
+              saveCurrentAnswer();
+              const next = (state.currentIndex + 1) % state.questions.length;
+              navigateTo(next);
+              return;
+            }
+            if (matchesKey(data, Key.shift("tab"))) {
+              saveCurrentAnswer();
+              const prev = (state.currentIndex - 1 + state.questions.length) % state.questions.length;
+              navigateTo(prev);
+              return;
+            }
+
+            // Pass to editor (Enter advances, Shift+Enter adds newline)
+            editor.handleInput(data);
+            refresh();
           }
 
-          // Help text
-          lines.push("");
-          const canSubmit = allAnswered();
-          if (canSubmit) {
-            add(theme.fg("success", ` All questions answered! ${rawKeyHint("Ctrl+Enter", "submit")}`));
-          } else {
-            add(
-              theme.fg(
-                "dim",
-                ` ${keyHint("tui.input.submit", "next")} • ${keyHint("tui.input.newLine", "newline")} • ${keyHint("tui.input.tab", "next question")} • ${rawKeyHint("Shift+Tab", "previous")} • ${rawKeyHint("Ctrl+Enter", "submit")} • ${keyHint("tui.select.cancel", "cancel")}`,
-              ),
-            );
+          // Focusable implementation — propagate focus to embedded editor for IME support
+          let _focused = false;
+
+          function render(width: number): string[] {
+            if (cachedLines && cachedWidth === width) return cachedLines;
+
+            const safeWidth = Math.max(1, width);
+            const lines: string[] = [];
+            const add = (s: string) => lines.push(truncateToWidth(s, safeWidth));
+
+            const total = state.questions.length;
+            const current = state.currentIndex;
+            const currentQ = state.questions[current];
+
+            // Top border
+            add(theme.fg("accent", "─".repeat(safeWidth)));
+
+            // Header: Title + Progress dots
+            const title = theme.fg("accent", theme.bold(" Answering Questions "));
+            const dots = state.questions
+              .map((_, i) => {
+                const isAnswered = state.answers.has(i);
+                const isCurrent = i === current;
+                if (isCurrent) {
+                  return theme.fg("accent", "◉");
+                } else if (isAnswered) {
+                  return theme.fg("success", "●");
+                } else {
+                  return theme.fg("dim", "○");
+                }
+              })
+              .join(" ");
+            const counter = theme.fg("muted", ` (${current + 1}/${total})`);
+            add(`${title}${dots}${counter}`);
+
+            // Sidebar: Question list (compact)
+            lines.push("");
+            for (let i = 0; i < state.questions.length; i++) {
+              const q = state.questions[i];
+              if (!q) continue;
+              const isCurrent = i === current;
+              const isAnswered = state.answers.has(i);
+
+              const marker = isCurrent ? theme.fg("accent", "▶") : " ";
+              const status = isAnswered ? theme.fg("success", "✓") : theme.fg("dim", "○");
+              const qNum = `Q${i + 1}`;
+
+              // Truncate question text for sidebar
+              const maxQLen = Math.max(8, safeWidth - 12);
+              let qText = q.question.split("\n")[0] ?? ""; // First line only for sidebar
+              if (qText.length > maxQLen) {
+                qText = `${qText.substring(0, maxQLen - 3)}...`;
+              }
+
+              if (isCurrent) {
+                add(` ${marker} ${status} ${theme.fg("accent", `${qNum}: ${qText}`)}`);
+              } else {
+                const color = isAnswered ? "muted" : "text";
+                add(` ${marker} ${status} ${theme.fg(color, `${qNum}: ${qText}`)}`);
+              }
+            }
+
+            // Separator
+            lines.push("");
+            add(theme.fg("dim", "─".repeat(safeWidth)));
+            lines.push("");
+
+            // Current question (full text, word-wrapped)
+            const qPrefix = `Q${current + 1}: `;
+            const indent = " ".repeat(qPrefix.length + 1); // +1 for leading space
+            const wrapWidth = Math.max(1, safeWidth - indent.length);
+            const questionLines = currentQ ? questionDisplayText(currentQ).split("\n") : [];
+            let firstLine = true;
+            for (const qLine of questionLines) {
+              if (qLine.trim() === "") {
+                lines.push("");
+                continue;
+              }
+              const wrapped = wrapTextWithAnsi(qLine, wrapWidth);
+              for (const wl of wrapped) {
+                if (firstLine) {
+                  add(` ${theme.fg("accent", theme.bold(qPrefix))}${wl}`);
+                  firstLine = false;
+                } else {
+                  add(`${indent}${wl}`);
+                }
+              }
+            }
+
+            // Answer editor
+            lines.push("");
+            add(` ${theme.fg("muted", "Your answer:")}`);
+            const editorLines = editor.render(Math.max(1, safeWidth - 2));
+            for (const line of editorLines) {
+              add(` ${line}`);
+            }
+
+            // Help text
+            lines.push("");
+            const canSubmit = allAnswered();
+            if (canSubmit) {
+              add(theme.fg("success", ` All questions answered! ${rawKeyHint("Ctrl+Enter", "submit")}`));
+            } else {
+              add(
+                theme.fg(
+                  "dim",
+                  ` ${keyHint("tui.input.submit", "next")} • ${keyHint("tui.input.newLine", "newline")} • ${keyHint("tui.input.tab", "next question")} • ${rawKeyHint("Shift+Tab", "previous")} • ${rawKeyHint("Ctrl+Enter", "submit")} • ${keyHint("tui.select.cancel", "cancel")}`,
+                ),
+              );
+            }
+
+            // Bottom border
+            add(theme.fg("accent", "─".repeat(safeWidth)));
+
+            cachedWidth = width;
+            cachedLines = lines;
+            return lines;
           }
 
-          // Bottom border
-          add(theme.fg("accent", "─".repeat(safeWidth)));
-
-          cachedWidth = width;
-          cachedLines = lines;
-          return lines;
-        }
-
-        return {
-          render,
-          invalidate: () => {
-            cachedWidth = undefined;
-            cachedLines = undefined;
-          },
-          handleInput,
-          // Focusable interface for IME cursor positioning
-          get focused() {
-            return _focused;
-          },
-          set focused(value: boolean) {
-            _focused = value;
-            (editor as unknown as Focusable).focused = value;
-          },
-        };
-      });
+          return {
+            render,
+            invalidate: () => {
+              cachedWidth = undefined;
+              cachedLines = undefined;
+            },
+            handleInput,
+            // Focusable interface for IME cursor positioning
+            get focused() {
+              return _focused;
+            },
+            set focused(value: boolean) {
+              _focused = value;
+              (editor as unknown as Focusable).focused = value;
+            },
+          };
+        },
+        { blocked: { kind: "question", message: "Answer questions from the last assistant response" } },
+      );
 
       if (result === null || result === undefined) {
         ctx.ui.notify("Cancelled", "info");

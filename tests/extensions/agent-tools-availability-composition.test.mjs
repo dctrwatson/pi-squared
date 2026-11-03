@@ -165,6 +165,8 @@ test("real two-request contexts omit unavailable guidance and later enable, hide
   assert.deepEqual(f.session.getActiveToolNames(), disabled);
   for (const name of ["gh", "ask_user", "find", "bash_job"]) hasDeclaration(f.captures.at(-1), name, false);
   f.api.setActiveTools(active);
+  const reenabled = [...disabled, ...active.filter((name) => !disabled.includes(name))];
+  assert.deepEqual(f.session.getActiveToolNames(), reenabled);
   process.env.PATH = f.bin;
   await f.session.bindExtensions({ mode: "json" });
   f.provider.setResponses([f.response(fauxAssistantMessage("hidden again"))]);
@@ -173,7 +175,7 @@ test("real two-request contexts omit unavailable guidance and later enable, hide
     hasDeclaration(f.captures.at(-1), name, false);
     hasMetadata(f.captures.at(-1), f.session.getToolDefinition(name), false);
   }
-  assert.deepEqual(f.session.getActiveToolNames(), active);
+  assert.deepEqual(f.session.getActiveToolNames(), reenabled);
 });
 
 test("custom-triggered runs refresh availability and retain prompt metadata across tool calls", async (t) => {

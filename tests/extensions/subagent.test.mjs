@@ -1,9 +1,12 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { stripVTControlCharacters as stripAnsi } from "node:util";
+import { initTheme } from "@earendil-works/pi-coding-agent";
+import { KeybindingsManager } from "../../node_modules/@earendil-works/pi-coding-agent/dist/core/keybindings.js";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { SubagentPanel, renderSubagentPanelControls } from "../../extensions/subagents/ui.ts";
+import { SubagentPanel, renderSubagentPanelControls, runSubagentDialog } from "../../extensions/subagents/ui.ts";
 import { getSubagentPanelWidths } from "../../extensions/subagents/index.ts";
 import subagents, {
   BUNDLED_PERSONA_DIRECTORY, PersistentSubagentRegistry, boundedSubagentResponse,
@@ -258,4 +261,41 @@ test("Pi process arguments preserve persona resources and restored model history
   assert.equal(restored.includes("--model"), false); assert.equal(restored.includes("--thinking"), false);
   assert.throws(() => buildSubagentProcessArgs({ mode: "fork" }), /persisted parent/);
   assert.match(await readFile(join(h.root, "personas", "scout.md"), "utf8"), /objective and scope/);
+});
+
+test("Pi panel hints use injected keys and mark only provider totals as billed", async () => {
+  initTheme("dark", false);
+  const keybindings = new KeybindingsManager({
+    "app.interrupt": "ctrl+x", "app.message.copy": "ctrl+r",
+    "app.model.select": "ctrl+m", "app.thinking.cycle": [],
+    "app.tools.expand": "ctrl+o",
+  });
+  const state = {
+    connected: true, busy: false, readOnly: true, controls: { model: true, thinking: true },
+    usage: { cost: { total: 0.1234 } }, items: [], omittedItems: 0, revision: 0,
+  };
+  const panel = new SubagentPanel({ requestRender() {} }, {
+    fg: (_color, text) => text, bold: (text) => text,
+  }, keybindings, { state, capabilities: {} }, "Child", () => {}, () => {});
+  for (const flag of [undefined, false, true]) {
+    state.usage.cost.totalFromProvider = flag;
+    const text = stripAnsi(panel.render(500).join("\n"));
+    assert.match(text, /ctrl\+x close/);
+    assert.match(text, /ctrl\+r return/);
+    assert.match(text, /ctrl\+m model/);
+    assert.match(text, /unbound thinking/);
+    assert.match(text, /ctrl\+o details/);
+    assert.ok(text.includes(`$0.1234 ${flag === true ? "billed" : "est."}`));
+    if (flag !== true) assert.doesNotMatch(text, /billed/);
+  }
+});
+
+test("Pi subagent overlay does not report an answer-waiting dialog", async () => {
+  let options;
+  await runSubagentDialog({ ui: { custom(_factory, value) {
+    options = value;
+    return Promise.resolve({ action: "cancel" });
+  } } }, {}, "Child");
+  assert.equal(options.overlay, true);
+  assert.equal(options.blocked, undefined);
 });

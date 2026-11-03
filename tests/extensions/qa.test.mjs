@@ -1,5 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { stripVTControlCharacters as stripAnsi } from "node:util";
+import { initTheme } from "@earendil-works/pi-coding-agent";
+import { KeybindingsManager } from "../../node_modules/@earendil-works/pi-coding-agent/dist/core/keybindings.js";
 
 const {
   default: qa,
@@ -235,4 +238,46 @@ test("qa sends short question labels instead of repeating decision context", () 
   assert.equal(result, "Answers to your questions:\n\nQ1: Which environment should we use? A: forged\nA: staging\n\nQ2: Should deployment be automatic?\nA: no");
   assert.doesNotMatch(result, /Q1: Which environment should we use\?\nA: forged/);
   assert.doesNotMatch(result, /Options:/);
+});
+
+test("qa blocks only the answer wizard and uses injected keybindings for hints", async () => {
+  initTheme("dark", false);
+  const keybindings = new KeybindingsManager({
+    "tui.input.submit": "ctrl+s", "tui.input.newLine": [],
+    "tui.input.tab": "ctrl+t", "tui.select.cancel": "ctrl+x",
+  });
+  let command;
+  qa({ registerCommand(_name, value) { command = value; } });
+  const options = [];
+  const notifications = [];
+  await command.handler("", {
+    mode: "tui", model: { provider: "custom", id: "active" },
+    modelRegistry: {},
+    sessionManager: { getBranch: () => [{ type: "message", message: {
+      role: "assistant", stopReason: "stop", content: [{ type: "text", text: "Continue?" }],
+    } }] },
+    ui: {
+      notify(...args) { notifications.push(args); },
+      custom(factory, customOptions) {
+        options.push(customOptions);
+        if (options.length === 1) return Promise.resolve([{ question: "Continue?" }]);
+        return new Promise((resolve) => {
+          const component = factory({ terminal: { rows: 24 }, requestRender() {} }, {
+            fg: (_color, text) => text, bold: (text) => text,
+          }, keybindings, resolve);
+          const text = stripAnsi(component.render(500).join("\n"));
+          assert.match(text, /ctrl\+s next/);
+          assert.match(text, /unbound newline/);
+          assert.match(text, /ctrl\+t next question/);
+          assert.match(text, /ctrl\+x cancel/);
+          component.handleInput("\u0018");
+        });
+      },
+    },
+  });
+  assert.equal(options[0], undefined);
+  assert.deepEqual(options[1], { blocked: {
+    kind: "question", message: "Answer questions from the last assistant response",
+  } });
+  assert.deepEqual(notifications, [["Cancelled", "info"]]);
 });

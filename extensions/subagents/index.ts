@@ -2,7 +2,7 @@
 import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { type ImageContent, StringEnum, type TextContent } from "@earendil-works/pi-ai";
+import type { ImageContent, TextContent } from "@earendil-works/pi-ai";
 import {
   type ExtensionAPI,
   type ExtensionCommandContext,
@@ -141,13 +141,13 @@ export function resolveSubagentCreationSettings(persona?: SubagentPersona): {
 
 const ACTIONS = ["create", "list", "prompt", "wait", "send", "cancel", "status", "stop"] as const;
 const SubagentParameters = Type.Object({
-  action: StringEnum(ACTIONS),
+  action: Type.Enum(ACTIONS),
   id: Type.Optional(Type.String({ maxLength: 64, description: "Child name or ID" })),
   name: Type.Optional(Type.String({ maxLength: 64 })),
   purpose: Type.Optional(Type.String({ maxLength: 240, description: "Stable objective" })),
   persona: Type.Optional(Type.String({ maxLength: 64, description: "Exact listed persona; required for create" })),
-  lifetime: Type.Optional(StringEnum(SUBAGENT_LIFETIMES, { description: "task default; one-shot needs prompt" })),
-  mode: Type.Optional(StringEnum(["fresh", "fork"] as const, { description: "fresh default; fork parent history" })),
+  lifetime: Type.Optional(Type.Enum(SUBAGENT_LIFETIMES, { description: "task default; one-shot needs prompt" })),
+  mode: Type.Optional(Type.Enum(["fresh", "fork"] as const, { description: "fresh default; fork parent history" })),
   skills: Type.Optional(
     Type.Array(Type.String({ maxLength: 64 }), { maxItems: 20, description: "Parent skill names" }),
   ),
@@ -165,11 +165,11 @@ const SubagentParameters = Type.Object({
     Type.String({ maxLength: MAX_PARENT_CONTEXT_CHARS, description: "Initial or follow-up background" }),
   ),
   run_ids: Type.Optional(Type.Array(Type.String({ minLength: 1, maxLength: 128 }), { minItems: 1, maxItems: 20 })),
-  wait_for: Type.Optional(StringEnum(["any", "all"] as const)),
+  wait_for: Type.Optional(Type.Enum(["any", "all"] as const)),
   timeout_ms: Type.Optional(
     Type.Integer({ minimum: 0, maximum: 2_147_483_647, description: "Wait only; timeout does not cancel runs" }),
   ),
-  kind: Type.Optional(StringEnum(["subagents", "personas"] as const)),
+  kind: Type.Optional(Type.Enum(["subagents", "personas"] as const)),
   offset: Type.Optional(Type.Integer({ minimum: 0, maximum: 10_000 })),
   limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 50 })),
 });

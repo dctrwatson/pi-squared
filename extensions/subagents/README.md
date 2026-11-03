@@ -139,6 +139,11 @@ A wait has one global 16 KiB and 400-line inline limit, including metadata for a
 
 The panel supports active steering, queued follow-up, model and thinking controls while idle, and Pi extension UI. Busy `Esc` interrupts; idle `Esc` closes. `Ctrl+D` with empty input detaches without cancelling work. The `return` control places a normally completed response in the parent editor; it does not submit it. Failed, aborted, active, or response-less results are not returned as completed work.
 
+Panel key hints use the host's configured keybindings. A cost total is marked
+`billed` only when all included usage parts have `cost.totalFromProvider: true`.
+Other totals are marked `est.`. Input, output, and cache cost components remain
+catalog estimates. Per-request cost metadata excludes earlier requests.
+
 `/subagents --disable` removes model tool access for future calls; `--enable` restores it. Neither command stops children.
 
 Children use pipe-based RPC. Child creation does not open terminal tabs or windows. Use the parent tool or `/subagents` panel to inspect and control children.

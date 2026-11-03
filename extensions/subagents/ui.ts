@@ -1,8 +1,9 @@
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { getMarkdownTheme, keyHint } from "@earendil-works/pi-coding-agent";
+import { getMarkdownTheme, rawKeyHint } from "@earendil-works/pi-coding-agent";
 import {
   type Focusable,
   Input,
+  type Keybinding,
   type KeybindingsManager,
   Markdown,
   type TUI,
@@ -52,7 +53,7 @@ export function getSubagentPanelWidths(width: number): { dialogWidth: number; in
 export function renderSubagentPanelControls(
   state: Pick<SubagentViewState, "busy" | "canFollowUp" | "connected" | "readOnly">,
   capabilities: Pick<SubagentSessionController["capabilities"], "steering" | "queuedFollowUp">,
-  hint: (action: Parameters<typeof keyHint>[0], label: string) => string = keyHint,
+  hint: (action: Keybinding, label: string) => string,
 ): string {
   const readOnly = state.readOnly === true;
   const connected = state.connected !== false;
@@ -88,7 +89,10 @@ function formatUsageLine(state: SubagentViewState): string {
   if (state.usage.output) parts.push(`↓${formatSubagentTokens(state.usage.output)}`);
   if (state.usage.cacheRead) parts.push(`R${formatSubagentTokens(state.usage.cacheRead)}`);
   if (state.usage.cacheWrite) parts.push(`W${formatSubagentTokens(state.usage.cacheWrite)}`);
-  if (state.usage.cost.total) parts.push(`$${state.usage.cost.total.toFixed(4)}`);
+  if (state.usage.cost.total) {
+    const source = state.usage.cost.totalFromProvider === true ? "billed" : "est.";
+    parts.push(`$${state.usage.cost.total.toFixed(4)} ${source}`);
+  }
   const context = state.stats?.contextUsage;
   if (context) {
     const current = context.tokens === null ? "?" : formatSubagentTokens(context.tokens);
@@ -128,7 +132,7 @@ function sharedRepositoryUrlPrefix(repositories: readonly { readonly url: string
 /** Render dynamic model and thinking options without inspecting backend internals. */
 export function renderSubagentPanelOptions(
   state: Pick<SubagentViewState, "controls">,
-  hint: (action: Parameters<typeof keyHint>[0], label: string) => string = keyHint,
+  hint: (action: Keybinding, label: string) => string,
 ): string {
   return [
     state.controls.model ? hint("app.model.select", "model") : undefined,
@@ -506,8 +510,10 @@ export class SubagentPanel implements Focusable {
     for (let index = 0; index < padding; index++) lines.push(this.frame("", innerWidth));
     lines.push(this.theme.fg("borderMuted", `├${"─".repeat(innerWidth)}┤`));
     lines.push(this.frame(inputLine, innerWidth));
-    lines.push(this.frame(renderSubagentPanelControls(state, this.controller.capabilities), innerWidth));
-    lines.push(this.frame(renderSubagentPanelOptions(state), innerWidth));
+    const hint = (action: Keybinding, label: string) =>
+      rawKeyHint(this.keybindings.getKeys(action).join("/") || "unbound", label);
+    lines.push(this.frame(renderSubagentPanelControls(state, this.controller.capabilities, hint), innerWidth));
+    lines.push(this.frame(renderSubagentPanelOptions(state, hint), innerWidth));
     lines.push(this.border(innerWidth, "bottom"));
     return lines;
   }

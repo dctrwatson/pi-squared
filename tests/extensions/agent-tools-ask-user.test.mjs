@@ -60,7 +60,8 @@ function prompt(t, input = { prompt: "Explain" }, bindings = {}, config = {}) {
     state, results, tui, keybindings, renderRequests: 0, customCalls: 0,
     send(...chunks) { for (const chunk of chunks) this.component.handleInput(chunk); },
   };
-  harness.context = createContext((factory) => new Promise((resolve) => {
+  harness.context = createContext((factory, customOptions) => new Promise((resolve) => {
+    harness.customOptions = customOptions;
     harness.customCalls++;
     harness.component = factory(tui, theme, keybindings, (result) => {
       results.push(result);
@@ -182,6 +183,13 @@ test("ask_user rejects print, JSON, and RPC without calling custom", async () =>
   }
   const invalid = await executeAskUser({}, createContext(() => assert.fail("custom must not run"), "rpc"), undefined, {});
   assert.deepEqual(invalid, { ok: false, error: { code: "INVALID_INPUT", message: "prompt must be a string." } });
+});
+
+test("ask_user reports an inline question while it waits for an answer", async (t) => {
+  const h = prompt(t, { prompt: "Continue?" });
+  assert.deepEqual(h.customOptions, { blocked: { kind: "question", message: "Continue?" } });
+  h.send(ESC);
+  assert.deepEqual(await h.pending, askUserCancelled());
 });
 
 test("ask_user edits in the middle with forward and backward deletion", async (t) => {
