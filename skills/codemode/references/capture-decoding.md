@@ -104,7 +104,9 @@ Use `jsonl_page: { start_byte?, max_records? }` when a caller needs each saved r
 ## Read one long string
 
 For a selected string that exceeds projection bounds, use `string_field` instead of
-printing complete escaped records or switching to a raw parser. Read the
+printing complete escaped records or switching to a raw parser. For all-row literal
+classification and bounded extraction, use [saved-string scans](capture-string-scan.md),
+not representative pages. Read the
 [bounded string-field recipe](string-field.md) for row selection, identity, UTF-8
 cursors, errors, and retention. It preserves the current capture and reply limits.
 
@@ -162,7 +164,7 @@ overlays these defaults and can add up to ten aliases (16 total). Alias keys mat
 an oversized selection fails rather than dropping fields.
 
 `identity_pointers` accepts one to eight lowercase aliases (matching
-`[a-z][a-z0-9_]{0,63}`) with JSON Pointers of at most 512 characters relative to each
+`[a-z][a-z0-9_]{0,63}`; use `last_state`, not `lastState`) with JSON Pointers of at most 512 characters relative to each
 row. It returns at most 200 identities and 12,000 characters. Values are null, boolean,
 finite numbers, strings of at most 256 characters, or JSON trees with at most 16 entries
 per array/object and four levels; keys are at most 256 characters. Each selected identity

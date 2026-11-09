@@ -35,7 +35,16 @@ const MAX_ORIGINAL_VALUE_BYTES = 2 * 1024;
 const MAX_PROCESS_VALUE_BYTES = 512;
 const MAX_PROVENANCE_BYTES = 4 * 1024;
 const MAX_RESULT_BYTES = 48 * 1024;
-const OPTIONAL_FIELDS = ["format", "selection", "project", "reduce", "gzip_field", "jsonl_page", "string_field"];
+const OPTIONAL_FIELDS = [
+  "format",
+  "selection",
+  "project",
+  "reduce",
+  "gzip_field",
+  "jsonl_page",
+  "string_field",
+  "string_scan",
+];
 const STRING_FIELD_OPTIONAL_FIELDS = ["identity_pointers", "row_index", "record_start_byte", "start_byte", "max_bytes"];
 
 const aliasSchema = Type.String({ pattern: "^[a-z][a-z0-9_]{0,63}$", maxLength: 64 });
@@ -101,6 +110,29 @@ const stringFieldSchema = Type.Object(
     additionalProperties: false,
   },
 );
+const stringScanSchema = Type.Object(
+  {
+    pointer: Type.String({ maxLength: 512 }),
+    contains: Type.Record(aliasSchema, Type.String({ minLength: 1, maxLength: 512 }), { maxProperties: 8 }),
+    extract: Type.Optional(
+      Type.Record(
+        aliasSchema,
+        Type.Object(
+          {
+            after: Type.String({ minLength: 1, maxLength: 512 }),
+            before: Type.String({ minLength: 1, maxLength: 512 }),
+          },
+          { additionalProperties: false },
+        ),
+        { maxProperties: 8 },
+      ),
+    ),
+    max_rows: Type.Optional(Type.Integer({ minimum: 1, maximum: 200 })),
+    max_string_bytes: Type.Optional(Type.Integer({ minimum: 1, maximum: 65_536 })),
+    max_total_bytes: Type.Optional(Type.Integer({ minimum: 1, maximum: MAX_CAPTURE_BYTES })),
+  },
+  { additionalProperties: false },
+);
 const gzipFieldSchema = Type.Object(
   {
     pointer: Type.String({ maxLength: 4096, description: "JSON Pointer to a saved base64-encoded gzip string" }),
@@ -142,6 +174,7 @@ const parameters = Type.Object(
     gzip_field: Type.Optional(gzipFieldSchema),
     jsonl_page: Type.Optional(jsonlPageSchema),
     string_field: Type.Optional(stringFieldSchema),
+    string_scan: Type.Optional(stringScanSchema),
   },
   { additionalProperties: false },
 );
@@ -663,6 +696,18 @@ function outputLimitFailure(result: CaptureReadDetails): CaptureReadDetails {
   if (own(result, "provenance"))
     extra.provenance = boundedOriginalValue(result.provenance, "capture_read.provenance", MAX_PROVENANCE_BYTES);
   const document = isRecord(result.document) ? result.document : undefined;
+  const stringScan = document && isRecord(document.string_scan) ? document.string_scan : undefined;
+  if (stringScan) {
+    extra.string_scan_summary = {
+      source_ref: stringScan.source_ref,
+      rows_scanned: stringScan.rows_scanned,
+      bytes_scanned: stringScan.bytes_scanned,
+      scan_complete: stringScan.scan_complete,
+      fields_complete: stringScan.fields_complete,
+      limit_reached: stringScan.limit_reached,
+      limits: stringScan.limits,
+    };
+  }
   const rows = document && isRecord(document.rows) ? document.rows : undefined;
   const projection = rows && isRecord(rows.projection) ? rows.projection : undefined;
   if (projection) {
@@ -736,6 +781,173 @@ function normalizeProjection(
     throw new Error(`project.limit must be an integer from 1 through ${MAX_PROJECT_ROWS}`);
   }
   return { fields: projected, parts, limit: limit as number };
+}
+
+type StringScanConfig = Static<typeof stringScanSchema>;
+
+function hasPairedSurrogates(text: string): boolean {
+  for (let index = 0; index < text.length; index += 1) {
+    const unit = text.charCodeAt(index);
+    if (unit >= 0xd800 && unit <= 0xdbff) {
+      const next = text.charCodeAt(index + 1);
+      if (!(next >= 0xdc00 && next <= 0xdfff)) return false;
+      index += 1;
+    } else if (unit >= 0xdc00 && unit <= 0xdfff) return false;
+  }
+  return true;
+}
+
+function normalizeStringScan(raw: unknown): StringScanConfig | undefined {
+  if (raw === undefined) return undefined;
+  if (
+    !isRecord(raw) ||
+    Object.keys(raw).some(
+      (key) => !["pointer", "contains", "extract", "max_rows", "max_string_bytes", "max_total_bytes"].includes(key),
+    )
+  ) {
+    throw new Error("string_scan requires a pointer, contains map, and optional bounded extraction and limits");
+  }
+  if (typeof raw.pointer !== "string" || raw.pointer.length > 512) throw new Error("Invalid string_scan pointer");
+  parsePointer(raw.pointer);
+  const literal = (value: unknown) =>
+    typeof value === "string" && value.length > 0 && value.length <= 512 && hasPairedSurrogates(value);
+  for (const name of ["contains", "extract"]) {
+    const map = raw[name];
+    if (name === "extract" && map === undefined) continue;
+    if (
+      !isRecord(map) ||
+      Object.keys(map).length > 8 ||
+      Object.keys(map).some((key) => !/^[a-z][a-z0-9_]{0,63}$/.test(key))
+    ) {
+      throw new Error("string_scan maps require at most eight lowercase aliases");
+    }
+    for (const rule of Object.values(map)) {
+      if (
+        name === "contains"
+          ? !literal(rule)
+          : !isRecord(rule) || Object.keys(rule).length !== 2 || !literal(rule.after) || !literal(rule.before)
+      ) {
+        throw new Error("string_scan rules require nonempty literals of at most 512 characters");
+      }
+    }
+  }
+  if (Object.keys(raw.contains as object).length + Object.keys((raw.extract ?? {}) as object).length === 0) {
+    throw new Error("string_scan requires at least one literal test or extraction");
+  }
+  for (const [key, maximum] of [
+    ["max_rows", 200],
+    ["max_string_bytes", 65_536],
+    ["max_total_bytes", MAX_CAPTURE_BYTES],
+  ] as const) {
+    if (
+      raw[key] !== undefined &&
+      (!Number.isSafeInteger(raw[key]) || (raw[key] as number) < 1 || (raw[key] as number) > maximum)
+    ) {
+      throw new Error(`string_scan.${key} must be an integer from 1 through ${maximum}`);
+    }
+  }
+  // Every field was checked above, including map entries and unknown keys.
+  return raw as StringScanConfig;
+}
+
+function createStringScan(config: StringScanConfig, sourceRef: Record<string, unknown>) {
+  const result = {
+    source_ref: { ...sourceRef, field_pointer: config.pointer },
+    rules: { contains: config.contains, extract: config.extract ?? {} },
+    limits: {
+      max_rows: config.max_rows ?? 200,
+      max_string_bytes: config.max_string_bytes ?? 65_536,
+      max_total_bytes: config.max_total_bytes ?? MAX_CAPTURE_BYTES,
+      max_extract_bytes: 2048,
+      max_output_bytes: 32_000,
+    },
+    rows_scanned: 0,
+    bytes_scanned: 0,
+    fields_complete: true,
+    scan_complete: false,
+    limit_reached: null as string | null,
+    items: [] as Array<Record<string, unknown>>,
+  };
+  const parts = parsePointer(config.pointer);
+  return {
+    result,
+    add(row: unknown, locator: Record<string, number>, recordError?: { code: string; message: string }): boolean {
+      if (result.rows_scanned >= result.limits.max_rows) {
+        result.limit_reached = "rows";
+        return false;
+      }
+      const selected = isRecord(row) ? getPointer(row, parts) : { found: false as const };
+      const item: Record<string, unknown> = { source_ref: locator, complete: false, errors: [] };
+      const errors: Array<Record<string, unknown>> = [];
+      const priorFieldsComplete = result.fields_complete;
+      let scannedBytes = 0;
+      item.errors = errors;
+      if (recordError) errors.push({ code: recordError.code });
+      else if (!selected.found || typeof selected.value !== "string") {
+        errors.push({ code: !isRecord(row) ? "INVALID_ROW" : selected.found ? "FIELD_NOT_STRING" : "FIELD_NOT_FOUND" });
+      } else {
+        const text = selected.value;
+        const bytes = utf8ByteLength(text);
+        item.total_bytes = bytes;
+        if (!hasPairedSurrogates(text)) errors.push({ code: "INVALID_UNICODE" });
+        else if (bytes > result.limits.max_string_bytes) errors.push({ code: "STRING_TOO_LARGE" });
+        else if (result.bytes_scanned + bytes > result.limits.max_total_bytes) {
+          result.limit_reached = "string_bytes";
+          return false;
+        } else {
+          scannedBytes = bytes;
+          item.matches = Object.fromEntries(
+            Object.entries(config.contains).map(([alias, literal]) => {
+              const offset = text.indexOf(literal);
+              return [
+                alias,
+                offset < 0
+                  ? null
+                  : { start_byte: utf8ByteLength(text.slice(0, offset)), bytes: utf8ByteLength(literal) },
+              ];
+            }),
+          );
+          const extracts: Record<string, unknown> = {};
+          for (const [alias, rule] of Object.entries(config.extract ?? {})) {
+            const marker = text.indexOf(rule.after);
+            const start = marker < 0 ? -1 : marker + rule.after.length;
+            const end = start < 0 ? -1 : text.indexOf(rule.before, start);
+            if (end < 0) {
+              extracts[alias] = null;
+              errors.push({ field: alias, code: "DELIMITER_NOT_FOUND" });
+            } else {
+              const value = text.slice(start, end);
+              if (utf8ByteLength(value) > result.limits.max_extract_bytes) {
+                extracts[alias] = null;
+                errors.push({ field: alias, code: "EXTRACT_TOO_LARGE" });
+              } else
+                extracts[alias] = {
+                  text: value,
+                  start_byte: utf8ByteLength(text.slice(0, start)),
+                  end_byte: utf8ByteLength(text.slice(0, end)),
+                };
+            }
+          }
+          item.extracts = extracts;
+        }
+      }
+      item.complete = errors.length === 0;
+      result.fields_complete &&= errors.length === 0;
+      result.rows_scanned += 1;
+      result.bytes_scanned += scannedBytes;
+      result.items.push(item);
+      // Reserve the limit marker before admitting a row, so a refusal keeps a complete prefix.
+      if (outputBytes({ ...result, limit_reached: "output_bytes" }) > result.limits.max_output_bytes) {
+        result.items.pop();
+        result.rows_scanned -= 1;
+        result.bytes_scanned -= scannedBytes;
+        result.fields_complete = priorFieldsComplete;
+        result.limit_reached = "output_bytes";
+        return false;
+      }
+      return true;
+    },
+  };
 }
 
 type JsonlPageConfig = { startByte: number; maxRecords: number };
@@ -1798,6 +2010,7 @@ async function decodeJsonlPageCapture(
   signal: AbortSignal | undefined,
   ctx: ExtensionToolContext,
   stringField?: StringFieldConfig,
+  stringScan?: StringScanConfig,
 ): Promise<CaptureReadDetails> {
   if (project && outputBytes(project.fields) > MAX_JSONL_PAGE_PROJECTION_BYTES) {
     return formatFailure(
@@ -1809,7 +2022,14 @@ async function decodeJsonlPageCapture(
   }
   const startByte = pageConfig.startByte;
   const cursorName = stringField ? "string_field.record_start_byte" : "jsonl_page.start_byte";
-  const maxRecords = Math.min(pageConfig.maxRecords, project?.limit ?? pageConfig.maxRecords);
+  const maxRecords = Math.min(
+    pageConfig.maxRecords,
+    project?.limit ?? pageConfig.maxRecords,
+    stringScan?.max_rows ?? 200,
+  );
+  const scan = stringScan
+    ? createStringScan(stringScan, { format: "jsonl", capture_ref: original.capture_ref ?? null, stream: "stdout" })
+    : undefined;
   const scanner = createJsonlScanner(startByte, maxRecords + 1);
   let totalBytes: number | undefined;
   let bytesRead = 0;
@@ -1899,6 +2119,32 @@ async function decodeJsonlPageCapture(
         limitReached = project && project.limit < pageConfig.maxRecords ? "project_rows" : "max_records";
         stop = true;
         return;
+      }
+      if (scan) {
+        const accepted = scan.add(
+          record.row,
+          {
+            record_start_byte: record.startByte,
+            record_end_byte: record.endByte,
+            next_record_start_byte: record.nextByte,
+          },
+          record.error,
+        );
+        if (!accepted) {
+          logicalCursor = record.startByte;
+          limitReached = scan.result.limit_reached;
+          stop = true;
+          return;
+        }
+        returnedRecords += 1;
+        examinedRecords += 1;
+        processedDetailCount += 1;
+        logicalCursor = record.nextByte;
+        if (record.error) {
+          recordError(record, record.error.code, record.error.message);
+          invalidLines += 1;
+        } else validRecords += 1;
+        continue;
       }
       if (stringField) {
         const sourceRef = {
@@ -2168,12 +2414,14 @@ async function decodeJsonlPageCapture(
   const eof = totalBytes !== undefined && logicalCursor === totalBytes && fileEof;
   if (eof) logicalCursor = totalBytes!;
   const complete = startByte === 0 && eof && errors.length === 0 && gaps.length === 0;
+  if (scan) scan.result.scan_complete = complete && scan.result.limit_reached === null;
   const scanStalled = !eof && limitReached === "scan_bytes" && logicalCursor === startByte;
   const readOk =
     stringFieldError === undefined &&
     errors.length === 0 &&
     gaps.length === 0 &&
     projectionFieldsComplete &&
+    (scan === undefined || (scan.result.fields_complete && scan.result.limit_reached === null)) &&
     !scanStalled;
   const projection = project
     ? {
@@ -2201,7 +2449,14 @@ async function decodeJsonlPageCapture(
     ...original,
     status: {
       ...(isRecord(original.status) ? original.status : {}),
-      decode: readOk ? "ok" : "failed",
+      decode:
+        readOk ||
+        (scan?.result.limit_reached === "output_bytes" &&
+          scan.result.fields_complete &&
+          errors.length === 0 &&
+          gaps.length === 0)
+          ? "ok"
+          : "failed",
       producer: "unknown",
     },
     read_ok: readOk,
@@ -2213,6 +2468,7 @@ async function decodeJsonlPageCapture(
       producer_metadata: {},
       missing_metadata: [],
       ...(stringFieldPage === undefined ? {} : { string_field: stringFieldPage }),
+      ...(scan === undefined ? {} : { string_scan: scan.result }),
       jsonl: {
         byte_scan_complete: startByte === 0 && eof,
         records_complete: complete,
@@ -2243,40 +2499,55 @@ async function decodeJsonlPageCapture(
         state: "array",
         value_type: "array",
         count: complete ? examinedRecords : null,
-        shown: stringField ? returnedRecords : returnedRows.length,
-        sample_incomplete: stringField ? true : !complete,
-        sample: project || stringField ? null : returnedRows,
+        shown: stringField || scan ? returnedRecords : returnedRows.length,
+        sample_incomplete: stringField || scan ? true : !complete,
+        sample: project || stringField || scan ? null : returnedRows,
         ...(projection === undefined ? {} : { projection }),
       },
     },
     ...(!readOk
       ? {
-          stage: stringFieldError ? "field_decode" : "jsonl_page",
+          stage:
+            scan?.result.limit_reached === "output_bytes"
+              ? "output_limit"
+              : stringFieldError
+                ? "field_decode"
+                : "jsonl_page",
           decode_error:
             stringFieldError ??
-            (gaps.length > 0
+            (scan?.result.limit_reached === "output_bytes"
               ? {
-                  code: "JSONL_RECORD_GAP",
-                  message: "A JSONL page record was skipped; continue from document.jsonl_page.next_start_byte",
+                  code: "STRING_SCAN_OUTPUT_LIMIT",
+                  message: "Saved string scan output reached its byte limit; the next row was not admitted",
                 }
-              : errors.length > 0
+              : scan && (!scan.result.fields_complete || scan.result.limit_reached !== null)
                 ? {
-                    code: "INVALID_JSONL_LINES",
-                    message: "One or more JSONL page records could not be decoded; see document.jsonl_page.errors",
+                    code: "STRING_SCAN_INCOMPLETE",
+                    message: "Saved string scan has errors or limits; inspect document.string_scan",
                   }
-                : project && !projectionFieldsComplete
+                : gaps.length > 0
                   ? {
-                      code: "JSONL_FIELDS_INCOMPLETE",
-                      message:
-                        "One or more selected JSONL fields are missing or exceed the projection bounds; see document.rows.projection.fields_complete",
+                      code: "JSONL_RECORD_GAP",
+                      message: "A JSONL page record was skipped; continue from document.jsonl_page.next_start_byte",
                     }
-                  : scanStalled
+                  : errors.length > 0
                     ? {
-                        code: "JSONL_SCAN_BUDGET_EXCEEDED",
-                        message:
-                          "A JSONL record exceeds the 8-MiB page scan budget before a newline boundary; this cursor cannot advance safely",
+                        code: "INVALID_JSONL_LINES",
+                        message: "One or more JSONL page records could not be decoded; see document.jsonl_page.errors",
                       }
-                    : { code: "INVALID_JSONL_LINES", message: "The JSONL page could not be decoded completely" }),
+                    : project && !projectionFieldsComplete
+                      ? {
+                          code: "JSONL_FIELDS_INCOMPLETE",
+                          message:
+                            "One or more selected JSONL fields are missing or exceed the projection bounds; see document.rows.projection.fields_complete",
+                        }
+                      : scanStalled
+                        ? {
+                            code: "JSONL_SCAN_BUDGET_EXCEEDED",
+                            message:
+                              "A JSONL record exceeds the 8-MiB page scan budget before a newline boundary; this cursor cannot advance safely",
+                          }
+                        : { code: "INVALID_JSONL_LINES", message: "The JSONL page could not be decoded completely" }),
         }
       : {}),
   };
@@ -2455,6 +2726,7 @@ async function decodeCapture(
   gzipFieldInput: unknown,
   jsonlPageInput: unknown,
   stringFieldInput: unknown,
+  stringScanInput: unknown,
   readArtifact: ReturnType<typeof createArtifactReadTool>,
   signal: AbortSignal | undefined,
   ctx: ExtensionToolContext,
@@ -2475,6 +2747,7 @@ async function decodeCapture(
   let gzipField: ReturnType<typeof normalizeGzipField>;
   let jsonlPage: JsonlPageConfig | undefined;
   let stringField: StringFieldConfig | undefined;
+  let stringScan: StringScanConfig | undefined;
   const format = formatInput ?? "json";
   try {
     if (format !== "json" && format !== "jsonl") throw new Error('format must be "json" or "jsonl"');
@@ -2484,6 +2757,11 @@ async function decodeCapture(
     gzipField = normalizeGzipField(gzipFieldInput);
     jsonlPage = normalizeJsonlPage(jsonlPageInput);
     stringField = normalizeStringField(stringFieldInput);
+    stringScan = normalizeStringScan(stringScanInput);
+    if (stringScan && (projection || reducer || gzipField || stringField || selection.identityPointers))
+      throw new Error(
+        "string_scan cannot be combined with project, reduce, gzip_field, string_field, or identity_pointers",
+      );
     if (projection && selection.identityPointers) throw new Error("Use project or identity_pointers, not both");
     if (format === "jsonl" && selectionInput !== undefined)
       throw new Error("selection is not used with format=jsonl; use project or reduce pointers on each JSONL record");
@@ -2504,6 +2782,9 @@ async function decodeCapture(
   } catch (error) {
     return formatFailure(original, "selection", "INVALID_SELECTION", String(error));
   }
+  if (stringScan && signal?.aborted) {
+    return formatFailure(original, "field_decode", "ABORTED", "Saved string scan was cancelled");
+  }
   if (outputBytes(original) > MAX_CONTEXT_BYTES) {
     return formatFailure(
       original,
@@ -2520,6 +2801,20 @@ async function decodeCapture(
       "The saved envelope has no granted stdout artifact ID",
     );
   }
+  if (format === "jsonl" && stringScan)
+    return decodeJsonlPageCapture(
+      original,
+      saved,
+      artifact,
+      stdoutTextIsSafe,
+      undefined,
+      jsonlPage ?? { startByte: 0, maxRecords: stringScan.max_rows ?? 200 },
+      readArtifact,
+      signal,
+      ctx,
+      undefined,
+      stringScan,
+    );
   if (format === "jsonl")
     return decodeJsonlCapture(
       original,
@@ -2709,6 +3004,26 @@ async function decodeCapture(
         ? "array"
         : typeof selectedRows.value;
   const rows = rowsAreArray ? (selectedRows.value as unknown[]) : [];
+  let scannedStrings: ReturnType<typeof createStringScan>["result"] | undefined;
+  if (stringScan) {
+    const scan = createStringScan(stringScan, {
+      format: "json",
+      capture_ref: original.capture_ref ?? null,
+      rows_pointer: selection.rowsPointer,
+    });
+    for (let rowIndex = 0; rowIndex < rows.length; rowIndex += 1) {
+      if (signal?.aborted)
+        return formatFailure(original, "field_decode", "ABORTED", "Saved string scan was cancelled", {
+          capture: capture(true),
+          provenance: provenance ?? null,
+        });
+      if (!scan.add(rows[rowIndex], { row_index: rowIndex })) break;
+    }
+    scan.result.scan_complete =
+      rowsAreArray && scan.result.rows_scanned === rows.length && scan.result.limit_reached === null;
+    if (!rowsAreArray) scan.result.limit_reached = "rows_not_array";
+    scannedStrings = scan.result;
+  }
   let stringFieldPage: Record<string, unknown> | undefined;
   if (stringField) {
     const rowIndex = stringField.rowIndex ?? 0;
@@ -2812,7 +3127,7 @@ async function decodeCapture(
       items,
     };
   } else if (projection) projectedRows = makeProjection(rows, projection, rowsAreArray);
-  else if (stringField === undefined) {
+  else if (stringField === undefined && stringScan === undefined) {
     for (const row of rows) {
       if (rowSamples.length >= MAX_SAMPLE_ROWS) break;
       const encoded = JSON.stringify(row);
@@ -2856,7 +3171,22 @@ async function decodeCapture(
       decode: "ok",
       producer: own(producerMetadata, "status") ? producerMetadata.status : "unknown",
     },
-    read_ok: true,
+    read_ok: scannedStrings === undefined || (scannedStrings.scan_complete && scannedStrings.fields_complete),
+    ...(scannedStrings && (!scannedStrings.scan_complete || !scannedStrings.fields_complete)
+      ? {
+          stage: scannedStrings.limit_reached === "output_bytes" ? "output_limit" : "field_decode",
+          decode_error:
+            scannedStrings.limit_reached === "output_bytes"
+              ? {
+                  code: "STRING_SCAN_OUTPUT_LIMIT",
+                  message: "Saved string scan output reached its byte limit; the next row was not admitted",
+                }
+              : {
+                  code: "STRING_SCAN_INCOMPLETE",
+                  message: "Saved string scan has errors or limits; inspect document.string_scan",
+                },
+        }
+      : {}),
     capture: capture(true),
     provenance: provenance ?? null,
     document: {
@@ -2867,27 +3197,36 @@ async function decodeCapture(
       },
       producer_metadata: producerMetadata,
       missing_metadata: missingMetadata,
+      ...(scannedStrings === undefined ? {} : { string_scan: scannedStrings }),
       ...(decodedGzipField === undefined ? {} : { gzip_field: decodedGzipField }),
       ...(stringFieldPage === undefined ? {} : { string_field: stringFieldPage }),
       rows: {
         state: !selectedRows.found ? "missing" : rowsAreArray ? "array" : "wrong_type",
         value_type: rowsType,
         count: rowCount,
-        shown: stringField
-          ? 1
-          : identityProjection
-            ? identityProjection.shown_count
-            : projectedRows
-              ? projectedRows.shown_count
-              : rowSamples.length,
-        sample_incomplete: stringField
-          ? true
-          : selection.identityPointers || projection
+        shown: scannedStrings
+          ? scannedStrings.items.length
+          : stringField
+            ? 1
+            : identityProjection
+              ? identityProjection.shown_count
+              : projectedRows
+                ? projectedRows.shown_count
+                : rowSamples.length,
+        sample_incomplete:
+          stringField || stringScan
+            ? true
+            : selection.identityPointers || projection
+              ? null
+              : rowsAreArray
+                ? rowSamples.length < rows.length
+                : null,
+        sample:
+          stringScan || stringField || selection.identityPointers || projection
             ? null
             : rowsAreArray
-              ? rowSamples.length < rows.length
+              ? rowSamples
               : null,
-        sample: stringField || selection.identityPointers || projection ? null : rowsAreArray ? rowSamples : null,
         ...(identityProjection === undefined ? {} : { identity_projection: identityProjection }),
         ...(projectedRows === undefined ? {} : { projection: projectedRows }),
         ...(reducedRows === undefined ? {} : { reduction: reducedRows }),
@@ -2962,6 +3301,7 @@ export function createCaptureReadTool(
           params.gzip_field,
           params.jsonl_page,
           params.string_field,
+          params.string_scan,
           artifactRead,
           signal,
           ctx,
