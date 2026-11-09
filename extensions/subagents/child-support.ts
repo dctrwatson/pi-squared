@@ -1,5 +1,10 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { SUBAGENT_REPORT_TOOL_NAME, SubagentReportSchema, validateSubagentReport } from "./report.ts";
+import {
+  SUBAGENT_REPORT_TOOL_NAME,
+  SubagentReportSchema,
+  subagentReportReference,
+  validateSubagentReport,
+} from "./report.ts";
 
 /** Load this extension explicitly in each child. Do not load it in the parent. */
 export default function childSupport(pi: ExtensionAPI): void {
@@ -16,7 +21,12 @@ export default function childSupport(pi: ExtensionAPI): void {
       signal?.throwIfAborted();
       const report = validateSubagentReport(params);
       return {
-        content: [{ type: "text", text: "Final report recorded." }],
+        content: [
+          {
+            type: "text",
+            text: `Final report recorded. sha256=${subagentReportReference(report).sha256}; outcome=${report.outcome}; structure checked, claims unverified.`,
+          },
+        ],
         details: report,
         // Pi emits the result before it stops. Sibling tools can require another turn.
         terminate: true,

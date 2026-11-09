@@ -16,7 +16,7 @@ const report = (summary = "Checked the requested scope") => ({
 });
 const flush = () => new Promise((resolve) => setImmediate(resolve));
 
-async function environment(t, { holdStartup = false, holdDispatch = false, holdStop = false, queuedFollowUp = false, history = [] } = {}) {
+async function environment(t, { holdStartup = false, holdDispatch = false, holdStop = false, holdCompletion = false, queuedFollowUp = false, history = [] } = {}) {
   const root = await mkdtemp(join(tmpdir(), "pi-subagent-runs-"));
   const sessionFile = join(root, "child.jsonl");
   await writeFile(sessionFile, "{}\n");
@@ -28,6 +28,8 @@ async function environment(t, { holdStartup = false, holdDispatch = false, holdS
   const startup = deferred();
   const acceptance = deferred();
   const stopping = deferred();
+  const completion = deferred();
+  if (!holdCompletion) completion.resolve();
   if (!holdStop) stopping.resolve();
   if (!holdStartup) startup.resolve();
   if (!holdDispatch) acceptance.resolve();
@@ -71,6 +73,7 @@ async function environment(t, { holdStartup = false, holdDispatch = false, holdS
         options.onEvent({ type: "message_started", run, message: { role: "user", text } });
         const control = {
           run, call,
+          emit(event) { options.onEvent({ ...event, run }); },
           continueWith(text) {
             options.onEvent({ type: "message_completed", run, message: { role: "assistant", text: "Intermediate response", thinking: "", stopReason: "stop" } });
             options.onEvent({ type: "run_ended", run, willRetry: false });
@@ -105,7 +108,7 @@ async function environment(t, { holdStartup = false, holdDispatch = false, holdS
         connection: { id: `connection-${calls.length}`, runtime: "pi" }, thinkingLevel: "off",
         isStreaming: false, isCompacting: false, sessionFile,
       }; },
-      async getRunCompletion(run) { return completions.get(run.id); },
+      async getRunCompletion(run) { await completion.promise; return completions.get(run.id); },
       async getHistory() { return history; }, async getSessionStats() { return {}; }, async getAvailableModels() { return []; },
       async setModel() { throw new Error("Unsupported"); }, async cycleModel() { return null; },
       async setThinkingLevel() {}, async cycleThinkingLevel() { return null; }, respondToExtensionUI() {},
@@ -148,7 +151,7 @@ async function environment(t, { holdStartup = false, holdDispatch = false, holdS
     await registry.shutdown();
     await rm(root, { recursive: true, force: true });
   });
-  return { root, entries, calls, registry, context, child, factory, api, startup, acceptance, stopping, nextPrompt, openPanel,
+  return { root, entries, calls, registry, context, child, factory, api, startup, acceptance, stopping, completion, nextPrompt, openPanel,
     failPersistence() { rejectPersistence = true; }, allowPersistence() { rejectPersistence = false; } };
 }
 
@@ -170,6 +173,137 @@ test("run IDs and immutable references exist before backend construction", async
   assert.equal(JSON.parse(await readFile(reference.path, "utf8")).run.state, "starting");
   assert.equal(env.registry.runFor(run.id).result.report.summary, "Task result");
   assert.deepEqual(env.registry.runFor(run.id), result.runs[0]);
+});
+
+test("inspection is read-only before startup and reports unavailable dormant activity", async (t) => {
+  const env = await environment(t);
+  const before = structuredClone(env.entries);
+  const dormant = env.registry.inspect(env.child.id);
+  assert.equal(dormant.state, "dormant");
+  assert.equal(dormant.activity, undefined);
+  assert.match(dormant.unavailableReason, /not retained/);
+  assert.deepEqual(env.entries, before);
+  assert.equal(env.calls.length, 0);
+  const run = env.registry.startPrompt(env.context(), env.child.id, "Current request");
+  const dispatched = structuredClone(env.entries);
+  const starting = env.registry.inspect(run.id);
+  assert.equal(starting.runId, run.id);
+  assert.equal(starting.state, "starting");
+  assert.equal(starting.activity.phase, "starting");
+  assert.deepEqual(env.entries, dispatched);
+  assert.equal(env.calls.length, 0);
+  await env.registry.cancel(run.id);
+});
+
+test("inspection preserves parallel activity, tool details, and actual steering delivery without prompt leakage", async (t) => {
+  const env = await environment(t, { history: [{ role: "assistant", text: "INHERITED_SECRET", thinking: "PRIVATE_HISTORY" }] });
+  const run = env.registry.startPrompt(env.context(), env.child.id, "PRIVATE_REQUEST");
+  const prompt = await env.nextPrompt();
+  await flush();
+  prompt.emit({ type: "tool_started", toolCallId: "read-call", name: "read", args: '{"path":"auth.ts"}' });
+  prompt.emit({ type: "tool_started", toolCallId: "test-call", name: "bash", args: '{"command":"npm run test:quick"}' });
+  prompt.emit({ type: "tool_updated", toolCallId: "test-call", output: "Tests are running" });
+  prompt.emit({ type: "message_completed", message: { role: "assistant", text: "Checking expiry validation", thinking: "PRIVATE_THINKING" } });
+  const message = await env.registry.send(run.id, "PRIVATE_STEERING");
+  await flush();
+  const before = structuredClone(env.entries);
+  const inspection = env.registry.inspect(run.id);
+  assert.equal(inspection.runId, run.id);
+  assert.equal(inspection.activity.activeTools.length, 2);
+  assert.deepEqual(inspection.messages, [{ id: message.id, status: "queued" }]);
+  assert.doesNotMatch(JSON.stringify(inspection), /PRIVATE_|INHERITED_SECRET/);
+  const details = env.registry.inspect(run.id, { toolCallId: "test-call" });
+  assert.match(JSON.stringify(details.activity.tool), /npm run test:quick/);
+  assert.match(JSON.stringify(details.activity.tool), /Tests are running/);
+  assert.deepEqual(env.entries, before);
+  assert.equal(env.calls.length, 1);
+  assert.deepEqual(env.calls[0].steered, ["PRIVATE_STEERING"]);
+  prompt.deliver(message.text);
+  assert.equal(env.registry.inspect(run.id).messages[0].status, "delivered");
+  prompt.emit({ type: "tool_completed", toolCallId: "read-call", output: "File contents", isError: false });
+  assert.equal(env.registry.inspect(run.id).activity.activeTools.length, 1);
+  prompt.settle();
+  await env.registry.wait([run.id]);
+  const settled = env.registry.inspect(run.id).activity;
+  assert.equal(settled.activeTools.length, 0);
+  await flush();
+  assert.equal(env.registry.inspect(run.id).activity.elapsedMs, settled.elapsedMs);
+});
+
+test("inspection isolates newer runs and old-run steering cannot reach new work", async (t) => {
+  const env = await environment(t);
+  const first = env.registry.startPrompt(env.context(), env.child.id, "First request");
+  const firstPrompt = await env.nextPrompt();
+  firstPrompt.emit({ type: "tool_started", toolCallId: "old-call", name: "read", args: "OLD_TARGET" });
+  firstPrompt.settle();
+  await env.registry.wait([first.id]);
+  assert.ok(env.registry.inspect(first.id).activity);
+  const second = env.registry.startPrompt(env.context(), env.child.id, "Second request");
+  const secondPrompt = await env.nextPrompt();
+  firstPrompt.emit({ type: "tool_started", toolCallId: "late-call", name: "read", args: "STALE_TARGET" });
+  assert.equal(env.registry.inspect(first.id).activity, undefined);
+  assert.equal(env.registry.inspect(env.child.name).runId, second.id);
+  assert.doesNotMatch(JSON.stringify(env.registry.inspect(second.id)), /OLD_TARGET|STALE_TARGET/);
+  await assert.rejects(env.registry.send(first.id, "Do not send"), /no active run/);
+  assert.deepEqual(env.calls.at(-1).steered, []);
+  await env.registry.cancel(second.id);
+  assert.equal(env.registry.inspect(second.id).state, "cancelled");
+  assert.equal(env.registry.inspect(second.id).activity.activeTools.length, 0);
+  secondPrompt.settle("Late completion");
+  await flush();
+  assert.equal(env.registry.inspect(second.id).state, "cancelled");
+});
+
+test("inspection binds activity to the backend run that owns the registry request", async (t) => {
+  const env = await environment(t, { holdCompletion: true });
+  const run = env.registry.startPrompt(env.context(), env.child.id, "Inspect");
+  const prompt = await env.nextPrompt();
+  prompt.emit({ type: "tool_started", toolCallId: "owned", name: "read", args: "OWNED_TARGET" });
+  prompt.settle();
+  const foreign = { id: "another-backend-run", runtime: "pi" };
+  const emit = (event) => env.calls[0].options.onEvent(event);
+  emit({ type: "run_started", run: foreign });
+  emit({ type: "tool_started", run: foreign, toolCallId: "foreign", name: "read", args: "FOREIGN_TARGET" });
+  emit({ type: "extension_error", error: "FOREIGN_ERROR" });
+  const inspection = env.registry.inspect(run.id);
+  assert.match(JSON.stringify(inspection), /OWNED_TARGET/);
+  assert.doesNotMatch(JSON.stringify(inspection), /FOREIGN_TARGET|FOREIGN_ERROR/);
+  env.completion.resolve();
+  await env.registry.wait([run.id]);
+});
+
+test("a temporary persistence failure does not freeze activity while the operation continues", async (t) => {
+  const env = await environment(t);
+  const run = env.registry.startPrompt(env.context(), env.child.id, "Inspect");
+  env.failPersistence();
+  const prompt = await env.nextPrompt();
+  await flush();
+  assert.equal(env.registry.runFor(run.id).state, "failed");
+  prompt.emit({ type: "tool_started", toolCallId: "still-running", name: "read", args: "Current file" });
+  assert.equal(env.registry.inspect(run.id).activity.activeTools.length, 1);
+  env.allowPersistence();
+  prompt.settle();
+  await flush();
+  assert.equal((await env.registry.wait([run.id])).runs[0].state, "completed");
+  assert.equal(env.registry.inspect(run.id).activity.activeTools.length, 0);
+});
+
+test("restore discards inspection activity without starting work or accepting stale events", async (t) => {
+  const env = await environment(t);
+  const run = env.registry.startPrompt(env.context(), env.child.id, "Inspect");
+  const prompt = await env.nextPrompt();
+  prompt.emit({ type: "tool_started", toolCallId: "running", name: "bash", args: "command" });
+  assert.equal(env.registry.inspect(run.id).activity.activeTools.length, 1);
+  env.registry.restore(env.context(structuredClone(env.entries)));
+  const before = structuredClone(env.entries);
+  const inspection = env.registry.inspect(run.id);
+  assert.equal(inspection.state, "interrupted");
+  assert.equal(inspection.activity, undefined);
+  assert.match(inspection.unavailableReason, /not retained/);
+  prompt.emit({ type: "tool_completed", toolCallId: "running", output: "Late output", isError: false });
+  assert.equal(env.registry.inspect(run.id).activity, undefined);
+  assert.deepEqual(env.entries, before);
+  assert.equal(env.calls.length, 1);
 });
 
 test("one child rejects concurrent runs and four starting runs reserve all slots", async (t) => {

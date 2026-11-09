@@ -9,7 +9,7 @@ import { join } from "node:path";
 import { SubagentPanel, renderSubagentPanelControls, runSubagentDialog } from "../../extensions/subagents/ui.ts";
 import { getSubagentPanelWidths } from "../../extensions/subagents/index.ts";
 import subagents, {
-  BUNDLED_PERSONA_DIRECTORY, PersistentSubagentRegistry, boundedSubagentResponse,
+  BUNDLED_PERSONA_DIRECTORY, MAX_SUBAGENT_INSPECTION_BYTES, PersistentSubagentRegistry, boundedSubagentResponse,
   buildSubagentProcessArgs, formatPersonaForModel, formatSubagentRequest,
   loadSubagentPersonas, loadSubagentPersonasFromDirectories,
   parseSubagentCommandArgs, parseSubagentsCommandArgs, resolveSelectedSubagentSkills,
@@ -64,7 +64,7 @@ Inspect only the assigned scope.
 test("one Pi lifecycle tool exposes ordered actions without runtime or result alias", async (t) => {
   const h = await harness(t);
   assert.deepEqual([...h.tools.keys()], ["subagent"]);
-  assert.deepEqual(h.tool.parameters.properties.action.enum, ["create", "list", "prompt", "wait", "send", "cancel", "status", "stop"]);
+  assert.deepEqual(h.tool.parameters.properties.action.enum, ["create", "list", "prompt", "wait", "send", "cancel", "status", "inspect", "stop", "report"]);
   for (const field of ["runtime", "model", "thinking", "profile"]) assert.equal(Object.hasOwn(h.tool.parameters.properties, field), false);
   assert.equal(h.tool.parameters.properties.target_contract.additionalProperties, false);
   assert.match(h.tool.parameters.properties.wait_for_result.description, /default false/);
@@ -72,9 +72,43 @@ test("one Pi lifecycle tool exposes ordered actions without runtime or result al
   assert.deepEqual(h.tool.parameters.properties.wait_for.enum, ["any", "all"]);
   assert.deepEqual([...h.events.keys()], ["tool_result", "before_agent_start", "session_start", "session_tree", "session_shutdown"]);
   const definition = JSON.stringify({ parameters: h.tool.parameters, description: h.tool.description, promptGuidelines: h.tool.promptGuidelines });
-  assert.doesNotMatch(definition, /Cursor|cursor|budget|worktree/);
-  assert.ok(Buffer.byteLength(definition) <= 4_000);
+  assert.doesNotMatch(definition, /Cursor|budget|worktree/);
+  assert.equal(h.tool.parameters.properties.after.maxLength, 256);
+  assert.equal(h.tool.parameters.properties.tool_call_id.maxLength, 256);
+  assert.ok(Buffer.byteLength(definition) <= 4_500);
   for (const name of Object.keys(await import("../../extensions/subagents/index.ts"))) assert.doesNotMatch(name, /Cursor|CURSOR|SubagentRuntime/);
+});
+
+test("tool descriptions show loaded persona context requirements before dispatch", async (t) => {
+  const h = await harness(t);
+  assert.match(h.tool.description, /scout first-prompt context: Provide the objective and scope\./);
+  assert.doesNotMatch(h.tool.description, /Inspect only the assigned scope/);
+  const context = h.tool.parameters.properties.context.description;
+  assert.match(context, /First fresh prompt.*after dormant create/);
+  assert.match(context, /required persona context here, not in prompt/);
+  assert.match(context, /Fork satisfies it; later context optional/);
+  assert.match(h.tool.promptGuidelines.join("\n"), /context field, not only in prompt; omit both for dormant create/);
+
+  const bundled = await harness(t, { personaDirectory: BUNDLED_PERSONA_DIRECTORY });
+  for (const persona of loadSubagentPersonas(BUNDLED_PERSONA_DIRECTORY).personas) {
+    assert.ok(bundled.tool.description.includes(`${persona.name} first-prompt context: ${persona.contextRequirements}`));
+  }
+
+  const directory = join(h.root, "optional-context");
+  await mkdir(directory);
+  await writeFile(join(directory, "explorer.md"), "---\nname: explorer\ndescription: Inspect evidence\n---\nInspect only.\n");
+  const optional = await harness(t, { personaDirectory: directory });
+  assert.doesNotMatch(optional.tool.description, /first-prompt context:|Provide the objective/);
+});
+
+test("parent guidance keeps read-only analysis in the primary agent", async (t) => {
+  const h = await harness(t);
+  const guidance = h.tool.promptGuidelines.join("\n");
+  assert.match(guidance, /Select by the delegated output/);
+  assert.match(guidance, /assign explorer bounded evidence collection/);
+  assert.match(guidance, /keep comparisons, diagnosis, and recommendations in the primary agent/);
+  assert.match(guidance, /Do not use worker for investigation alone/);
+  assert.match(guidance, /reviewer is for independent defect review/);
 });
 
 test("validation is action-specific and rejects removed or misplaced fields", async (t) => {
@@ -90,6 +124,12 @@ test("validation is action-specific and rejects removed or misplaced fields", as
     [{ action: "wait", run_ids: ["run"], wait_for: "first" }, /wait_for must be/],
     [{ action: "wait", run_ids: ["run"], timeout_ms: -1 }, /timeout_ms is not valid/],
     [{ action: "list", limit: 0 }, /limit is not valid/],
+    [{ action: "status", id: "child", after: "cursor" }, /after is not valid for status/],
+    [{ action: "inspect", id: "child", after: 1 }, /after must be a string/],
+    [{ action: "inspect", id: "child", tool_call_id: " " }, /tool_call_id must not be empty/],
+    [{ action: "inspect", id: "child", after: "a", tool_call_id: "t" }, /cannot be used together/],
+    [{ action: "inspect", id: "child", after: "x".repeat(257) }, /after exceeds/],
+    [{ action: "inspect", id: "child", limit: 51 }, /limit is not valid/],
     [{ action: "create" }, /persona is required/],
     [{ action: "create", persona: "missing" }, /Unknown subagent persona.*scout/],
     [{ action: "create", persona: "scout", context: "only context" }, /context requires an accompanying prompt/],
@@ -122,8 +162,65 @@ test("dormant create needs no context and returns visible child identity", async
   assert.ok(listed.content[0].text.includes(created.details.subagent.id));
   const status = await h.call({ action: "status", id: "evidence" });
   assert.equal(status.details.subagent.status, "dormant");
+  const inspection = await h.call({ action: "inspect", id: "evidence" });
+  assert.equal(inspection.details.ok, true);
+  assert.match(inspection.content[0].text, /not retained/);
+  assert.equal(inspection.details.inspection.activity, undefined);
   const stopped = await h.call({ action: "stop", id: "evidence" });
   assert.match(stopped.content[0].text, /Stopped evidence; child_id=/);
+});
+
+test("parent inspection is bounded, supports run-specific steering, and does not deliver final reports", async (t) => {
+  let backend;
+  let ready;
+  const prompted = new Promise((resolve) => { ready = resolve; });
+  const h = await harness(t, { backendFactory(options) {
+    const run = { id: "backend-run", runtime: "pi" };
+    backend = { options, run, steered: [] };
+    return {
+      runtime: "pi", displayName: "Test Pi",
+      capabilities: { extensionUi: false, steering: true, queuedFollowUp: false, settledFollowUp: false,
+        modelControls: false, thinkingControls: false, sessionHistory: false, sessionFile: false,
+        usage: false, toolOutput: true },
+      async start() {}, async stop() {}, getDiagnostics() { return ""; },
+      async prompt() { options.onEvent({ type: "run_started", run }); ready(); return { run }; },
+      async steer(text) { backend.steered.push(text); }, async abort() {},
+      async getState() { return { connection: { id: "test", runtime: "pi" }, thinkingLevel: "off", isStreaming: false, isCompacting: false }; },
+      async getRunCompletion() { return { text: "Done", responseProduced: true, stopReason: "stop", report: { outcome: "completed", summary: "Done" } }; },
+    };
+  } });
+  const created = await h.call({ action: "create", persona: "scout", context: "Assigned evidence only", prompt: "Inspect" });
+  const runId = created.details.run_id;
+  await prompted;
+  await new Promise(setImmediate);
+  const emit = (event) => backend.options.onEvent({ ...event, run: backend.run });
+  emit({ type: "tool_started", toolCallId: "tool-1", name: "bash", args: JSON.stringify({ command: "npm test", extra: "界".repeat(20_000) }) });
+  emit({ type: "tool_updated", toolCallId: "tool-1", output: "界".repeat(20_000) });
+  const inspected = await h.call({ action: "inspect", id: runId });
+  assert.equal(inspected.details.ok, true);
+  const visible = JSON.parse(inspected.content[0].text);
+  assert.equal(visible.runId, runId);
+  assert.equal(visible.activity.activeTools.length, 1);
+  assert.ok(visible.activity.nextCursor);
+  const page = await h.call({ action: "inspect", id: runId, after: visible.activity.nextCursor, limit: 1 });
+  assert.equal(page.details.ok, true);
+  const detail = await h.call({ action: "inspect", id: runId, tool_call_id: "tool-1" });
+  assert.equal(detail.details.ok, true);
+  assert.ok(JSON.parse(detail.content[0].text).activity.tool);
+  for (const result of [inspected, page, detail]) assert.ok(Buffer.byteLength(result.content[0].text) <= MAX_SUBAGENT_INSPECTION_BYTES);
+  const sent = await h.call({ action: "send", id: runId, prompt: "Use the focused check" });
+  assert.equal(sent.details.ok, true, sent.content[0].text);
+  assert.match(sent.content[0].text, /child_id=sa_/);
+  assert.deepEqual(backend.steered, ["Use the focused check"]);
+  emit({ type: "message_started", message: { role: "user", text: "Use the focused check" } });
+  assert.equal((await h.call({ action: "inspect", id: runId })).details.inspection.messages[0].status, "delivered");
+  emit({ type: "run_settled" });
+  await new Promise(setImmediate);
+  const final = await h.call({ action: "inspect", id: runId });
+  assert.equal(final.details.inspection.state, "completed");
+  const followup = await h.call({ action: "prompt", id: created.details.child_id, prompt: "Continue" });
+  assert.equal(followup.details.error.code, "INVALID_INPUT");
+  assert.match(followup.content[0].text, /Read the previous report/);
 });
 
 test("list pages return complete compact entries and bounded host persona metadata", async (t) => {

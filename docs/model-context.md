@@ -67,6 +67,7 @@ with actual registered tool metadata. It checks active-tool selection, shared-ru
 deduplication, body exclusion, and a generous fixture size budget. This budget is
 in characters, not provider tokens.
 
-Subagent tests check bounded reports, run recovery, message delivery, and cancellation.
+Subagent tests check bounded reports and on-demand activity, run recovery, message delivery, and cancellation.
+Activity inspection excludes thinking and inherited history. It adds no automatic alerts or model calls.
 These tests check contracts; live model quality and provider cache savings require
 separate evaluation.

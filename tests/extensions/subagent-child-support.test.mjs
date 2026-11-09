@@ -51,7 +51,8 @@ test("child support activates only its own tool and returns validated details be
   const result = await tool.execute("report-1", validReport());
   assert.deepEqual(result.details, validReport());
   assert.equal(result.terminate, true);
-  assert.deepEqual(result.content, [{ type: "text", text: "Final report recorded." }]);
+  assert.match(result.content[0].text, /^Final report recorded\. sha256=[a-f0-9]{64}; outcome=completed; structure checked, claims unverified\.$/);
+  assert.doesNotMatch(result.content[0].text, /exact|example.ts/);
   await assert.rejects(tool.execute("bad", { ...validReport(), outcome: "invalid" }), /Invalid/);
   const abort = new AbortController();
   abort.abort(new Error("cancelled"));

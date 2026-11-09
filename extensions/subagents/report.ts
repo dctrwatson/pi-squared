@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { type Static, Type } from "typebox";
 import { Check } from "typebox/value";
 
@@ -31,4 +32,10 @@ export function isSubagentReport(value: unknown): value is SubagentReport {
 export function validateSubagentReport(value: unknown): SubagentReport {
   if (!isSubagentReport(value)) throw new Error("Invalid or oversized subagent report");
   return value;
+}
+
+/** Hash the exact UTF-8 JSON bytes served by report retrieval. */
+export function subagentReportReference(report: SubagentReport) {
+  const bytes = Buffer.from(JSON.stringify(report), "utf8");
+  return { sha256: createHash("sha256").update(bytes).digest("hex"), bytes: bytes.length };
 }

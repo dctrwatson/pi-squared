@@ -1,11 +1,13 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { type ExtensionAPI, type ExtensionContext, getAgentDir } from "@earendil-works/pi-coding-agent";
+import { SubagentActivity, type SubagentActivityQuery, type SubagentActivitySnapshot } from "./activity.ts";
 import type {
   SubagentBackendFactory,
   SubagentProcessEnvironment,
   SubagentProcessInvocation,
+  SubagentRun,
   SubagentRuntime,
 } from "./backend.ts";
 import { capAuthoritativeCompletionText, MAX_AUTHORITATIVE_COMPLETION_BYTES } from "./backend.ts";
@@ -35,7 +37,7 @@ import {
   type SubagentScopedModel,
   type SubagentThinkingLevel,
 } from "./personas.ts";
-import { isSubagentReport, type SubagentReport } from "./report.ts";
+import { isSubagentReport, type SubagentReport, subagentReportReference } from "./report.ts";
 import { runSubagentDialog } from "./ui.ts";
 
 const REGISTRY_ENTRY_TYPE = "persistent-subagents";
@@ -253,6 +255,8 @@ export interface SubagentRunRecord {
   createdAt: number;
   updatedAt: number;
   result?: SubagentRunResult;
+  metadata?: SubagentRuntimeMetadata;
+  completionIssue?: "missing-report";
   error?: string;
   messages?: SubagentRunMessage[];
   resultRef?: { kind: "subagent-run"; path: string };
@@ -263,8 +267,21 @@ export interface SubagentWaitResult {
   timedOut: boolean;
 }
 
+export interface SubagentInspection {
+  childId: string;
+  name: string;
+  purpose: string;
+  runId?: string;
+  state: SubagentRunState | PersistentSubagentStatus;
+  activity?: SubagentActivitySnapshot;
+  unavailableReason?: string;
+  messages: { id: string; status: SubagentRunMessage["status"] }[];
+  omittedMessages: number;
+}
+
 interface RunSnapshotReference {
   version: 1;
+  sha256?: string;
   id: string;
   childId: string;
   path: string;
@@ -310,6 +327,8 @@ interface RuntimePersistentSubagent {
   observedSettlementRevision?: number;
   runSlotHeld?: boolean;
   operation?: RunOperation;
+  /** Keep activity only for the latest run. It is not part of durable state. */
+  activity?: { runId: string; backendRun?: SubagentRun; collector: SubagentActivity };
 }
 
 function terminalRun(run: SubagentRunRecord): boolean {
@@ -330,7 +349,15 @@ function parseRunReference(value: unknown): RunSnapshotReference | undefined {
     typeof value.path !== "string"
   )
     return undefined;
-  return { version: 1, id: value.id, childId: value.childId, path: value.path };
+  if (value.sha256 !== undefined && (typeof value.sha256 !== "string" || !/^[a-f0-9]{64}$/.test(value.sha256)))
+    return undefined;
+  return {
+    version: 1,
+    id: value.id,
+    childId: value.childId,
+    path: value.path,
+    ...(typeof value.sha256 === "string" ? { sha256: value.sha256 } : {}),
+  };
 }
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -953,6 +980,7 @@ export class PersistentSubagentRegistry {
       record.stored.lastActiveAt = previousLastActiveAt;
       throw error;
     }
+    record.activity = { runId: run.id, collector: new SubagentActivity(run.id, now) };
     const epoch = this.epoch;
     // The caller must receive the run ID before controller construction or dispatch.
     operation.task = new Promise<void>((resolve) => setImmediate(resolve)).then(() =>
@@ -971,6 +999,51 @@ export class PersistentSubagentRegistry {
   runsFor(target: string): SubagentRunRecord[] {
     const childId = this.runs.get(target)?.childId ?? this.resolve(target).stored.id;
     return [...this.runs.values()].filter((run) => run.childId === childId).map(copyRun);
+  }
+
+  /** Current-branch runs in creation order. Reads do not consume results. */
+  listRuns(target?: string, outcome?: SubagentRunState): SubagentRunRecord[] {
+    let selected = [...this.runs.values()];
+    if (target) {
+      const run = this.runs.get(target);
+      const childId = run
+        ? undefined
+        : selected.some((item) => item.childId === target)
+          ? target
+          : this.resolve(target).stored.id;
+      selected = run ? [run] : selected.filter((item) => item.childId === childId);
+    }
+    return selected.filter((run) => !outcome || run.state === outcome).map(copyRun);
+  }
+
+  /** Read only a known snapshot; report references do not authorize artifact reads. */
+  readReport(target: string, offset = 0, limit = 4_096, sha256?: string) {
+    if (!Number.isSafeInteger(offset) || offset < 0 || !Number.isSafeInteger(limit) || limit < 1 || limit > 8_192)
+      throw new Error("Report offset or byte limit is invalid");
+    const id = this.runs.has(target) ? target : this.resolve(target).stored.lastRunId;
+    const reference = id ? this.runReferences.get(id) : undefined;
+    if (!reference) throw new Error("No saved report reference is available");
+    const run = this.readRunSnapshot(reference);
+    const report = run.result?.report;
+    if (!report) throw new Error(run.error ?? "No valid completion report is available for this run");
+    const reportReference = subagentReportReference(report);
+    if (sha256 !== undefined && sha256 !== reportReference.sha256) throw new Error("Report digest mismatch");
+    const bytes = Buffer.from(JSON.stringify(report), "utf8");
+    if (offset > bytes.length) throw new Error("Report offset exceeds saved bytes");
+    // Base64 permits byte-exact pages across UTF-8 code points and JSON escapes.
+    const end = Math.min(offset + limit, bytes.length);
+    return {
+      runId: run.id,
+      childId: run.childId,
+      state: run.state,
+      outcome: report.outcome,
+      verification: "structure checked, claims unverified",
+      ...reportReference,
+      offset,
+      nextOffset: end < bytes.length ? end : null,
+      encoding: "base64",
+      data: bytes.subarray(offset, end).toString("base64"),
+    };
   }
 
   wait(
@@ -1200,7 +1273,11 @@ export class PersistentSubagentRegistry {
         outcome = "interrupted";
         result = { ...result, report: undefined };
         failure = "Subagent run interrupted";
-      } else if (!result.report) failure = "The subagent did not return a valid completion report";
+      } else if (!result.report) {
+        run.completionIssue = "missing-report";
+        failure =
+          "The subagent stopped without a valid completion report. Retained session and usage are available; this is not proof of a report-schema defect. For recovery, explicitly prompt the retained child to report from saved evidence only, with zero new live allocation enforced by the host. Do not replay the task.";
+      }
       if (record.stored.activeBlocker && result.report?.outcome === "completed" && outcome !== "interrupted")
         outcome = "blocked";
       if (outcome === "blocked" && record.stored.lifetime === "one-shot") record.stored.lifetime = "task";
@@ -1236,6 +1313,7 @@ export class PersistentSubagentRegistry {
         }
         if (current()) {
           run.state = outcome;
+          run.metadata = this.runtimeMetadata(record);
           run.result = result;
           run.error = failure;
           record.operation = undefined;
@@ -1328,9 +1406,16 @@ export class PersistentSubagentRegistry {
     const target = path.join(directory, `${run.id}-${randomUUID()}.json`);
     const snapshot = { ...run };
     delete snapshot.resultRef;
-    fs.writeFileSync(target, `${JSON.stringify({ version: 1, run: snapshot })}\n`, { mode: 0o600, flag: "wx" });
+    const bytes = `${JSON.stringify({ version: 1, run: snapshot })}\n`;
+    fs.writeFileSync(target, bytes, { mode: 0o600, flag: "wx" });
     run.resultRef = { kind: "subagent-run", path: target };
-    this.runReferences.set(run.id, { version: 1, id: run.id, childId: run.childId, path: target });
+    this.runReferences.set(run.id, {
+      version: 1,
+      id: run.id,
+      childId: run.childId,
+      path: target,
+      sha256: createHash("sha256").update(bytes).digest("hex"),
+    });
     this.persistDurable(true);
   }
 
@@ -1348,13 +1433,18 @@ export class PersistentSubagentRegistry {
         /* Restore will interrupt the last durable active snapshot. */
       }
     }
+    const record = this.records.get(run.childId);
+    if (terminalRun(run) && record?.operation?.id !== run.id) {
+      const activity = record?.activity;
+      if (activity?.runId === run.id) activity.collector.finish(run.state);
+    }
     this.notifyRuns();
   }
 
   private readRunSnapshot(reference: RunSnapshotReference): SubagentRunRecord {
     try {
       const directory = this.artifactDirectory("runs");
-      const value = this.readArtifact(reference.path, directory);
+      const value = this.readArtifact(reference.path, directory, reference.sha256);
       if (!isRecord(value) || value.version !== 1 || !isRecord(value.run)) throw new Error("Invalid run snapshot");
       const run = value.run;
       if (
@@ -1523,6 +1613,27 @@ export class PersistentSubagentRegistry {
     return this.summaryFor(target);
   }
 
+  inspect(target: string, query: SubagentActivityQuery = {}): SubagentInspection {
+    const record = this.recordForTarget(target);
+    const run = this.runs.get(target) ?? (record.stored.lastRunId ? this.runs.get(record.stored.lastRunId) : undefined);
+    const activity = record.activity?.runId === run?.id ? record.activity?.collector : undefined;
+    const messages = run?.messages ?? [];
+    return {
+      childId: record.stored.id,
+      name: record.stored.name,
+      purpose: record.stored.purpose,
+      ...(run ? { runId: run.id } : {}),
+      state: run?.state ?? this.summary(record).status,
+      ...(activity
+        ? { activity: activity.inspect(query) }
+        : {
+            unavailableReason: "Live activity is not retained for this run. Inspection does not start or replay work.",
+          }),
+      messages: messages.slice(-5).map(({ id, status }) => ({ id, status })),
+      omittedMessages: Math.max(0, messages.length - 5),
+    };
+  }
+
   async shutdown(): Promise<void> {
     const epoch = this.epoch;
     this.shuttingDown = true;
@@ -1666,6 +1777,16 @@ export class PersistentSubagentRegistry {
             });
           }
         },
+        onActivityEvent: (event) => {
+          if (!current() || record.operation?.cancelled || record.operation?.settling) return;
+          const activity = record.activity;
+          if (!activity || activity.runId !== record.operation?.id) return;
+          const run = "run" in event && event.run ? event.run : controller.state.run;
+          if (!run) return;
+          activity.backendRun ??= run;
+          if (run.id !== activity.backendRun.id || run.runtime !== activity.backendRun.runtime) return;
+          activity.collector.observe(event);
+        },
         onPromptDelivered: (fingerprint) => {
           if (!current()) return;
           if (record.contextPromptFingerprints?.delete(fingerprint)) stored.parentContextProvided = true;
@@ -1726,7 +1847,7 @@ export class PersistentSubagentRegistry {
     return directory;
   }
 
-  private readArtifact(target: string, directory: string): unknown {
+  private readArtifact(target: string, directory: string, sha256?: string): unknown {
     if (
       !path.isAbsolute(target) ||
       path.resolve(target) !== target ||
@@ -1739,7 +1860,10 @@ export class PersistentSubagentRegistry {
     );
     try {
       if (!fs.fstatSync(descriptor).isFile()) throw new Error("Subagent artifact is not a regular file");
-      return JSON.parse(fs.readFileSync(descriptor, "utf8"));
+      const bytes = fs.readFileSync(descriptor);
+      if (sha256 && createHash("sha256").update(bytes).digest("hex") !== sha256)
+        throw new Error("Subagent snapshot digest mismatch");
+      return JSON.parse(bytes.toString("utf8"));
     } finally {
       fs.closeSync(descriptor);
     }

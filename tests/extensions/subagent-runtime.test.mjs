@@ -117,7 +117,7 @@ test("the lifecycle tool has no runtime selection and rejects removed action fie
   events.get("session_start")({}, context);
   const tool = tools.get("subagent");
   assert.equal(tool.parameters.properties.runtime, undefined);
-  assert.deepEqual(tool.parameters.properties.action.enum, ["create", "list", "prompt", "wait", "send", "cancel", "status", "stop"]);
+  assert.deepEqual(tool.parameters.properties.action.enum, ["create", "list", "prompt", "wait", "send", "cancel", "status", "inspect", "stop", "report"]);
   const invalid = await tool.execute("invalid-runtime", { action: "create", persona: "scout", runtime: "pi" }, undefined, undefined, context);
   assert.equal(invalid.details.ok, false);
   assert.equal(invalid.details.error.code, "INVALID_INPUT");

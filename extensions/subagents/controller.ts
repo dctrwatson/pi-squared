@@ -144,6 +144,8 @@ export interface RunSubagentDialogOptions {
   canReturnResult?: () => boolean;
   onPromptAccepted?: (attribution: SubagentPromptAttribution) => void;
   onPromptDelivered?: (fingerprint: string) => void;
+  /** Observe live events only after the controller accepts their run identity. */
+  onActivityEvent?: (event: SubagentBackendEvent) => void;
   runSlot?: {
     acquire(): void;
     release(): void;
@@ -961,6 +963,9 @@ export class SubagentSessionController {
       responseProduced: completion.report !== undefined || completion.responseProduced,
       handledWithoutAgent: false,
       ...(completion.report ? { report: completion.report } : {}),
+      ...(completion.artifacts ? { artifacts: completion.artifacts } : {}),
+      ...(completion.policyWarnings ? { policyWarnings: completion.policyWarnings } : {}),
+      ...(completion.runtimeWarnings ? { runtimeWarnings: completion.runtimeWarnings } : {}),
       ...(stopReason ? { stopReason } : {}),
       ...(completion.truncated || text.truncated ? { truncated: true as const } : {}),
     };
@@ -1113,6 +1118,22 @@ export class SubagentSessionController {
 
   private handleEvent(event: SubagentBackendEvent): void {
     if (this.stopping || this.state.lifecycle === "failed" || this.state.lifecycle === "stopped") return;
+    const run = "run" in event ? event.run : undefined;
+    const accepted =
+      event.type === "run_started"
+        ? !this.isSettlingOrSettled(event.run) && (!this.activeRun || this.isActiveRun(event.run))
+        : run
+          ? this.isActiveRun(run)
+          : this.activeRun !== undefined &&
+            (event.type === "ui_prompt_start" || event.type === "ui_prompt_end" || event.type === "extension_error");
+    if (accepted) {
+      try {
+        this.options.onActivityEvent?.(event);
+      } catch (error) {
+        // Activity capture must not block run settlement.
+        this.addStatus(`Could not record subagent activity: ${boundedError(error).message}`, "warning");
+      }
+    }
     switch (event.type) {
       case "extension_ui_request":
         if (!this.backend.capabilities.extensionUi) {

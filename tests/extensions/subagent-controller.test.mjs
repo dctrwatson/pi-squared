@@ -30,7 +30,7 @@ function makeControllerHarness({
   capabilities = {}, history = [], models = [], promptRuns = [], promptAttributions = [], scopedModels = [],
   settleSynchronouslyOnPrompt = false, promptAcceptance, getRunCompletion, clearQueueResult, clearQueueError,
   abortFailure, startPromise, onStart, parentUi = {}, select = async () => undefined,
-  onPromptAccepted, onPromptDelivered, runSlot,
+  onPromptAccepted, onPromptDelivered, onActivityEvent, runSlot,
 } = {}) {
   const calls = { prompt: [], steer: [], followUp: [], history: 0, stats: 0, models: 0, setModel: 0,
     setThinking: 0, cycleModel: 0, cycleThinking: 0, extensionResponses: 0 };
@@ -49,7 +49,7 @@ function makeControllerHarness({
   };
   const controller = new SubagentSessionController({ ui: { select, ...parentUi } }, {
     args: [], cwd: "/tmp", mode: "fresh", initialPrompt: "", scopedModels, promptAttributions,
-    onPromptAccepted, onPromptDelivered, runSlot,
+    onPromptAccepted, onPromptDelivered, onActivityEvent, runSlot,
   }, (options) => {
     callbacks = options;
     return {
@@ -113,6 +113,44 @@ function makeControllerHarness({
 
 const report = (result = "Exact requested output") => ({
   outcome: "completed", summary: "Task complete", result, changed_files: [], validation: [], risks: [], artifacts: [],
+});
+
+test("activity observation accepts only live events for the current run and never hydrates history", async () => {
+  const observed = [];
+  const harness = makeControllerHarness({
+    history: [{ role: "assistant", text: "Inherited history", thinking: "Private history" }],
+    onActivityEvent: (event) => observed.push(event),
+  });
+  await harness.controller.start();
+  assert.deepEqual(observed, []);
+  const pending = harness.controller.promptAndWait("Current request");
+  await waitFor(() => harness.calls.prompt.length === 1);
+  const run = harness.currentRun();
+  const stale = { id: "stale-run", runtime: "pi" };
+  harness.emit({ type: "tool_started", run: stale, toolCallId: "old", name: "read", args: "old.ts" });
+  harness.emit({ type: "run_started", run: stale });
+  harness.emit({ type: "tool_started", run, toolCallId: "current", name: "read", args: "current.ts" });
+  harness.emit({ type: "ui_prompt_start", kind: "input" });
+  assert.deepEqual(observed.map(({ type }) => type), ["run_started", "tool_started", "ui_prompt_start"]);
+  harness.complete(run, "Current result");
+  await pending;
+  const count = observed.length;
+  harness.emit({ type: "tool_completed", run, toolCallId: "current", output: "Too late", isError: false });
+  assert.equal(observed.length, count);
+  await harness.controller.stop();
+  harness.emit({ type: "run_started", run: stale });
+  assert.equal(observed.length, count);
+});
+
+test("an activity observer failure cannot block run settlement", async () => {
+  const harness = makeControllerHarness({ onActivityEvent() { throw new Error("Capture failed"); } });
+  const pending = harness.controller.promptAndWait("Current request");
+  await waitFor(() => harness.calls.prompt.length === 1);
+  harness.complete(harness.currentRun(), "Completed response");
+  assert.equal((await pending).text, "Completed response");
+  assert.equal(harness.controller.state.busy, false);
+  assert.ok(harness.controller.state.items.some((item) => item.kind === "status" && /Capture failed/.test(item.text)));
+  await harness.controller.stop();
 });
 
 test("promptAndWait preserves an explicit human source and defaults to parent", async () => {
