@@ -45,6 +45,8 @@ type TranscriptPromptSource = SubagentPromptSource | "context" | "unknown";
 export interface SubagentPromptAttribution {
   source: SubagentPromptSource;
   fingerprint: string;
+  /** Set only by the registry that owns the accepted dispatch. */
+  ownerRunId?: string;
 }
 
 export function promptFingerprint(text: string): string {

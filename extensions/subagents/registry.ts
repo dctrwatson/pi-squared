@@ -7,6 +7,7 @@ import type {
   SubagentBackendFactory,
   SubagentProcessEnvironment,
   SubagentProcessInvocation,
+  SubagentProcessObserver,
   SubagentRun,
   SubagentRuntime,
 } from "./backend.ts";
@@ -53,6 +54,7 @@ export const MAX_RETAINED_SUBAGENTS = 20;
 export const MAX_PERSISTENT_SUBAGENTS = MAX_CONCURRENT_SUBAGENTS;
 export const MAX_RETAINED_STOPPED_SUBAGENTS = 20;
 const MAX_PURPOSE_CHARS = 240;
+const LAUNCH_APPROVAL_TIMEOUT_MS = 30_000;
 const SUBAGENT_NAME_PATTERN = /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/;
 const THINKING_LEVELS = new Set<SubagentThinkingLevel>(["off", "minimal", "low", "medium", "high", "xhigh", "max"]);
 const LIFETIMES = new Set<SubagentLifetime>(SUBAGENT_LIFETIMES);
@@ -121,7 +123,17 @@ export interface SubagentPromptRecovery extends SubagentPromptDispatch {
   sessionReport?: string;
 }
 
+/** Transient tool-request data for launch policy checks. It does not grant authority. */
+export interface SubagentLaunchRequestContext {
+  readonly action: "create" | "prompt";
+  /** Exact tool input, before prompt formatting; absent when no context was supplied. */
+  readonly context?: string;
+  readonly toolCallId: string;
+}
+
 export interface PromptPersistentSubagentOptions {
+  /** Not saved in registry records, run snapshots, or process settings. */
+  requestContext?: SubagentLaunchRequestContext;
   signal?: AbortSignal;
   source?: SubagentPromptSource;
   onStateChange?: (summary: PersistentSubagentSummary) => void;
@@ -173,17 +185,23 @@ export interface SubagentPersonaMetadata {
   readonly tools?: readonly string[];
 }
 
-/** Input for the optional synchronous Pi child-process launch policy. */
+/** Input for the optional Pi child-process launch policy. */
 export interface SubagentPiLaunchPolicyInput {
+  /** Present only for the tool request that requires this controller launch. */
+  readonly requestContext?: SubagentLaunchRequestContext;
+  /** Native run cancellation and approval timeout. Never saved or passed to a backend. */
+  readonly signal?: AbortSignal;
   readonly args: readonly string[];
   readonly cwd: string;
   readonly env: SubagentProcessEnvironment;
 }
 
 /** Complete process configuration returned by the Pi launch policy. */
-export interface SubagentPiLaunchPolicyResult extends SubagentPiLaunchPolicyInput {
+export interface SubagentPiLaunchPolicyResult extends Omit<SubagentPiLaunchPolicyInput, "requestContext" | "signal"> {
   /** When set, these command and arguments are passed to spawn exactly. */
   readonly invocation?: SubagentProcessInvocation;
+  /** Host-only, nonpersisted binding to the actual native child before RPC dispatch. */
+  readonly onProcess?: SubagentProcessObserver;
 }
 
 /**
@@ -194,7 +212,7 @@ export type SubagentPiLaunchPolicy = ((
   input: SubagentPiLaunchPolicyInput,
   context: ExtensionContext,
   stored: DeepReadonly<StoredPiSubagent>,
-) => SubagentPiLaunchPolicyResult) & {
+) => SubagentPiLaunchPolicyResult | Promise<SubagentPiLaunchPolicyResult>) & {
   /** Read bounded local metadata from a Pi session without starting or querying it. */
   getResultMetadata?(stored: DeepReadonly<StoredPiSubagent>):
     | {
@@ -321,6 +339,7 @@ interface RunOperation {
 interface RuntimePersistentSubagent {
   stored: StoredPiSubagent;
   controller?: SubagentSessionController;
+  creatingController?: boolean;
   unsubscribe?: () => void;
   promptAttributions?: SubagentPromptAttribution[];
   contextPromptFingerprints?: Set<string>;
@@ -476,11 +495,16 @@ function validatePiLaunchPolicyResult(value: unknown): SubagentPiLaunchPolicyRes
       args: strings(value.invocation.args, "invocation.args"),
     };
   }
+  if (value.onProcess !== undefined && typeof value.onProcess !== "function") {
+    throw new Error("Invalid Pi launch policy result: onProcess must be a function");
+  }
   return {
     args: strings(value.args, "args"),
     cwd: text(value.cwd, "cwd"),
     env,
     ...(invocation ? { invocation } : {}),
+    // The host supplies the callback. Validation checks its callable shape; RPC awaits its result.
+    ...(value.onProcess ? { onProcess: value.onProcess as SubagentProcessObserver } : {}),
   };
 }
 
@@ -677,7 +701,15 @@ function parsePromptAttributions(value: unknown): SubagentPromptAttribution[] {
     (entry.source === "human" || entry.source === "parent") &&
     typeof entry.fingerprint === "string" &&
     /^[a-f0-9]{64}$/.test(entry.fingerprint)
-      ? [{ source: entry.source, fingerprint: entry.fingerprint }]
+      ? [
+          {
+            source: entry.source,
+            fingerprint: entry.fingerprint,
+            ...(typeof entry.ownerRunId === "string" && /^sar_[A-Za-z0-9_-]+$/.test(entry.ownerRunId)
+              ? { ownerRunId: entry.ownerRunId }
+              : {}),
+          },
+        ]
       : [],
   );
 }
@@ -982,9 +1014,20 @@ export class PersistentSubagentRegistry {
     }
     record.activity = { runId: run.id, collector: new SubagentActivity(run.id, now) };
     const epoch = this.epoch;
+    // Snapshot request fields before yielding. Keep recovery and callback objects unchanged.
+    const promptOptions = {
+      ...options,
+      requestContext: options.requestContext
+        ? Object.freeze({
+            action: options.requestContext.action,
+            context: options.requestContext.context,
+            toolCallId: options.requestContext.toolCallId,
+          })
+        : undefined,
+    };
     // The caller must receive the run ID before controller construction or dispatch.
     operation.task = new Promise<void>((resolve) => setImmediate(resolve)).then(() =>
-      this.executePrompt(ctx, record, run, operation, epoch, text, options),
+      this.executePrompt(ctx, record, run, operation, epoch, text, promptOptions),
     );
     this.notifyRuns();
     return copyRun(run);
@@ -1239,7 +1282,8 @@ export class PersistentSubagentRegistry {
         record.contextPromptFingerprints ??= new Set();
         record.contextPromptFingerprints.add(fingerprint);
       }
-      const controller = this.ensureController(ctx, record);
+      const controller = await this.ensureController(ctx, record, options.requestContext);
+      if (!current()) return;
       unsubscribe = controller.subscribe(() => {
         if (!current()) return;
         options.onStateChange?.(this.summary(record));
@@ -1513,9 +1557,9 @@ export class PersistentSubagentRegistry {
     this.ensureOwner(ctx);
     const record = this.resolve(target);
     this.assertAvailable(record);
-    const controller = this.ensureController(ctx, record);
-    const persona = record.stored.persona ? ` · ${record.stored.persona.name}` : "";
     const epoch = this.epoch;
+    const controller = await this.ensureController(ctx, record);
+    const persona = record.stored.persona ? ` · ${record.stored.persona.name}` : "";
     const result = await runSubagentDialog(
       ctx,
       controller,
@@ -1671,7 +1715,11 @@ export class PersistentSubagentRegistry {
     record.runSlotHeld = true;
   }
 
-  private ensureController(ctx: ExtensionContext, record: RuntimePersistentSubagent): SubagentSessionController {
+  private async ensureController(
+    ctx: ExtensionContext,
+    record: RuntimePersistentSubagent,
+    requestContext?: SubagentLaunchRequestContext,
+  ): Promise<SubagentSessionController> {
     if (this.shuttingDown) throw new Error("Persistent subagent registry is shutting down");
     if (record.controller) {
       if (record.controller.state.connected || record.controller.state.lifecycle === "starting")
@@ -1680,6 +1728,20 @@ export class PersistentSubagentRegistry {
       record.unsubscribe = undefined;
       record.controller = undefined;
     }
+    if (record.creatingController) throw new Error("Subagent controller creation is already pending");
+    record.creatingController = true;
+    try {
+      return await this.createController(ctx, record, requestContext);
+    } finally {
+      record.creatingController = false;
+    }
+  }
+
+  private async createController(
+    ctx: ExtensionContext,
+    record: RuntimePersistentSubagent,
+    requestContext?: SubagentLaunchRequestContext,
+  ): Promise<SubagentSessionController> {
     const stored = record.stored;
     const sessionFile = stored.sessionFile && fs.existsSync(stored.sessionFile) ? stored.sessionFile : undefined;
     if (!sessionFile && stored.mode === "fork") {
@@ -1701,19 +1763,63 @@ export class PersistentSubagentRegistry {
       scopedModels: stored.scopedModels,
       skills: stored.selectedSkillPaths,
     });
-    const launch = this.piLaunchPolicy
-      ? validatePiLaunchPolicyResult(
-          this.piLaunchPolicy(
-            Object.freeze({
-              args: Object.freeze([...args]),
-              cwd: stored.cwd,
-              env: Object.freeze({ ...process.env }),
-            }),
-            ctx,
-            deepFreeze(cloneStoredSubagent(stored)),
-          ),
-        )
-      : undefined;
+    const approvalEpoch = this.epoch;
+    const operation = record.operation;
+    const runId = stored.lastRunId;
+    const launchCurrent = () =>
+      this.epoch === approvalEpoch &&
+      !this.shuttingDown &&
+      this.records.get(stored.id) === record &&
+      stored.localLifecycle === "available" &&
+      stored.lastRunId === runId &&
+      record.operation === operation &&
+      !operation?.cancelled &&
+      !operation?.abort.signal.aborted;
+    let launch: SubagentPiLaunchPolicyResult | undefined;
+    if (this.piLaunchPolicy) {
+      const policy = this.piLaunchPolicy;
+      const timeout = new AbortController();
+      const signal = operation ? AbortSignal.any([operation.abort.signal, timeout.signal]) : timeout.signal;
+      // Do not freeze AbortSignal internals. Only the copied request and process settings are deep-frozen.
+      const input = Object.freeze({
+        ...deepFreeze({
+          args: [...args],
+          cwd: stored.cwd,
+          env: { ...process.env },
+          ...(requestContext ? { requestContext } : {}),
+        }),
+        signal,
+      });
+      const snapshot = deepFreeze(cloneStoredSubagent(stored));
+      let abortApproval: () => void = () => {};
+      const aborted = new Promise<never>((_, reject) => {
+        abortApproval = () => reject(signal.reason ?? new Error("Pi launch approval aborted"));
+        signal.addEventListener("abort", abortApproval, { once: true });
+        if (signal.aborted) abortApproval();
+      });
+      const timer = setTimeout(
+        () => timeout.abort(new Error("Timed out waiting for Pi launch approval")),
+        LAUNCH_APPROVAL_TIMEOUT_MS,
+      );
+      try {
+        const approved = await Promise.race([
+          Promise.resolve().then(() => {
+            signal.throwIfAborted();
+            if (!launchCurrent()) throw new Error("Pi launch approval is no longer current");
+            return policy(input, ctx, snapshot);
+          }),
+          aborted,
+        ]);
+        signal.throwIfAborted();
+        if (!launchCurrent()) throw new Error("Pi launch approval is no longer current");
+        launch = validatePiLaunchPolicyResult(approved);
+      } finally {
+        clearTimeout(timer);
+        signal.removeEventListener("abort", abortApproval);
+      }
+    }
+    if (!launchCurrent()) throw new Error("Pi launch approval is no longer current");
+    if (record.controller) throw new Error("Subagent controller changed during launch approval");
     if (stored.sessionFile && !sessionFile) stored.sessionFile = undefined;
     const attributions = record.promptAttributions ?? this.readPromptAttributions(stored);
     record.promptAttributions = attributions;
@@ -1754,7 +1860,12 @@ export class PersistentSubagentRegistry {
         },
         onPromptAccepted: (attribution) => {
           if (!current() || record.operation?.cancelled) return;
-          attributions.push({ ...attribution });
+          const ownerRunId = record.operation?.id;
+          attributions.push({
+            source: attribution.source,
+            fingerprint: attribution.fingerprint,
+            ...(ownerRunId ? { ownerRunId } : {}),
+          });
           const directory = this.artifactDirectory(undefined, true);
           const target = path.join(directory, `${stored.id}-attributions-${randomUUID()}.json`);
           if (path.dirname(target) !== directory) throw new Error("Unsafe subagent attribution identity");
@@ -1805,7 +1916,9 @@ export class PersistentSubagentRegistry {
           } else this.persist();
         },
       },
-      this.backendFactory,
+      launch?.onProcess
+        ? (options) => this.backendFactory({ ...options, onProcess: launch.onProcess })
+        : this.backendFactory,
     );
     record.controller = controller;
     record.observedSettlementRevision = controller.settlementRevision;

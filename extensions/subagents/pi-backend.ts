@@ -677,6 +677,7 @@ export class PiRpcBackend implements SubagentBackend {
       args: [...options.args],
       ...(options.env ? { env: options.env } : {}),
       ...(options.invocation ? { invocation: options.invocation } : {}),
+      ...(options.onProcess ? { onProcess: options.onProcess } : {}),
       onOutput: (output) => this.handleOutput(output),
       onExit: (details) => {
         this.extensionUiResponseIds.clear();

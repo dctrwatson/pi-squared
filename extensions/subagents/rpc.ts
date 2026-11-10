@@ -3,9 +3,16 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import type { RpcExtensionUIResponse, RpcSessionState, SessionStats } from "@earendil-works/pi-coding-agent";
-import type { SubagentProcessEnvironment, SubagentProcessInvocation, SubagentThinkingLevel } from "./backend.ts";
+import type {
+  SubagentProcessEnvironment,
+  SubagentProcessInvocation,
+  SubagentProcessObserver,
+  SubagentThinkingLevel,
+} from "./backend.ts";
 
 const REQUEST_TIMEOUT_MS = 30_000;
+const STOP_TERM_GRACE_MS = 1_000;
+const STOP_KILL_CLOSE_MS = 5_000;
 /** Do not delay a user interrupt on an unavailable clear_queue response. */
 export const CLEAR_QUEUE_TIMEOUT_MS = 1_000;
 const MAX_STDERR_CHARS = 64 * 1024;
@@ -40,6 +47,8 @@ export interface SubagentRpcClientOptions {
   args: string[];
   env?: SubagentProcessEnvironment;
   invocation?: SubagentProcessInvocation;
+  /** Host-only native process binding, completed before the first RPC command. */
+  onProcess?: SubagentProcessObserver;
   onOutput: (output: SubagentRpcOutput) => void;
   onExit: (details: ExitDetails) => void;
 }
@@ -58,6 +67,12 @@ export function getPiInvocation(args: string[]): { command: string; args: string
   return { command: "pi", args };
 }
 
+export function getSubagentRpcInvocation(
+  options: Pick<SubagentRpcClientOptions, "args" | "env" | "invocation">,
+): SubagentProcessInvocation {
+  return options.invocation ?? getPiInvocation(options.args);
+}
+
 function isRecord(value: unknown): value is SubagentRpcOutput {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
@@ -74,6 +89,9 @@ export class SubagentRpcClient {
   private stdoutBuffer = "";
   private readonly decoder = new StringDecoder("utf8");
   private stopping = false;
+  private processObserved = false;
+  private closed: Promise<void> | undefined;
+  private stopPromise: Promise<void> | undefined;
   private exitError: Error | undefined;
   private readonly options: SubagentRpcClientOptions;
 
@@ -83,7 +101,8 @@ export class SubagentRpcClient {
 
   async start(): Promise<void> {
     if (this.process) throw new Error("Subagent RPC process already started");
-    const invocation = this.options.invocation ?? getPiInvocation(this.options.args);
+    this.stopping = false;
+    const invocation = getSubagentRpcInvocation(this.options);
     const subagent = spawn(invocation.command, [...invocation.args], {
       cwd: this.options.cwd,
       env: this.options.env ? { ...this.options.env } : process.env,
@@ -106,47 +125,90 @@ export class SubagentRpcClient {
       this.exitError = new Error(`Could not start subagent Pi: ${error.message}`);
       this.failPending(this.exitError);
     });
-    subagent.once("close", (code, signal) => {
-      if (this.process !== subagent) return;
-      this.process = null;
-      const error =
-        this.exitError ??
-        new Error(
-          `Subagent Pi exited (code=${code ?? "none"}, signal=${signal ?? "none"})${this.stderr.trim() ? `: ${this.stderr.trim()}` : ""}`,
-        );
-      this.failPending(error);
-      this.options.onExit({ code, signal, stderr: this.stderr, intentional: this.stopping });
+    this.closed = new Promise<void>((resolve) => {
+      subagent.once("close", (code, signal) => {
+        resolve();
+        if (this.process !== subagent) return;
+        this.process = null;
+        this.processObserved = false;
+        const error =
+          this.exitError ??
+          new Error(
+            `Subagent Pi exited (code=${code ?? "none"}, signal=${signal ?? "none"})${this.stderr.trim() ? `: ${this.stderr.trim()}` : ""}`,
+          );
+        this.failPending(error);
+        this.options.onExit({ code, signal, stderr: this.stderr, intentional: this.stopping });
+      });
     });
 
-    // A real command/response round-trip is the readiness check. It also
-    // surfaces startup diagnostics rather than relying on a fixed delay.
-    await this.getState();
+    let observerTimer: ReturnType<typeof setTimeout> | undefined;
+    const deadline = Date.now() + REQUEST_TIMEOUT_MS;
+    try {
+      // Native handlers must exist before a host can register ownership or reject the child.
+      await Promise.race([
+        Promise.resolve(this.options.onProcess?.(subagent)),
+        new Promise<never>((_, reject) => {
+          observerTimer = setTimeout(() => reject(new Error("Timed out binding subagent process")), REQUEST_TIMEOUT_MS);
+        }),
+        this.closed.then(() => {
+          throw this.exitError ?? new Error("Subagent process closed before startup");
+        }),
+      ]);
+      clearTimeout(observerTimer);
+      if (this.process !== subagent || this.stopping) throw new Error("Subagent process stopped before startup");
+      this.processObserved = true;
+      // A real command/response round-trip is the readiness check, within the same startup deadline.
+      this.data(await this.send({ type: "get_state" }, Math.max(1, deadline - Date.now())));
+    } catch (error) {
+      try {
+        // A delayed observer from a closed process cannot stop a later launch.
+        if (this.process === subagent) await this.stop();
+      } catch (cleanupError) {
+        const reason = error instanceof Error ? error.message : String(error);
+        const cleanup = cleanupError instanceof Error ? cleanupError.message : String(cleanupError);
+        throw new Error(`${reason}; cleanup failed: ${cleanup}`, { cause: error });
+      }
+      throw error;
+    } finally {
+      clearTimeout(observerTimer);
+    }
   }
 
   async stop(): Promise<void> {
+    if (this.stopPromise) return await this.stopPromise;
     const subagent = this.process;
     if (!subagent) return;
+    const closed = this.closed;
+    if (!closed) throw new Error("Subagent process closure is unknown");
     this.stopping = true;
-    for (const [id, request] of this.pending) {
-      this.removePending(id, request);
-      request.reject(new Error("Subagent RPC process stopped"));
-    }
-
-    subagent.kill("SIGTERM");
-    await new Promise<void>((resolve) => {
-      let settled = false;
-      const finish = () => {
-        if (settled) return;
-        settled = true;
+    this.processObserved = false;
+    this.failPending(new Error("Subagent RPC process stopped"));
+    const signal = (name: NodeJS.Signals) => {
+      try {
+        subagent.kill(name);
+      } catch {
+        /* A failed signal is not closure. Keep the bounded native-close wait. */
+      }
+    };
+    const stopping = new Promise<void>((resolve, reject) => {
+      const killTimer = setTimeout(() => signal("SIGKILL"), STOP_TERM_GRACE_MS);
+      const closeTimer = setTimeout(() => {
         clearTimeout(killTimer);
+        reject(new Error("Subagent process closure is unknown after SIGKILL; native close was not observed"));
+      }, STOP_TERM_GRACE_MS + STOP_KILL_CLOSE_MS);
+      void closed.then(() => {
+        clearTimeout(killTimer);
+        clearTimeout(closeTimer);
         resolve();
-      };
-      const killTimer = setTimeout(() => {
-        subagent.kill("SIGKILL");
-        finish();
-      }, 1_000);
-      subagent.once("close", finish);
+      });
+      signal("SIGTERM");
     });
+    this.stopPromise = stopping;
+    try {
+      await stopping;
+    } finally {
+      if (this.stopPromise === stopping) this.stopPromise = undefined;
+    }
   }
 
   getStderr(): string {
@@ -265,6 +327,7 @@ export class SubagentRpcClient {
   ): Promise<SubagentRpcOutput> {
     if (signal?.aborted) throw abortError(signal);
     if (this.exitError) throw this.exitError;
+    if (!this.processObserved) throw new Error("Subagent process binding is not complete");
     const subagent = this.process;
     if (!subagent || subagent.exitCode !== null || !subagent.stdin.writable || subagent.stdin.destroyed) {
       throw new Error(`Subagent RPC process is not available${this.stderr.trim() ? `: ${this.stderr.trim()}` : ""}`);
@@ -305,6 +368,7 @@ export class SubagentRpcClient {
   }
 
   private write(value: SubagentRpcOutput | RpcExtensionUIResponse): void {
+    if (!this.processObserved) throw new Error("Subagent process binding is not complete");
     const stdin = this.process?.stdin;
     if (!stdin || !stdin.writable || stdin.destroyed) throw new Error("Subagent RPC stdin is not writable");
     stdin.write(`${JSON.stringify(value)}\n`);

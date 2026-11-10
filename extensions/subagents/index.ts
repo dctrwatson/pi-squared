@@ -106,6 +106,7 @@ export {
   SUBAGENT_REGISTRY_TOOL_DETAILS_KEY,
   SUBAGENT_REGISTRY_VERSION,
   type SubagentInspection,
+  type SubagentLaunchRequestContext,
   type SubagentPersonaMetadata,
   type SubagentPiLaunchPolicy,
   type SubagentPiLaunchPolicyInput,
@@ -874,7 +875,7 @@ export default function (pi: ExtensionAPI, options: SubagentExtensionOptions & S
       "Reuse children for follow-up, integration, and validation. For DETAILS_AVAILABLE request an index or named sections, not the task again. Stop only on request, when context is no longer useful, or to free retention capacity.",
     ],
     parameters: SubagentParameters,
-    async execute(_toolCallId, params, signal, onUpdate, ctx) {
+    async execute(toolCallId, params, signal, onUpdate, ctx) {
       let finishPersistence: (() => unknown) | undefined;
       let mutation: unknown;
       let childId: string | undefined;
@@ -883,6 +884,10 @@ export default function (pi: ExtensionAPI, options: SubagentExtensionOptions & S
       let forkDetails: Record<string, unknown> = {};
       try {
         validateInput(params);
+        const requestContext =
+          params.action === "create" || params.action === "prompt"
+            ? Object.freeze({ action: params.action, context: params.context, toolCallId })
+            : undefined;
         switch (params.action) {
           case "create": {
             if (!discovery.personas.length)
@@ -964,6 +969,7 @@ export default function (pi: ExtensionAPI, options: SubagentExtensionOptions & S
             signal?.throwIfAborted();
             const run = registry.startPrompt(ctx, summary.id, formatSubagentRequest(prompt, context), {
               parentContextProvided: Boolean(context),
+              requestContext,
             });
             runId = run.id;
             const text = [prefix, runHeader(run)].filter(Boolean).join("\n");
@@ -1098,7 +1104,7 @@ export default function (pi: ExtensionAPI, options: SubagentExtensionOptions & S
               ctx,
               childId,
               formatSubagentRequest(requireText(params.prompt, "prompt"), params.context),
-              { parentContextProvided: Boolean(params.context?.trim()) },
+              { parentContextProvided: Boolean(params.context?.trim()), requestContext },
             );
             runId = run.id;
             onUpdate?.({
