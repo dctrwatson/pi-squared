@@ -14,7 +14,8 @@ extension and skill tests.
 
 See the [production audit gate](docs/production-audit.md),
 [model context map](docs/model-context.md), and
-[bundle-loader reference](docs/bundle-loader.md).
+[bundle-loader reference](docs/bundle-loader.md). Profiles that must validate a role
+before native input can use the [startup fence helper](docs/startup-fence.md).
 
 ## System prompts
 
