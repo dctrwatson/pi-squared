@@ -5,6 +5,7 @@ import { createInterface } from "node:readline";
 const lines = createInterface({ input: process.stdin, crlfDelay: Infinity });
 const activeTools = new Map();
 let finalResponse = "";
+let responseFailed = false;
 
 function log(message) {
   process.stderr.write(`[pi] ${message}\n`);
@@ -91,13 +92,17 @@ for await (const line of lines) {
       break;
 
     case "message_end": {
+      if (event.message?.role === "assistant") {
+        responseFailed = ["error", "aborted"].includes(event.message.stopReason);
+        if (responseFailed) log(event.message.errorMessage || "response failed");
+      }
       const text = messageText(event.message);
       if (text) finalResponse = text;
       break;
     }
 
     case "agent_end":
-      log("finished");
+      log(event.willRetry ? "retry pending" : responseFailed ? "failed" : "finished");
       break;
   }
 }
@@ -105,3 +110,4 @@ for await (const line of lines) {
 if (finalResponse) {
   process.stdout.write(`${finalResponse.trimEnd()}\n`);
 }
+if (responseFailed) process.exitCode = 1;
