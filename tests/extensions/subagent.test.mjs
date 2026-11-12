@@ -168,6 +168,25 @@ test("dormant create needs no context and returns visible child identity", async
   assert.match(stopped.content[0].text, /Stopped evidence; child_id=/);
 });
 
+test("new children use the selected session directory", async (t) => {
+  const h = await harness(t);
+  const worktree = join(h.root, "worktree");
+  await mkdir(worktree);
+  const create = PersistentSubagentRegistry.prototype.create;
+  const directories = [];
+  t.mock.method(PersistentSubagentRegistry.prototype, "create", async function (ctx, options) {
+    directories.push(ctx.cwd);
+    return create.call(this, ctx, options);
+  });
+  const first = await h.call({ action: "create", persona: "scout", purpose: "Original tree" });
+  assert.equal(first.details.ok, true);
+  h.entries.push({ type: "custom", customType: "session-working-directory", data: { cwd: worktree } });
+  const second = await h.call({ action: "create", persona: "scout", purpose: "Selected tree" });
+  assert.equal(second.details.ok, true);
+  assert.deepEqual(directories, [h.root, worktree]);
+  assert.equal(h.ctx.cwd, h.root);
+});
+
 test("parent inspection is bounded, supports run-specific steering, and does not deliver final reports", async (t) => {
   let backend;
   let ready;

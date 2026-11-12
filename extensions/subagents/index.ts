@@ -13,6 +13,7 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import type { AutocompleteItem } from "@earendil-works/pi-tui";
 import { type Static, Type } from "typebox";
+import { withWorkingDirectory } from "../shared/working-directory.ts";
 import { registerArgumentCommand } from "../support/command-support.ts";
 import type { SubagentBackendFactory, SubagentThinkingLevel } from "./backend.ts";
 import { hasSubagentDetailsAvailable } from "./completion.ts";
@@ -611,7 +612,8 @@ export interface SubagentExtensionTestSeam {
   readonly backendFactory?: SubagentBackendFactory;
 }
 
-export default function (pi: ExtensionAPI, options: SubagentExtensionOptions & SubagentExtensionTestSeam = {}) {
+export default function (host: ExtensionAPI, options: SubagentExtensionOptions & SubagentExtensionTestSeam = {}) {
+  const pi = withWorkingDirectory(host);
   const discovery = options.personaDirectory
     ? loadSubagentPersonas(options.personaDirectory)
     : loadSubagentPersonasFromDirectories([BUNDLED_PERSONA_DIRECTORY, path.join(getAgentDir(), "personas")]);

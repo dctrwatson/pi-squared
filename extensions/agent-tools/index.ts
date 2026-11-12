@@ -1,5 +1,6 @@
 import type { ImageContent, TextContent } from "@earendil-works/pi-ai";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { withWorkingDirectory } from "../shared/working-directory.ts";
 import { registerAskUserTool } from "./ask-user.ts";
 import { AgentToolAvailability, OPTIONAL_AGENT_TOOL_NAMES } from "./availability.ts";
 import { createAgentBashTool } from "./bash.ts";
@@ -61,7 +62,8 @@ export function createAgentToolsExtension(selectedTools: readonly AgentToolName[
   const needsRuntime = has("bash") || has("bash_job");
   const registersAllTools = AGENT_TOOL_NAMES.every((name) => selected.has(name));
 
-  return function agentTools(pi: ExtensionAPI): void {
+  return function agentTools(host: ExtensionAPI): void {
+    const pi = withWorkingDirectory(host);
     let runtime: { owner: BashProcessOwner; registry: BashJobRegistry } | undefined;
     let availability: AgentToolAvailability | undefined;
     const createRuntime = () => {

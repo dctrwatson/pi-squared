@@ -7,7 +7,8 @@
 
 import { spawnSync } from "node:child_process";
 import { readSync } from "node:fs";
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext, UserBashEvent } from "@earendil-works/pi-coding-agent";
+import { getWorkingDirectory } from "./shared/working-directory.ts";
 
 const CLEAR_SCREEN = "\x1b[2J\x1b[H";
 const RETURN_TO_PI_PROMPT = "\r\nPress any key to return to Pi.";
@@ -52,13 +53,13 @@ export function waitForTerminalKey(): void {
   }
 }
 
-export default function interactiveShell(pi: ExtensionAPI, options: InteractiveShellOptions = {}) {
+export function createInteractiveShellHandler(options: InteractiveShellOptions = {}) {
   const spawn = options.spawn ?? spawnSync;
   const writeTerminal = options.writeTerminal ?? ((text: string) => process.stdout.write(text));
   const now = options.now ?? Date.now;
   const waitForKey = options.waitForKey ?? waitForTerminalKey;
 
-  pi.on("user_bash", async (event, ctx) => {
+  return async (event: UserBashEvent, ctx: ExtensionContext) => {
     // `excludeFromContext` distinguishes `!!command` from plain `!command`.
     if (!event.excludeFromContext || ctx.mode !== "tui") return;
 
@@ -74,7 +75,7 @@ export default function interactiveShell(pi: ExtensionAPI, options: InteractiveS
         const startedAt = now();
         const shell = process.env.SHELL || "/bin/sh";
         const child = spawn(shell, ["-c", event.command], {
-          cwd: event.cwd,
+          cwd: getWorkingDirectory({ ...ctx, cwd: event.cwd }),
           env: process.env,
           stdio: "inherit",
         });
@@ -112,5 +113,9 @@ export default function interactiveShell(pi: ExtensionAPI, options: InteractiveS
         truncated: false,
       },
     };
-  });
+  };
+}
+
+export default function interactiveShell(pi: ExtensionAPI, options: InteractiveShellOptions = {}) {
+  pi.on("user_bash", createInteractiveShellHandler(options));
 }
