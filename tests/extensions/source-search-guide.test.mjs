@@ -27,9 +27,6 @@ test('source-search examples find the positive control in literal and regex mode
   for (const input of examples) assert.equal(await exists({ ...input, path: selected }), true);
   assert.equal(await exists({ ...examples[1], path: selected, literal: true }), false,
     'regex backslashes must not be copied into a literal query');
-  assert.match(text, /Search that supplied subtree before broadening to the repository/);
-  assert.match(text, /Broaden only when\s+the request or evidence needs wider coverage, and state each scope/);
-  assert.match(text, /If the control fails, stop the absence claim/);
   assert.equal(await exists({ ...examples[0], path: join(root, 'vendor') }), false,
     'a negative result in another directory does not invalidate the selected-file control');
 });

@@ -178,7 +178,7 @@ async function removeArtifact(result) {
   if ((result.process ?? result).artifact) await rm((result.process ?? result).artifact.directory, { recursive: true, force: true });
 }
 
-test("gh exposes typed snake_case inputs and host-behavior guidance", () => {
+test("gh exposes typed snake_case inputs and argument preparation", () => {
   const tool = ghModule.createAgentGhTool();
   assert.equal(tool.parameters.properties.args.type, "array");
   assert.equal(tool.parameters.properties.args.items.type, "string");
@@ -187,11 +187,6 @@ test("gh exposes typed snake_case inputs and host-behavior guidance", () => {
   assert.equal(tool.parameters.properties.timeout_seconds.type, "number");
   assert.equal("timeout" in tool.parameters.properties, false);
   assert.equal(typeof tool.prepareArguments, "function");
-  assert.deepEqual(tool.promptGuidelines, [
-    "With git or gh, check exit_code, signal, timed_out, and capture state before use. Read artifacts before rerunning when output is omitted.",
-    "gh has no TTY: pager=cat; prompts, editors, and browser are disabled. Avoid auth login, browse, --web, --editor, and incomplete create commands; use arguments or stdin.",
-    "With gh, authentication failures are normal nonzero results; aliases, extensions, configuration, and credentials still apply.",
-  ]);
 });
 
 test("gh returns stable validation and asynchronous spawn failures", async () => {

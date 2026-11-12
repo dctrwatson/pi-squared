@@ -668,7 +668,7 @@ test("ask_user clears active state when custom fails", async () => {
   assert.equal(state.active, undefined);
 });
 
-test("ask_user keeps guidance and result envelopes and cancels on session shutdown", async () => {
+test("ask_user keeps result envelopes and cancels on session shutdown", async () => {
   let tool;
   let shutdown;
   registerAskUserTool({
@@ -676,10 +676,6 @@ test("ask_user keeps guidance and result envelopes and cancels on session shutdo
     on(event, handler) { if (event === "session_shutdown") shutdown = handler; },
   });
   assert.equal(tool.name, "ask_user");
-  assert.deepEqual(tool.promptGuidelines, [
-    "Use ask_user only when required information or a decision cannot be safely inferred.",
-    "Do not use ask_user to request passwords, access tokens, or other secrets.",
-  ]);
   let component;
   const context = createContext((factory) => new Promise((resolve) => {
     component = factory({ terminal: { rows: 24 }, requestRender() {} }, theme, keybindings, resolve);

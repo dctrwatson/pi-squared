@@ -1,14 +1,15 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { fileURLToPath } from "node:url";
+import { dirname, join } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { gzipSync } from "node:zlib";
 import {
   InMemoryCredentialStore, fauxProvider, fauxAssistantMessage, fauxToolCall,
 } from "@earendil-works/pi-ai";
 import {
-  DefaultResourceLoader, ModelRuntime, SessionManager, SettingsManager, createAgentSession,
+  DefaultResourceLoader, ModelRuntime, SessionManager, SettingsManager, createAgentSession, loadSkillsFromDir,
 } from "@earendil-works/pi-coding-agent";
 import { createCodemodeExtension } from "../../node_modules/@earendil-works/pi-coding-agent/dist/extensions/codemode/index.js";
 import { ArtifactResolutionError, createArtifactReadTool } from "../../extensions/agent-tools/artifact-read.ts";
@@ -144,7 +145,15 @@ async function makeHarness(t, fixtures) {
     };
   };
   const baseReadTool = createArtifactReadTool({ resolveArtifact });
-  const captureReadTool = createCaptureReadTool({ resolveArtifact });
+  const baseCaptureReadTool = createCaptureReadTool({ resolveArtifact });
+  const captureInputs = [];
+  const captureReadTool = {
+    ...baseCaptureReadTool,
+    async execute(toolCallId, input, signal, onUpdate, context) {
+      captureInputs.push(structuredClone(input));
+      return baseCaptureReadTool.execute(toolCallId, input, signal, onUpdate, context);
+    },
+  };
   const readTool = {
     ...baseReadTool,
     defaultActive: true,
@@ -210,7 +219,7 @@ async function makeHarness(t, fixtures) {
     return result;
   }
 
-  return { run, pageStarts, resolutionCounts };
+  return { run, pageStarts, resolutionCounts, captureInputs };
 }
 
 function returnedValue(result) {
@@ -228,172 +237,124 @@ function storedEnvelopeScript(envelope, selection) {
     ${selectionWrite} return "saved";`;
 }
 
-test("codemode capture guide uses observed JSON Pointers and never reruns the source query", async () => {
+test("codemode capture resources have skill metadata and valid references", async () => {
   const skill = await readFile(SKILL_PATH, "utf8");
-  const reference = await readFile(REFERENCE_PATH, "utf8");
-  const batchGuide = await readFile(BATCH_CHECKPOINTS_PATH, "utf8");
-  const advancedReference = await readFile(ADVANCED_REFERENCE_PATH, "utf8");
-  const reducers = await readFile(REDUCERS_PATH, "utf8");
-  const analysisReference = await readFile(ANALYSIS_REFERENCE_PATH, "utf8");
-  const consumerGuide = await readFile(CONSUMER_SEARCH_PATH, "utf8");
-  assert.match(skill, /^---\nname: codemode\ndescription: .+\n---/);
-  assert.match(skill, /references\/capture-decoding\.md/);
-  assert.match(skill, /references\/capture-reducers\.md/);
-  assert.match(skill, /references\/capture-analysis\.md/);
-  assert.match(skill, /host-approved `artifact_read` route/);
-  assert.match(skill, /advanced decoder/);
-  assert.match(skill, /references\/store-state\.md/);
-  assert.match(skill, /references\/consumer-search\.md/);
-  assert.match(skill, /small checkpoint, not an evidence cache/);
-  assert.match(skill, /project observed leaf fields first/);
-  assert.match(skill, /Keep only those facts with capture state, producer coverage, missing metadata, and provenance/);
-  assert.match(skill, /store\("saved-query-facts", facts\)/);
-  assert.match(skill, /ALL_TOOLS\.some\(\(\{ name \}\) => name === "capture_read"\)/);
-  assert.match(skill, /await describeTool\("capture_read"\)/);
-  assert.match(skill, /tools\.capture_read\(\{ saved_capture:/);
-  assert.match(skill, /Default `bash`, `git`, and `gh` results are not saved envelopes/);
-  assert.match(skill, /does not register them/);
-  assert.doesNotMatch(skill, /Read \[the capture-decoding reference\].*before decoding/);
-  assert.doesNotMatch(skill, /Read \[the state guide\].*before saving/);
-  assert.match(skill, /references\/batch-checkpoints\.md/);
-  assert.doesNotMatch(skill, /selectedKeys|compactOutcome|262144/);
-  const skillScripts = [...skill.matchAll(/```js\n([\s\S]*?)\n```/g)].map((match) => match[1]);
-  assert.equal(skillScripts.length, 3);
-  assert.match(skillScripts[0], /details, is_error: processEnvelope\.is_error/);
-  assert.match(skillScripts[0], /failure_display: processEnvelope\.preview/);
-  assert.doesNotMatch(skillScripts[0], /\bpreview:/);
-  assert.match(skillScripts[1], /ALL_TOOLS\.some/);
-  assert.match(skillScripts[1], /await describeTool\("capture_read"\)/);
-  assert.match(skillScripts[1], /tools\.capture_read\(\{ saved_capture:/);
-  assert.match(skillScripts[2], /project: \{ fields: \{ id: "\/id", type: "\/type", value: "\/value" \}/);
-  assert.match(skillScripts[2], /rows: projection\.items/);
-  assert.match(skillScripts[2], /store\("saved-query-facts", facts\)/);
-  const batchScripts = [...batchGuide.matchAll(/```js\n([\s\S]*?)\n```/g)].map((match) => match[1]);
-  assert.equal(batchScripts.length, 1);
-  const batch = batchScripts[0];
-  assert.match(batch, /const selectedKeys = \["branch-a"\]/);
-  assert.match(batch, /await describeTool\(tool\)/);
-  assert.ok(batch.indexOf("await describeTool(tool)") < batch.indexOf("tools[tool](args)"),
-    "tool metadata preflight precedes every branch dispatch");
-  assert.match(batch, /envelope\.is_error === true \|\| envelope\.ok === false \|\| details\.ok === false/);
-  assert.match(batch, /process\.exit_code !== 0/);
-  assert.match(batch, /state: "settled"/);
-  assert.match(batch, /state: "error"/);
-  assert.match(batch, /state: "unexecuted"/);
-  assert.match(batch, /!terminal\.includes\(checkpoint\.status\[key\]\?\.state\)/);
-  assert.match(batch, /compactOutcome\(result, branch\)/);
-  assert.match(batch, /JSON\.stringify\(projected\)\.length > 262144/);
-  assert.ok(batch.indexOf("await describeTool(tool)") < batch.indexOf('store("saved-query-batch", projected)'),
-    "metadata preflight precedes the native store reservation");
-  assert.ok(batch.indexOf('store("saved-query-batch", projected)') < batch.indexOf("tools[tool](args)"),
-    "the projected checkpoint reserves total capacity before dispatch");
-  assert.match(batch, /store reservation failed; no branches dispatched/);
-  assert.match(batch, /Native store\(\) checks both caps before changing its value or pending write/);
-  assert.match(batchGuide, /1,048,576-character total limit, including key text/);
-  assert.match(batchGuide, /Pi exposes no key-list or total-size API/);
-  assert.match(batch, /Replace the reserved projection; no early return may commit its placeholder outcomes/);
-  assert.doesNotMatch(batch, /\b(?:stdout_text|preview|records)\s*:/);
-  assert.doesNotMatch(batch, /String\(error\)|error\.message/);
-  assert.match(batch, /store\("saved-query-batch", checkpoint\)/);
-  assert.match(batchGuide, /`completed\[key\]` is a bounded process\/status summary, not an evidence cache/);
-  assert.match(batchGuide, /`settled` means the nested call returned, not that execution or evidence succeeded/);
-  assert.match(batchGuide, /Recover a failed or cancelled read only after reviewing its saved status/);
-  assert.match(batchGuide, /Check outer `details\.calls`; when it explicitly says `cancelled`/);
-  assert.match(batchGuide, /store writes roll back/);
-  assert.match(reference, /store-state\.md/);
-  assert.match(reference, /only for store limits, cleanup, or recovery/);
-  assert.match(reference, /format: "jsonl"/);
-  assert.match(reference, /gzip_field:\s*\{\s*pointer:/);
-  assert.match(stateGuide, /Compaction and session resume keep the values/);
-  assert.match(stateGuide, /Failed scripts commit no\s+store writes, including deletions/);
-  assert.match(stateGuide, /262,144 JSON characters per value and 1,048,576 characters/);
-  assert.match(stateGuide, /no store\s+key-list or total-size API/);
-  assert.match(stateGuide, /`details\.ok === true` does not prove process success/);
-  assert.match(stateGuide, /failure_display/);
-  assert.match(stateGuide, /details\.error\.message\.length > 0/);
-  assert.match(stateGuide, /artifact\.stderr_path\.length > 0/);
-  assert.match(stateGuide, /Keep it opaque; do\s+not parse it as query data/);
-  assert.doesNotMatch(stateGuide, /PlanetScale|psmetrics/i);
-  assert.match(skill, /do not guess its schema/i);
-  assert.doesNotMatch(`${skill}\n${reference}\n${batchGuide}`, /PlanetScale|psmetrics/i);
-  assert.match(reference, /Set `saved-query-selection` only after inspecting the saved JSON document or its\s+producer schema/);
-  assert.match(reference, /`status\.process` is `ok`, `failed`, or `unknown`/);
-  assert.match(reference, /These are separate/);
-  assert.match(reference, /A failed read has no rows and does not mean an empty result/);
-  assert.match(reference, /capture_ref/);
-  assert.match(reference, /PROVENANCE_CHANGED/);
-  assert.match(reference, /does\s+not run the source query/);
-  assert.match(reference, /capture-decoding-advanced\.md/);
-  assert.match(reference, /plain decoder output under `saved-query-capture`/);
-  assert.doesNotMatch(reference, /store\("saved-query-evidence", decoded\)/);
-  assert.match(reducers, /specialized reducer evidence uses\s+`load\("saved-query-evidence"\)`/);
-  assert.match(reducers, /only for\nstore limits, cleanup, or recovery beyond the small checkpoint/);
-  assert.match(reference, /12 KiB of original process metadata/);
-  assert.match(reference, /`output_limit`/);
-  assert.match(reference, /`FILE_CHANGED`/);
-  assert.match(reference, /`CAPTURE_TOO_LARGE`/);
-  assert.match(reference, /`document\.rows\.state` is `array`, `missing`, or `wrong_type`/);
-  assert.match(reference, /cannot be assigned a bounded group\s+identity, the reducer sets `groups_complete` false and suppresses every group/s);
-  assert.match(advancedReference, /EOF\/provenance decoder template reads the saved checkpoint only/);
-  assert.match(advancedReference, /`rows` is the full array/);
-  assert.match(advancedReference, /`sourceText` is the complete/);
-  assert.match(advancedReference, /artifact_read/);
-  assert.match(reducers, /capture-decoding-advanced\.md/);
-  assert.doesNotMatch(reducers, /existing capture-decoding script/);
-  assert.match(reducers, /producer_complete` only from an explicit observed producer contract field/);
-  assert.match(reducers, /numeric\s+Unix seconds/);
-  assert.match(reducers, /function checkTemporalMatrix\(/);
-  assert.match(reducers, /32-KiB limit/);
-  assert.match(analysisReference, /native tool result in\s+`details`/);
-  assert.match(analysisReference, /isObject\(details\.process\) \? details\.process : details/);
-  assert.match(analysisReference, /ALL_TOOLS\.some\(\(\{ name \}\) => name === "capture_read"\)/);
-  assert.match(analysisReference, /load\("saved-query-format"\)/);
-  assert.doesNotMatch(analysisReference, /pslogs|psmetrics|PlanetScale/i);
-  assert.match(analysisReference, /tools\.capture_read\(\{ saved_capture: saved, format \}\)/);
-  assert.match(analysisReference, /jsonl_records_complete/);
-  assert.match(analysisReference, /stdout_capture/);
-  assert.match(analysisReference, /marker\.length/);
-  assert.match(analysisReference, /outer-record and nested-\s*argument errors/);
-  assert.match(analysisReference, /returned\s+records with zero successfully loaded arguments/);
-  assert.match(analysisReference, /capture\.state/);
-  assert.match(analysisReference, /30\.870103s/);
-  assert.match(analysisReference, /active\s+scope changes/);
-  assert.match(consumerGuide, /root document is Kubernetes `v1\/List`/);
-  assert.match(consumerGuide, /Item `kind` and `apiVersion` may be present, but are not required/);
-  assert.match(consumerGuide, /rows_pointer: "\/items"/);
-  assert.match(consumerGuide, /identity_pointers/);
-  assert.match(consumerGuide, /decoder preserves `details\.request`/);
-  assert.match(consumerGuide, /decoded\?\.request\?\.started_at/);
-  assert.match(consumerGuide, /decoded\.request\.argv/);
-  assert.match(consumerGuide, /command_prefix/);
-  assert.match(consumerGuide, /request_suffix/);
-  assert.match(consumerGuide, /Verify `command_prefix` independently from saved argv/);
-  assert.match(consumerGuide, /Read the exact `request_suffix` from saved `request\.argv` or a producer contract/);
-  assert.match(consumerGuide, /all_namespaces: true, namespace: null/);
-  assert.match(consumerGuide, /incomplete identity in another namespace does not make the selected search unknown/);
-  assert.match(consumerGuide, /saved-consumer-config/);
-  assert.match(consumerGuide, /Do not rerun the setup after an index is valid/);
-  assert.match(consumerGuide, /process start time, not an API observation timestamp/);
-  assert.match(consumerGuide, /matchExpressions/);
-  assert.match(consumerGuide, /Pending and Unknown Pods count as current/);
-  assert.match(consumerGuide, /does not rule out consumers outside their verified command prefix/);
+  const { skills, diagnostics } = loadSkillsFromDir({ dir: dirname(SKILL_PATH), source: "path" });
+  assert.deepEqual(diagnostics, []);
+  assert.equal(skills.length, 1);
+  assert.equal(skills[0].name, "codemode");
+  assert.ok(skills[0].description.trim().length > 0);
+  assert.equal(skills[0].filePath, SKILL_PATH);
+  const references = [...skill.matchAll(/\[[^\]]+\]\(([^)]+)\)/g)].map((match) => match[1]);
+  const paths = [];
+  for (const reference of references) {
+    const path = new URL(reference, pathToFileURL(SKILL_PATH));
+    path.hash = "";
+    assert.equal((await stat(path)).isFile(), true, reference);
+    paths.push(fileURLToPath(path));
+  }
+  for (const path of [REFERENCE_PATH, BATCH_CHECKPOINTS_PATH, ADVANCED_REFERENCE_PATH, REDUCERS_PATH,
+    ANALYSIS_REFERENCE_PATH, STATE_PATH, CONSUMER_SEARCH_PATH]) {
+    assert.ok(paths.includes(path), path);
+  }
+});
 
-  const codeBlocks = [...reference.matchAll(/```js\n([\s\S]*?)\n```/g)];
-  assert.equal(codeBlocks.length, 3);
-  const script = codeBlocks[0][1];
-  assert.match(script, /load\("saved-query-envelope"\)/);
-  assert.match(script, /load\("saved-query-selection"\)/);
-  assert.match(script, /tools\.capture_read\(/);
-  assert.match(script, /project:/);
-  assert.match(script, /reduce:/);
-  assert.doesNotMatch(script, /artifact_read|JSON\.parse\(saved\.preview\)|tools\.(?:query|run_query)\(/);
-  assert.match(codeBlocks[1][1], /format: "jsonl"/);
-  assert.match(codeBlocks[1][1], /group_pointer: "\/labels\/caller"/);
-  assert.match(codeBlocks[2][1], /gzip_field: \{/);
-  assert.match(codeBlocks[2][1], /max_decoded_bytes: 256 \* 1024/);
-  assert.match(codeBlocks[2][1], /start_byte: 0/);
-  assert.match(codeBlocks[2][1], /max_bytes: 16 \* 1024/);
-  assert.match(codeBlocks[2][1], /decoded\.document\.gzip_field/);
+test("capture-decoding examples execute selections, JSONL reductions, and gzip pages", async (t) => {
+  const reference = await readFile(REFERENCE_PATH, "utf8");
+  const scripts = [...reference.matchAll(/```js\n([\s\S]*?)\n```/g)].map((match) => match[1]);
+  assert.equal(scripts.length, 3);
+  const metric = { name: "requests", unit: "count" };
+  const rows = [
+    { timestamp: "2025-01-02T03:04:05Z", value: 7, metric },
+    { timestamp: "2025-01-02T03:04:06Z", value: 3, metric },
+  ];
+  const records = [
+    { time: "2025-01-02T03:04:05Z", labels: { caller: "api" }, duration_ms: 7 },
+    { time: "2025-01-02T03:04:06Z", labels: { caller: "api" }, duration_ms: 3 },
+  ];
+  const text = "é😀".repeat(3_000);
+  const fixtures = [
+    { id: "123e4567-e89b-42d3-a456-426614174160", capture: "complete",
+      documentBytes: JSON.stringify({ result: { items: rows } }) },
+    { id: "123e4567-e89b-42d3-a456-426614174161", capture: "complete",
+      documentBytes: `${records.map((record) => JSON.stringify(record)).join("\n")}\n` },
+    { id: "123e4567-e89b-42d3-a456-426614174162", capture: "complete",
+      documentBytes: JSON.stringify({ payload: { compressed: gzipSync(text).toString("base64") } }) },
+  ];
+  const harness = await makeHarness(t, fixtures);
+  const selection = { rows_pointer: "/result/items" };
+  for (const [index, fixture] of fixtures.entries()) {
+    const envelope = makeEnvelope({ ...fixture });
+    const stored = await harness.run(storedEnvelopeScript(envelope, index === 0 ? selection : undefined));
+    assert.deepEqual(stored.details.calls, []);
+    const result = await harness.run(scripts[index]);
+    assert.deepEqual(result.details.calls.map(({ name }) => name), ["capture_read"]);
+    const input = harness.captureInputs.at(-1);
+    assert.deepEqual(input.saved_capture.details, envelope.details);
+    const output = returnedValue(result);
+    if (index < 2) {
+      assert.equal(output.read_ok, true);
+      assert.equal(output.capture.saved_eof, true);
+      assert.equal(output.document.rows.count, 2);
+      assert.equal(output.document.rows.projection.scan_complete, true);
+      assert.equal(output.document.rows.projection.fields_complete, true);
+      assert.equal(output.document.rows.reduction.groups_complete, true);
+      const reloaded = await harness.run(`return load("saved-query-capture");`);
+      assert.deepEqual(reloaded.details.calls, []);
+      assert.deepEqual(returnedValue(reloaded), output);
+    }
+    if (index === 0) {
+      assert.deepEqual(input.selection, selection);
+      assert.deepEqual(input.project, { fields: { time: "/timestamp", value: "/value" }, limit: 100 });
+      assert.deepEqual(input.reduce, { group_pointer: "/metric", value_pointer: "/value", time_pointer: "/timestamp" });
+      assert.deepEqual(output.document.rows.projection.items, rows.map(({ timestamp, value }) => ({ time: timestamp, value })));
+      assert.deepEqual(output.document.rows.reduction.groups, [{
+        group: metric, count: 2, sum: 10, min: 3, max: 7, positive_count: 2,
+        first_time: rows[0].timestamp, last_time: rows[1].timestamp, invalid_times: 0,
+      }]);
+    } else if (index === 1) {
+      assert.equal(input.format, "jsonl");
+      assert.deepEqual(input.project, { fields: { time: "/time", caller: "/labels/caller" }, limit: 100 });
+      assert.deepEqual(input.reduce, { group_pointer: "/labels/caller", value_pointer: "/duration_ms" });
+      assert.deepEqual(output.document.rows.projection.items, records.map(({ time, labels }) => ({ time, caller: labels.caller })));
+      assert.deepEqual(output.document.rows.reduction.groups, [
+        { group: "api", count: 2, sum: 10, min: 3, max: 7, positive_count: 2 },
+      ]);
+      assert.equal(output.document.jsonl.records_complete, true);
+    } else {
+      let page = output;
+      let cursor = 0;
+      const chunks = [];
+      for (let count = 0; count < 3; count++) {
+        const currentInput = harness.captureInputs.at(-1);
+        assert.deepEqual(currentInput.saved_capture, input.saved_capture);
+        assert.deepEqual(currentInput.gzip_field, {
+          pointer: "/payload/compressed", max_decoded_bytes: 256 * 1024,
+          start_byte: cursor, max_bytes: 16 * 1024,
+        });
+        assert.equal(page.start_byte, cursor);
+        assert.equal(page.total_decoded_bytes, Buffer.byteLength(text));
+        assert.equal(page.crc_verified, true);
+        assert.deepEqual(page.provenance, output.provenance);
+        const end = cursor + Buffer.byteLength(page.text);
+        assert.equal(page.next_start_byte, page.eof ? null : end);
+        chunks.push(page.text);
+        cursor = end;
+        if (page.eof) break;
+        // Keep the example unchanged except for its documented continuation cursor.
+        const continuation = scripts[index].replace("start_byte: 0,", `start_byte: ${cursor},`);
+        const next = await harness.run(continuation);
+        assert.deepEqual(next.details.calls.map(({ name }) => name), ["capture_read"]);
+        page = returnedValue(next);
+      }
+      assert.equal(page.eof, true);
+      assert.equal(chunks.length, 2);
+      assert.equal(cursor, Buffer.byteLength(text));
+      assert.deepEqual(Buffer.from(chunks.join("")), Buffer.from(text));
+    }
+  }
+  assert.equal(harness.captureInputs.length, 4);
+  assert.deepEqual(fixtures.map(({ id }) => harness.resolutionCounts.get(id)), [1, 1, 2]);
 });
 
 test("short skill recipe checkpoints and reads a capture through the callable helper", async (t) => {
@@ -625,11 +586,6 @@ test("advanced saved-capture template exposes full rows and exact text only afte
   const blocks = [...advancedReference.matchAll(/```js\n([\s\S]*?)\n```/g)];
   assert.equal(blocks.length, 1);
   const decoder = blocks[0][1];
-  assert.match(decoder, /meta\.next_start_byte/);
-  assert.match(decoder, /FILE_CHANGED/);
-  assert.match(decoder, /PROVENANCE_CHANGED/);
-  assert.match(decoder, /CAPTURE_TOO_LARGE/);
-  assert.doesNotMatch(decoder, /JSON\.parse\(saved\.preview\)|tools\.(?:query|run_query)\(/);
   const script = decoder.replace("return decoded;", `decoded.advanced_probe = { row_count: rows.length, source_text_bytes: utf8ByteLength(sourceText) }; return decoded;`);
   const result = await harness.run(script);
   assert.ok(result.details.calls.length > 1, "the saved artifact is read in bounded byte pages");
@@ -650,19 +606,6 @@ test("codemode replays all-namespace StatefulSet and namespaced Pod List capture
   const blocks = [...guide.matchAll(/```js\n([\s\S]*?)\n```/g)].map((match) => match[1]);
   assert.equal(blocks.length, 3);
   const [selectionScript, checkpointScript, searchHelper] = blocks;
-  assert.match(selectionScript, /rows_pointer: "\/items"/);
-  assert.match(selectionScript, /selector: "\/spec\/selector"/);
-  assert.match(selectionScript, /labels: "\/metadata\/labels"/);
-  assert.match(selectionScript, /store\("saved-consumer-config"/);
-  assert.match(checkpointScript, /store\(indexKey, undefined\);\s*const decoded = await tools\.capture_read/);
-  assert.match(checkpointScript, /if \(!decoded\.read_ok\) return decoded/);
-  assert.match(checkpointScript, /store\(indexKey, decoded\)/);
-  assert.match(checkpointScript, /row_count: compactRows\?\.count/);
-  assert.doesNotMatch(checkpointScript, /document:|rows:|labels:/);
-  assert.match(searchHelper, /sameArgv/);
-  assert.match(searchHelper, /selection\.all_namespaces/);
-  assert.doesNotMatch(searchHelper, /tools\.(?:query|run_query)\(/);
-
   const statefulsetItems = [
     { apiVersion: "apps/v1", kind: "StatefulSet", metadata: { namespace: "payments", name: "api" },
       spec: { replicas: 2, selector: { matchLabels: { app: "api", tier: "frontend" }, matchExpressions: [] } },
@@ -1334,7 +1277,6 @@ test("codemode reconstructs exact structured byte payloads across numbers and UT
   assert.equal(parsed.n, Number(number));
   assert.equal(parsed.unicode, "😀");
   assert.equal(output.counted_bytes, 6);
-  assert.doesNotMatch(script, /TextEncoder|Buffer\./);
 });
 
 test("codemode metric and JSONL reducers store bounded evidence for tool-free follow-up", async (t) => {
@@ -1342,9 +1284,6 @@ test("codemode metric and JSONL reducers store bounded evidence for tool-free fo
   const blocks = [...reference.matchAll(/```js\n([\s\S]*?)\n```/g)].map((match) => match[1]);
   assert.equal(blocks.length, 6);
   const helpers = blocks[0];
-  assert.doesNotMatch(helpers, /\b(?:TextEncoder|Buffer)\b/);
-  assert.match(reference, /load\("saved-query-evidence"\)/);
-  assert.match(reference, /Do not save the raw\s+capture or\s+call the source query again/);
 
   const rows = [
     { source: "metric-query-a", name: "requests", value: 10, labels: { device: "disk0", signal: "limit" }, timestamp: "2025-01-02T03:04:05Z" },
@@ -1470,9 +1409,6 @@ test("codemode metric and JSONL reducers store bounded evidence for tool-free fo
 test("codemode reduces 172-pod histories, all 177 series, and duplicate observed events", async (t) => {
   const reference = await readFile(REDUCERS_PATH, "utf8");
   const helpers = [...reference.matchAll(/```js\n([\s\S]*?)\n```/g)][0][1];
-  assert.match(helpers, /function reduceTemporalMatrix\(/);
-  assert.match(reference, /temporal-matrix-evidence\/v1/);
-  assert.match(reference, /`event_count` is\s+always incomplete/);
 
   const window = { from: "2026-09-30T23:33:57Z", to: "2026-10-07T23:33:57Z" };
   const historySeries = Array.from({ length: 172 }, (_, pod) => ({

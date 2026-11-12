@@ -169,7 +169,7 @@ async function removeArtifact(result) {
   if ((result.process ?? result).artifact) await rm((result.process ?? result).artifact.directory, { recursive: true, force: true });
 }
 
-test("git exposes typed snake_case inputs and concise host-behavior guidance", () => {
+test("git exposes typed snake_case inputs and argument preparation", () => {
   const tool = gitModule.createAgentGitTool();
   assert.equal(tool.parameters.properties.args.type, "array");
   assert.equal(tool.parameters.properties.args.items.type, "string");
@@ -178,12 +178,6 @@ test("git exposes typed snake_case inputs and concise host-behavior guidance", (
   assert.equal(tool.parameters.properties.timeout_seconds.type, "number");
   assert.equal("timeout" in tool.parameters.properties, false);
   assert.equal(typeof tool.prepareArguments, "function");
-  assert.deepEqual(tool.promptGuidelines, [
-    "With git or gh, check exit_code, signal, timed_out, and capture state before use. Read artifacts before rerunning when output is omitted.",
-    "git has no TTY: pagers, prompts, askpass, editors, and browser use are disabled. Avoid interactive modes and input-dependent hooks; use flags for messages and choices.",
-    "git disables color and columns, and uses the C locale for diagnostics. Use options for stable formats.",
-    "Other git configuration, aliases, hooks, helpers, and credentials still apply.",
-  ]);
 });
 
 test("git returns stable validation failures before process start", async () => {

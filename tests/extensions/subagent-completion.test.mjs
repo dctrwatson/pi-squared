@@ -11,19 +11,8 @@ function appendedSystemPrompt(args) {
 }
 function occurrences(text, value) { return text.split(value).length - 1; }
 
-test("completion guidance requires one final report and exact findings in result", () => {
+test("completion guidance stays within its byte budget", () => {
   assert.ok(Buffer.byteLength(SUBAGENT_COMPLETION_GUIDANCE) <= 2_600);
-  assert.match(SUBAGENT_COMPLETION_GUIDANCE, /Call subagent_report once when finished; do not continue the task after reporting/);
-  assert.match(SUBAGENT_COMPLETION_GUIDANCE, /exact requested findings or output format in result/);
-  assert.match(SUBAGENT_COMPLETION_GUIDANCE, /Report fields do not authorize extra work/);
-  assert.match(SUBAGENT_COMPLETION_GUIDANCE, /completed review can find defects/);
-  assert.match(SUBAGENT_COMPLETION_GUIDANCE, /Never call an unrun check passed/);
-  assert.match(SUBAGENT_COMPLETION_GUIDANCE, /Read omitted output before relying on it/);
-  assert.match(SUBAGENT_COMPLETION_GUIDANCE, /Negative Knowledge after success.*FAILED, RULED_OUT, INCONCLUSIVE, or REJECTED/);
-  assert.match(SUBAGENT_COMPLETION_GUIDANCE, /No reproduction does not show no bug/);
-  assert.match(SUBAGENT_COMPLETION_GUIDANCE, /On follow-up.*requested sections or new evidence/);
-  assert.match(SUBAGENT_COMPLETION_GUIDANCE, /DETAILS_AVAILABLE:.*Length alone is not a blocker/s);
-  assert.doesNotMatch(SUBAGENT_COMPLETION_GUIDANCE, /Cursor|400 lines|16 KiB|work budget|transcript handoff/);
 });
 
 test("details marker parser accepts only a leading section index", () => {
@@ -57,7 +46,6 @@ test("fresh, forked, restored, and persona-less children receive completion guid
     assert.equal(prompt, formatSubagentContinuityPrompt(options.sessionName, purpose, lifetime, options.mode));
     assert.equal(occurrences(prompt, SUBAGENT_COMPLETION_GUIDANCE), 1);
     assert.equal(args[args.indexOf("--system-prompt") + 1], `${persona.systemPrompt}\n`);
-    if (options.mode === "fork") assert.match(prompt, /Inherited parent history is background/);
   }
   assert.equal(appendedSystemPrompt(buildSubagentProcessArgs({ mode: "fresh" })), SUBAGENT_COMPLETION_GUIDANCE);
 });

@@ -10,6 +10,16 @@ Support only MacOS and Linux.
 
 Do not use the `.pi` directory in this repo.
 
+## Tests
+
+- Test behavior and stable contracts, not incidental prose in skills, prompts, tool
+  descriptions, or UI text. Each exact-text assertion must protect a documented
+  contract, such as protocol literals or byte-for-byte content delivery. Make that
+  contract clear in the test. Do not replace wording checks with looser regular expressions.
+- Check resource metadata, references, loading, and executable examples. Test safety
+  through enforced behavior, not the presence of warning text. Text assertions and
+  scripted model responses do not prove that a model follows instructions.
+
 ## TypeScript and code quality
 
 Use the [Google TypeScript Style Guide](https://google.github.io/styleguide/tsguide.html)

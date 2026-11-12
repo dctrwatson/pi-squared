@@ -47,7 +47,6 @@ for (const [name, create] of Object.entries(factories)) {
     assert.equal(schema.type, "integer");
     assert.equal(schema.minimum, 2000);
     assert.equal(schema.maximum, 40960);
-    assert.match(schema.description, /default: 8192; range: 2000 through 40960/);
     for (const value of [undefined, null]) {
       const input = { ...required, max_output_bytes: value };
       assert.deepEqual(tool.prepareArguments(input), required);

@@ -1,3 +1,5 @@
+import { loadSkillsFromDir } from "@earendil-works/pi-coding-agent";
+
 import {
   test,
   assert,
@@ -11,6 +13,7 @@ import {
   writeFile,
   hostname,
   tmpdir,
+  dirname,
   join,
   resolve,
   WorkspaceService,
@@ -32,13 +35,13 @@ import {
   mapWorkspace,
 } from "./workspace-test-support.mjs";
 
-test("workspace PM guidance keeps record writes and commits within assigned ownership", async () => {
-  const skill = await readFile(WORKSPACE_PM_SKILL_PATH, "utf8");
-  assert.match(skill, /only within assigned PM ownership/);
-  assert.match(skill, /Read-only or source-only helpers return proposed record updates to the parent/);
-  assert.match(skill, /no additional write, commit, or lifecycle authority/);
-  assert.match(skill, /Commit owned PM changes separately when authorized/);
-  assert.match(skill, /source repository, not `\.\.\/pm`/);
+test("workspace PM skill loads through native discovery", () => {
+  const { skills, diagnostics } = loadSkillsFromDir({ dir: dirname(WORKSPACE_PM_SKILL_PATH), source: "local" });
+  assert.deepEqual(diagnostics, []);
+  assert.equal(skills.length, 1);
+  assert.equal(skills[0].name, "workspace-pm");
+  assert.ok(skills[0].description.length > 0);
+  assert.equal(skills[0].filePath, WORKSPACE_PM_SKILL_PATH);
 });
 
 test("primary branch round trips resume the mapped central session", async () => {
@@ -338,9 +341,24 @@ test("an active managed workspace appends stable guidance and exposes PM", async
     await sessionStart({}, ctx);
 
     assert.deepEqual(resourcesDiscover({}, ctx), { skillPaths: [WORKSPACE_PM_SKILL_PATH] });
-    const promptEvent = { systemPrompt: "Pi base\n\nUser addendum", systemPromptOptions: { sections: {} } };
+    const promptEvent = {
+      systemPrompt: "Pi base\n\nUser addendum",
+      systemPromptOptions: { sections: { earlier: "Earlier extension" } },
+    };
     assert.equal(beforeAgentStart(promptEvent, ctx), undefined);
-    assert.equal(promptEvent.systemPromptOptions.sections.workspace, "## Workspace coding guidance\n\n- Work only in the agreed repositories, checkouts, and scope. A prepared workspace or tool access does not expand authority.\n- Read repository guidance and inspect Git status before you edit.\n- Preserve unrelated and concurrent changes. Do not overwrite, revert, or reformat them.\n- Use targeted reads and searches. Read more context only when needed.\n- Run validation that meets repository requirements and fits the change. Report verified results, checks not run, and limits.\n\nActive workspace PM: `../pm`. Load `workspace-pm` for durable project records.");
+    const guidance = promptEvent.systemPromptOptions.sections.workspace;
+    assert.equal(typeof guidance, "string");
+    // These are resource references, not the surrounding guidance prose.
+    assert.ok(guidance.includes("../pm"));
+    assert.ok(guidance.includes("workspace-pm"));
+    assert.equal(promptEvent.systemPrompt, "Pi base\n\nUser addendum");
+    assert.equal(promptEvent.systemPromptOptions.sections.earlier, "Earlier extension");
+    for (const livePath of [created.record.cwd, created.record.session]) {
+      assert.equal(guidance.includes(livePath), false, "guidance excludes live workspace paths");
+    }
+    const nextEvent = { systemPrompt: "Changed addendum", systemPromptOptions: { sections: {} } };
+    beforeAgentStart(nextEvent, ctx);
+    assert.equal(nextEvent.systemPromptOptions.sections.workspace, guidance, "guidance is stable across turns");
     assert.equal(appended.at(-1)?.type, "pi-workspace");
     assert.deepEqual(notifications, []);
 
@@ -422,7 +440,10 @@ test("managed workspace reload preserves its lease", async () => {
     assert.deepEqual(resourcesDiscover({}, ctx), { skillPaths: [] });
     const promptEvent = { systemPrompt: "Base prompt", systemPromptOptions: { sections: {} } };
     assert.equal(beforeAgentStart(promptEvent, ctx), undefined);
-    assert.equal(promptEvent.systemPromptOptions.sections.workspace, "## Workspace coding guidance\n\n- Work only in the agreed repositories, checkouts, and scope. A prepared workspace or tool access does not expand authority.\n- Read repository guidance and inspect Git status before you edit.\n- Preserve unrelated and concurrent changes. Do not overwrite, revert, or reformat them.\n- Use targeted reads and searches. Read more context only when needed.\n- Run validation that meets repository requirements and fits the change. Report verified results, checks not run, and limits.");
+    assert.equal(typeof promptEvent.systemPromptOptions.sections.workspace, "string");
+    assert.equal(promptEvent.systemPromptOptions.sections.workspace.includes("../pm"), false);
+    assert.equal(promptEvent.systemPromptOptions.sections.workspace.includes("workspace-pm"), false);
+    assert.equal(promptEvent.systemPrompt, "Base prompt");
     assert.deepEqual(notifications, []);
     assert.deepEqual(statuses, []);
 

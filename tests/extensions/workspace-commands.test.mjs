@@ -1,4 +1,5 @@
 import { lstat } from "node:fs/promises";
+import { LAUNCH_PI_TOOL } from "../../extensions/workspace/launch-pi.ts";
 
 import {
   test,
@@ -29,7 +30,6 @@ import {
   WORKSPACE_MERGE_FINALIZE_TOOL,
   handleWorkspace,
   picker,
-  WORKSPACE_HELP_TEXT,
   git,
   gitSucceeds,
   repository,
@@ -217,10 +217,11 @@ test("workspace aliases share local completion discovery and side-effect-free he
   };
   await workspaceCommand.handler("--help", helpContext);
   await wsCommand.handler("-h", helpContext);
-  assert.deepEqual(notifications, [
-    [WORKSPACE_HELP_TEXT, "info"],
-    [WORKSPACE_HELP_TEXT, "info"],
-  ]);
+  assert.equal(notifications.length, 2);
+  assert.equal(typeof notifications[0][0], "string");
+  assert.ok(notifications[0][0].length > 0);
+  assert.equal(notifications[0][1], "info");
+  assert.deepEqual(notifications[1], notifications[0], "both aliases deliver the same help");
   assert.equal(serviceCreations, 0);
 
   const values = async (command, prefix) => {
@@ -314,21 +315,6 @@ test("workspace aliases share local completion discovery and side-effect-free he
   assert.equal(failureDiscoveries, 1);
 });
 
-test("create_workspace describes managed state and excludes plain worktree requests", () => {
-  const tools = new Map();
-  workspaceExtension({
-    on() {},
-    registerCommand() {},
-    registerTool(tool) { tools.set(tool.name, tool); },
-  });
-  const tool = tools.get(CREATE_WORKSPACE_TOOL);
-  assert.ok(tool);
-  assert.match(tool.description, /inactive managed Pi workspace/);
-  assert.match(tool.description, /Git worktree, bound Pi session, and PM repository/);
-  assert.match(tool.description, /only when a workspace is explicitly requested/);
-  assert.match(tool.description, /plain Git worktree, use git worktree/);
-});
-
 test("create_workspace creates an inactive worktree and links an external PM worktree", async () => {
   const root = await repository();
   const pm = await repository();
@@ -358,7 +344,8 @@ test("create_workspace creates an inactive worktree and links an external PM wor
     assert.equal(await realpath(pmPath), pmRoot);
     assert.equal(git(root, "-C", result.details.cwd, "branch", "--show-current"), "feature/tool");
     assert.equal((await (await service.state()).readLease(result.details.session)), undefined);
-    assert.match(result.content[0].text, /Use launch_pi/);
+    assert.ok(result.content[0].text.includes(result.details.cwd));
+    assert.ok(result.content[0].text.includes(LAUNCH_PI_TOOL));
 
     await writeFile(join(result.details.cwd, "feature.txt"), "feature\n");
     git(result.details.cwd, "add", "feature.txt");
@@ -433,8 +420,10 @@ test("/ws merge starts an agent commit workflow and enables its guarded finalize
 
     assert.deepEqual(notifications, []);
     assert.equal(messages.length, 1);
-    assert.match(messages[0], /Group the work into logical commits/);
-    assert.match(messages[0], /fast-forward merge into main/);
+    // Check delivered branch refs and the tool identifier, not commit instructions.
+    assert.ok(messages[0].includes(created.record.branch));
+    assert.ok(messages[0].includes("main"));
+    assert.ok(messages[0].includes(WORKSPACE_MERGE_FINALIZE_TOOL));
     assert.ok(activeTools.includes(WORKSPACE_MERGE_FINALIZE_TOOL));
     const finalizer = tools.get(WORKSPACE_MERGE_FINALIZE_TOOL);
     assert.ok(finalizer);

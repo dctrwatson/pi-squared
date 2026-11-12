@@ -194,9 +194,3 @@ test("a session change during PR lookup prevents a link and restores PR config",
     await removeRepository(fixture.root);
   }
 });
-
-test("publish-pr guidance links a created PR without repeating creation after a link failure", async () => {
-  const skill = await readFile(new URL("../../skills/publish-pr/SKILL.md", import.meta.url), "utf8");
-  assert.match(skill, /After creation, call `workspace_link_pr` with the returned URL when the tool and URL are available/);
-  assert.match(skill, /If linking fails, report it; do not repeat PR creation/);
-});

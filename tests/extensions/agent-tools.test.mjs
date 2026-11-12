@@ -1,9 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtemp, mkdir, readFile, realpath, rm, truncate, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, realpath, rm, truncate, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { fileURLToPath } from "node:url";
 import { createExtensionRuntime, ExtensionRunner } from "@earendil-works/pi-coding-agent";
 import { validateToolArguments } from "@earendil-works/pi-ai";
 
@@ -678,23 +677,8 @@ test("read bounds generated model-visible errors", async () => {
   });
 });
 
-test("read metadata omits revisions", () => {
+test("read schema omits revisions and exposes line-number control", () => {
   const tool = readModule.createAgentReadTool();
   assert.equal("expected_revision" in tool.parameters.properties, false);
-  assert.equal("show_line_numbers" in tool.parameters.properties, true);
-  assert.doesNotMatch(tool.description, /revision/i);
-  assert.doesNotMatch(JSON.stringify(tool.promptGuidelines), /revision/i);
-  assert.match(tool.description, /bounded/);
-  assert.match(tool.description, /Line ranges are inclusive/);
-  assert.match(tool.description, /byte ranges are zero-based and half-open/);
-  assert.match(JSON.stringify(tool.promptGuidelines), /show_line_numbers=false/);
-  assert.match(JSON.stringify(tool.promptGuidelines), /cat -n/);
-  assert.match(JSON.stringify(tool.promptGuidelines), /error\.byte_offset/);
-});
-
-test("read module resolves from the expected extension path", async () => {
-  const path = fileURLToPath(new URL("../../extensions/agent-tools/read.ts", import.meta.url));
-  const source = await readFile(path, "utf8");
-  assert.match(source, /name: "read"/);
-  assert.doesNotMatch(source, /createHash|REVISION_MISMATCH/);
+  assert.equal(tool.parameters.properties.show_line_numbers.type, "boolean");
 });

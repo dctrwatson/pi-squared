@@ -53,7 +53,6 @@ test("bash registers concrete parameter types", () => {
   assert.equal(schema.properties.command.type, "string");
   assert.equal(schema.properties.cwd.type, "string");
   assert.equal(schema.properties.timeout_seconds.type, "number");
-  assert.match(schema.properties.timeout_seconds.description, /default: 120/);
   assert.equal(typeof tool.renderCall, "function");
   assert.equal(typeof tool.renderResult, "function");
 });

@@ -49,7 +49,7 @@ test("web_search sends only the query through the public completion callbacks", 
     assert.equal(options.reasoningEffort, "minimal");
     assert.equal(options.textVerbosity, "low");
     assert.deepEqual(Object.keys(request).sort(), ["messages", "systemPrompt"]);
-    assert.equal(request.systemPrompt, "Search the web. Return a concise factual answer with direct source URLs. Do not make unsupported claims.");
+    assert.equal(typeof request.systemPrompt, "string");
     assert.equal(request.messages.length, 1);
     assert.deepEqual(request.messages[0].content, [{ type: "text", text: query }]);
     assert.equal(request.messages[0].role, "user");

@@ -3,7 +3,6 @@ import assert from "node:assert/strict";
 import { chmod, mkdtemp, mkdir, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { delimiter, dirname, join } from "node:path";
-import { fileURLToPath, pathToFileURL } from "node:url";
 import { accessSync, constants } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { validateToolArguments } from "@earendil-works/pi-ai";
@@ -31,8 +30,6 @@ function nativeExecutable(names) {
 
 const nativeRg = nativeExecutable(["rg"]);
 const nativeFd = nativeExecutable(["fd", "fdfind"]);
-const codingAgentDirectory = dirname(fileURLToPath(import.meta.resolve("@earendil-works/pi-coding-agent")));
-const { createCodemodeToolDefinition } = await import(pathToFileURL(join(codingAgentDirectory, "extensions/codemode/tool.js")).href);
 
 function grepTool(options = {}) {
   return createAgentGrepTool({ executable: nativeRg ?? "/missing/offline-rg", ...options });
@@ -557,48 +554,14 @@ test("search wrappers expose snake_case schemas and rendering hooks", () => {
 
   assert.equal(find.name, "find");
   assert.equal(grep.name, "grep");
-  assert.equal(find.parameters.properties.limit.description, "Preview limit (default: 100)");
-  assert.equal(grep.parameters.properties.limit.description, "Preview limit (content: 50; files/count: 100); not valid for exists");
+  assert.equal(find.parameters.properties.limit.type, "integer");
+  assert.equal(grep.parameters.properties.limit.type, "integer");
   assert.equal(grep.parameters.properties.ignore_case.type, "boolean");
   assert.equal("ignoreCase" in grep.parameters.properties, false);
   assert.equal(typeof find.renderCall, "function");
   assert.equal(typeof find.renderResult, "function");
   assert.equal(typeof grep.renderCall, "function");
   assert.equal(typeof grep.renderResult, "function");
-  assert.match(find.description, /Regular-file results work with read/);
-  assert.match(find.description, /plain-text artifact/);
-  assert.match(grep.description, /paths usable by read/);
-  assert.match(grep.description, /plain-text artifact/);
-  assert.match(find.description, /Preview cap: 50 KiB/);
-  assert.match(grep.description, /Preview cap: 50 KiB; line cap: 500 characters/);
-  assert.match(grep.promptSnippet, /regex or literal/);
-});
-
-test("Pi codemode loadout uses concise search output summaries", () => {
-  const find = createAgentFindTool();
-  const grep = grepTool();
-  const codemode = createCodemodeToolDefinition({ getMode: () => "on" });
-  const tools = [find, grep, codemode];
-  const loadout = {
-    declared: tools,
-    callable: tools,
-    registered: tools,
-    getExposure: () => "direct",
-    getNamespace: () => undefined,
-  };
-  const descriptions = codemode.prepareLoadout(loadout).descriptions;
-  const sharedFields = "error?: { code, message }, result_count?, shown_count?, preview?, capture?, artifact?: { path, metadata_path, format: \"text\", capture, captured_records, captured_bytes, expires_at }, structured_truncated?, structured_record_count?";
-  const expected = {
-    find: `{ ok, tool: "find", ${sharedFields}, records?, result_limit? }`,
-    grep: `{ ok, tool: "grep", ${sharedFields}, mode?, records?, match_limit?, lines_truncated?, total_matching_lines?, captured_matching_lines?, exists?, termination? }`,
-  };
-  for (const [name, summary] of Object.entries(expected)) {
-    const description = descriptions[name];
-    assert.ok(description, `${name} direct description`);
-    const codemodeLine = description.split("\n").find((line) => line.startsWith("Codemode:"));
-    assert.equal(codemodeLine, `Codemode: \`tools.${name}(args)\` resolves to \`${summary}\`.`);
-    assert.doesNotMatch(codemodeLine, /records\??: \[|Type\.Object|Type\.Union|additionalProperties/);
-  }
 });
 
 test("search renderers retain truncation warnings from snake_case details", () => {

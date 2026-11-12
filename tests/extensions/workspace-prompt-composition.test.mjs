@@ -23,6 +23,7 @@ test("workspace guidance composes with later Pi prompt sections", async (t) => {
   const root = await mkdtemp(join(tmpdir(), "pi-workspace-prompt-composition-"));
   t.after(() => rm(root, { recursive: true, force: true }));
   let sessionFile;
+  let workspaceSection;
   const service = {
     git: {
       async tryRun(_args, cwd = root) {
@@ -64,6 +65,7 @@ test("workspace guidance composes with later Pi prompt sections", async (t) => {
     extensionFactories: [
       (pi) => workspaceExtension(pi, { createService: () => service }),
       (pi) => pi.on("before_agent_start", (event) => {
+        workspaceSection = event.systemPromptOptions.sections.workspace;
         event.systemPromptOptions.sections.later_extension = "LATER_EXTENSION_SECTION";
       }),
     ],
@@ -104,8 +106,11 @@ test("workspace guidance composes with later Pi prompt sections", async (t) => {
   assert.deepEqual(errors, []);
   assert.equal(captures.length, 1);
   const { system, text } = captures[0];
-  assert.ok(system.sections.workspace?.includes("Workspace coding guidance"));
-  assert.ok(system.sections.later_extension?.includes("LATER_EXTENSION_SECTION"));
-  assert.ok(text.includes("Work only in the agreed repositories"));
+  // Pi wraps contributed sections; their current content must arrive unchanged.
+  assert.equal(typeof workspaceSection, "string");
+  assert.ok(workspaceSection.length > 0);
+  assert.equal(system.sections.workspace, `<workspace>\n${workspaceSection}\n</workspace>`);
+  assert.equal(system.sections.later_extension, "<later_extension>\nLATER_EXTENSION_SECTION\n</later_extension>");
+  assert.ok(text.includes(workspaceSection));
   assert.ok(text.includes("LATER_EXTENSION_SECTION"));
 });

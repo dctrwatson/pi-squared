@@ -67,12 +67,10 @@ test("one Pi lifecycle tool exposes ordered actions without runtime or result al
   assert.deepEqual(h.tool.parameters.properties.action.enum, ["create", "list", "prompt", "wait", "send", "cancel", "status", "inspect", "stop", "report"]);
   for (const field of ["runtime", "model", "thinking", "profile"]) assert.equal(Object.hasOwn(h.tool.parameters.properties, field), false);
   assert.equal(h.tool.parameters.properties.target_contract.additionalProperties, false);
-  assert.match(h.tool.parameters.properties.wait_for_result.description, /default false/);
   assert.equal(h.tool.parameters.properties.context.maxLength, 8_000);
   assert.deepEqual(h.tool.parameters.properties.wait_for.enum, ["any", "all"]);
   assert.deepEqual([...h.events.keys()], ["tool_result", "before_agent_start", "session_start", "session_tree", "session_shutdown"]);
   const definition = JSON.stringify({ parameters: h.tool.parameters, description: h.tool.description, promptGuidelines: h.tool.promptGuidelines });
-  assert.doesNotMatch(definition, /Cursor|budget|worktree/);
   assert.equal(h.tool.parameters.properties.after.maxLength, 256);
   assert.equal(h.tool.parameters.properties.tool_call_id.maxLength, 256);
   assert.ok(Buffer.byteLength(definition) <= 4_500);
@@ -81,34 +79,34 @@ test("one Pi lifecycle tool exposes ordered actions without runtime or result al
 
 test("tool descriptions show loaded persona context requirements before dispatch", async (t) => {
   const h = await harness(t);
-  assert.match(h.tool.description, /scout first-prompt context: Provide the objective and scope\./);
-  assert.doesNotMatch(h.tool.description, /Inspect only the assigned scope/);
-  const context = h.tool.parameters.properties.context.description;
-  assert.match(context, /First fresh prompt.*after dormant create/);
-  assert.match(context, /required persona context here, not in prompt/);
-  assert.match(context, /Fork satisfies it; later context optional/);
-  assert.match(h.tool.promptGuidelines.join("\n"), /context field, not only in prompt; omit both for dormant create/);
+  const persona = loadSubagentPersonas(join(h.root, "personas")).personas[0];
+  // Each metadata record must keep the persona name with its exact context requirements.
+  assert.ok(h.tool.description.split("\n").some((line) =>
+    line.includes(persona.name) && line.includes(persona.contextRequirements)));
+  // Metadata must not include the persona body.
+  assert.equal(h.tool.description.includes(persona.systemPrompt), false);
 
   const bundled = await harness(t, { personaDirectory: BUNDLED_PERSONA_DIRECTORY });
   for (const persona of loadSubagentPersonas(BUNDLED_PERSONA_DIRECTORY).personas) {
-    assert.ok(bundled.tool.description.includes(`${persona.name} first-prompt context: ${persona.contextRequirements}`));
+    assert.ok(bundled.tool.description.split("\n").some((line) =>
+      line.includes(persona.name) && line.includes(persona.contextRequirements)));
+    assert.equal(bundled.tool.description.includes(persona.systemPrompt), false);
   }
 
   const directory = join(h.root, "optional-context");
   await mkdir(directory);
   await writeFile(join(directory, "explorer.md"), "---\nname: explorer\ndescription: Inspect evidence\n---\nInspect only.\n");
   const optional = await harness(t, { personaDirectory: directory });
-  assert.doesNotMatch(optional.tool.description, /first-prompt context:|Provide the objective/);
-});
+  const optionalPersona = loadSubagentPersonas(directory).personas[0];
+  assert.equal(optionalPersona.contextRequirements, undefined);
+  assert.equal(optional.tool.description.includes(optionalPersona.systemPrompt), false);
 
-test("parent guidance keeps read-only analysis in the primary agent", async (t) => {
-  const h = await harness(t);
-  const guidance = h.tool.promptGuidelines.join("\n");
-  assert.match(guidance, /Select by the delegated output/);
-  assert.match(guidance, /assign explorer bounded evidence collection/);
-  assert.match(guidance, /keep comparisons, diagnosis, and recommendations in the primary agent/);
-  assert.match(guidance, /Do not use worker for investigation alone/);
-  assert.match(guidance, /reviewer is for independent defect review/);
+  const emptyDirectory = join(h.root, "empty-personas");
+  await mkdir(emptyDirectory);
+  assert.deepEqual(loadSubagentPersonas(emptyDirectory).personas, []);
+  const empty = await harness(t, { personaDirectory: emptyDirectory });
+  // A persona without context requirements must add no metadata record.
+  assert.equal(optional.tool.description, empty.tool.description);
 });
 
 test("validation is action-specific and rejects removed or misplaced fields", async (t) => {
@@ -291,21 +289,6 @@ test("persona discovery rejects runtime fields and keeps model defaults and role
   await writeFile(join(directory, "explorer.md"), "---\nname: explorer\ndescription: Local explorer\n---\nInspect only.\n");
   const merged = loadSubagentPersonasFromDirectories([BUNDLED_PERSONA_DIRECTORY, directory]);
   assert.equal(merged.personas.find((persona) => persona.name === "explorer").description, "Local explorer");
-});
-
-test("bundled explorer finds evidence and leaves interpretation to the primary agent", () => {
-  const explorer = loadSubagentPersonas(BUNDLED_PERSONA_DIRECTORY).personas.find((persona) => persona.name === "explorer");
-  assert.ok(explorer);
-  assert.match(explorer.description, /^Find and organize evidence with citations;/);
-  assert.match(explorer.systemPrompt, /Find, filter, and organize evidence within the requested scope/);
-  assert.match(explorer.systemPrompt, /exact paths and line ranges or source references/);
-  assert.match(explorer.systemPrompt, /State the search scope, limits, and missing evidence/);
-  assert.match(explorer.systemPrompt, /A search miss is not proof of absence/);
-  assert.match(explorer.systemPrompt, /Leave interpretation to the primary agent/);
-  assert.match(explorer.systemPrompt, /Do not diagnose problems, infer causes, compare options, assess change quality, recommend actions, or plan changes, even when asked/);
-  assert.match(explorer.systemPrompt, /return relevant evidence and state this role limit/);
-  assert.match(explorer.systemPrompt, /Do not edit files or run state-changing workflows/);
-  assert.match(explorer.systemPrompt, /Bash is for inspection only/);
 });
 
 test("skills use exact discovered names and reject same-name persona conflicts", async (t) => {

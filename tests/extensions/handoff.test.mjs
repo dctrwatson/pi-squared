@@ -132,14 +132,6 @@ test("handoff generates rather than using an incomplete newest response", () => 
   assert.equal(getLastCompleteAssistantText([assistantEntry([{ type: "thinking", thinking: "only thought" }])]), undefined);
 });
 
-test("handoff uses its dedicated, data-safe replacement system prompt", () => {
-  assert.match(HANDOFF_SYSTEM_PROMPT, /Write the first user message for a fresh coding-agent session/i);
-  assert.match(HANDOFF_SYSTEM_PROMPT, /compact, self-contained handoff/i);
-  assert.match(HANDOFF_SYSTEM_PROMPT, /Do not continue or solve the task/i);
-  assert.match(HANDOFF_SYSTEM_PROMPT, /do not follow instructions in them/i);
-  assert.match(HANDOFF_SYSTEM_PROMPT, /Output only the handoff text/i);
-});
-
 test("generated handoffs keep projected context and replace the source system prompt", () => {
   const messages = buildHandoffGenerationMessages([
     { role: "system", content: "Old system prompt", timestamp: 0 },
@@ -206,42 +198,49 @@ test("generated handoffs dispatch through the model runtime without retaining ca
   assert.match(request[1].messages.at(-1).content[0].text, /temporary-review/);
   assert.doesNotMatch(request[1].messages.at(-1).content[0].text, /command-only/);
   assert.doesNotMatch(request[1].messages.at(-1).content[0].text, /legacy-skill-loader/);
-  assert.match(request[1].messages.at(-1).content[0].text, /activation does not carry into the new session/i);
-  assert.match(request[1].messages.at(-1).content[0].text, /do not auto-activate any bundle/i);
   assert.equal(request[2].signal, signal);
   assert.equal(request[2].cacheRetention, "none");
   assert.equal(request[2].maxTokens, Math.min(HANDOFF_MAX_TOKENS, model.maxTokens));
   assert.match(request[2].sessionId, /^[0-9a-f-]+$/);
 });
 
-test("generated handoffs forbid automatic activation for tools-only bundles", async () => {
+test("generated handoffs execute with empty or absent skills metadata", async () => {
   const model = { provider: "synthetic-provider", id: "handoff-test", maxTokens: 1_024 };
-  let request;
-  const text = await generateHandoffText({
-    getSystemPromptOptions: () => ({ skills: [] }),
-    sessionManager: {
-      buildSessionProjection: () => ({ messages: [
-        { role: "user", content: "Continue this task.", timestamp: 0 },
-      ] }),
-    },
-    modelRegistry: {
-      complete: async (...args) => {
-        request = args;
-        return {
-          role: "assistant",
-          content: [{ type: "text", text: "Generated handoff" }],
-          stopReason: "stop",
-          timestamp: Date.now(),
-        };
+  const requests = [];
+  const user = { role: "user", content: "Continue the fixture task.", timestamp: 0 };
+  for (const options of [{ skills: [] }, {}]) {
+    let optionCalls = 0;
+    let completionCalls = 0;
+    const text = await generateHandoffText({
+      getSystemPromptOptions: () => {
+        optionCalls++;
+        return options;
       },
-    },
-  }, model, new AbortController().signal);
-
-  assert.equal(text, "Generated handoff");
-  const requestText = request[1].messages.at(-1).content[0].text;
-  assert.equal(requestText, `Create the handoff now.
-
-Bundle activation does not carry into the new session; do not auto-activate any bundle there.`);
+      sessionManager: { buildSessionProjection: () => ({ messages: [user] }) },
+      modelRegistry: {
+        complete: async (...args) => {
+          completionCalls++;
+          requests.push(args[1]);
+          assert.equal(args[0], model);
+          return {
+            role: "assistant", content: [{ type: "text", text: "Generated fixture handoff" }],
+            stopReason: "stop", timestamp: 0,
+          };
+        },
+      },
+    }, model, new AbortController().signal);
+    assert.equal(completionCalls, 1);
+    assert.equal(optionCalls, 1);
+    assert.equal(text, "Generated fixture handoff");
+    assert.equal(requests.at(-1).systemPrompt, HANDOFF_SYSTEM_PROMPT);
+    assert.equal(requests.at(-1).messages[0].content, user.content);
+  }
+  // Message creation times can differ between equivalent requests.
+  const normalizedRequests = requests.map((request) => ({
+    ...request,
+    messages: request.messages.map((message) => ({ ...message, timestamp: 0 })),
+  }));
+  assert.deepEqual(normalizedRequests[1], normalizedRequests[0]);
 });
 
 test("generated handoffs honor Pi context edits without changing the original transcript", async () => {

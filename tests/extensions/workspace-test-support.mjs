@@ -19,28 +19,6 @@ import { PiSessionStore, workspaceMetadata } from "../../extensions/workspace/se
 import { WORKSPACE_LAUNCH_CAPABILITIES, formatWorkspaceList, parseLauncherArguments, resolveLaunch, validateForwardedPiArguments } from "../../extensions/workspace/launcher.ts";
 import workspaceExtension, { CREATE_WORKSPACE_TOOL, WORKSPACE_MERGE_FINALIZE_TOOL, WORKSPACE_PM_SKILL_PATH, handleWorkspace, picker, staleWorkspaceTarget } from "../../extensions/workspace/index.ts";
 
-const WORKSPACE_HELP_TEXT = `Usage: /workspace or /ws [target] [--worktree]
-       /workspace or /ws new
-       /workspace or /ws new <branch> [--from <ref|current>] [--no-worktree] [--name <text>] [--description <text>]
-       /workspace or /ws describe [branch] --name <text> [--description <text>]
-       /workspace or /ws describe [branch] --description <text> [--name <text>]
-       /workspace or /ws merge <base-branch> [--squash]
-       /workspace or /ws prune
-
-No argument: Open the workspace picker.
-target: Local branch, pull request number, or GitHub pull request URL.
-branch:<name>: Force a local branch target.
-new: Start a fresh session for the current branch; with a branch, create a managed worktree.
---from: Select the new branch base; current uses the current commit.
---name, --description: Set workspace labels when creating or describing a workspace.
-describe: Set or clear labels for an existing workspace on a local branch; omit branch to use the current workspace. It does not switch workspaces. Use an empty quoted value to clear a label.
---worktree: Use a managed worktree.
---no-worktree: With new <branch>, use the primary checkout instead.
-merge: Prepare, merge, and remove the current managed workspace.
---squash: Create one commit on the base branch.
-prune: Remove inactive managed workspaces.
---help, -h: Show this help.`;
-
 function git(cwd, ...args) {
   return execFileSync("git", args, { cwd, encoding: "utf8" }).trim();
 }
@@ -211,7 +189,6 @@ export {
   CREATE_WORKSPACE_TOOL,
   WORKSPACE_MERGE_FINALIZE_TOOL,
   handleWorkspace,
-  WORKSPACE_HELP_TEXT,
   spawnSync,
   utimes,
   picker,

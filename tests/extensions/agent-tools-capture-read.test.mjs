@@ -1258,7 +1258,6 @@ test("capture_read pages a selected string in a JSON row with its configured ide
     const stringFieldSchema = tool.parameters.properties.string_field;
     assert.equal(stringFieldSchema.properties.max_bytes.minimum, 4);
     assert.equal(stringFieldSchema.properties.max_bytes.maximum, 2_048);
-    assert.match(stringFieldSchema.description, /max_bytes defaults to 2048/);
     const noSourceContext = {
       ...context(cwd),
       executeTool: async () => {
