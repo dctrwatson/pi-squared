@@ -731,7 +731,8 @@ export default function workspaceExtension(pi: ExtensionAPI, options: WorkspaceE
     pi.registerTool({
       name: CREATE_WORKSPACE_TOOL,
       label: "Create workspace",
-      description: "Create an inactive managed workspace with optional purpose labels",
+      description:
+        "Create an inactive managed Pi workspace with a Git worktree, bound Pi session, and PM repository. Use only when a workspace is explicitly requested. For a plain Git worktree, use git worktree.",
       parameters: Type.Object({
         branch: Type.String({ minLength: 1, description: "New local Git branch name" }),
         cwd: Type.Optional(

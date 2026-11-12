@@ -43,7 +43,9 @@ The picker reads local Git, session, and lease state only. It does not call `gh`
 
 ## Tools
 
-`create_workspace` has these parameters:
+Use `create_workspace` only when the user explicitly requests a workspace. For a plain Git worktree, use `git worktree` instead.
+
+The tool has these parameters:
 
 - `branch` is the required new local branch name.
 - `cwd` is an optional directory in the target repository. It defaults to the current directory.
@@ -54,7 +56,8 @@ The picker reads local Git, session, and lease state only. It does not call `gh`
 
 The tool always creates an inactive managed workspace, equivalent to `/ws new <branch>`, and returns its source directory. On macOS, call `launch_pi` with that directory to start its bound Pi session. On Linux, run `piw --current` in that directory.
 
-`launch_pi` limits combined AppleScript output to 16 KiB. If output exceeds this
+`launch_pi` starts workspace-bound Pi through `piw --current`, not a plain Pi session.
+It limits combined AppleScript output to 16 KiB. If output exceeds this
 limit, Pi terminates the command and reports an unknown tab state. Check Ghostty
 before you retry; the tab can already be open.
 

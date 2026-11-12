@@ -63,7 +63,8 @@ export function registerLaunchPi(pi: ExtensionAPI, options: LaunchPiOptions = {}
   pi.registerTool({
     name: LAUNCH_PI_TOOL,
     label: "Launch Pi",
-    description: "Start interactive Pi for a workspace in a new Ghostty tab",
+    description:
+      "Start workspace-bound Pi through piw --current in a new Ghostty tab. This does not start a plain Pi session.",
     parameters: Type.Object({
       cwd: Type.String({ description: "Working directory for Pi" }),
       prompt: Type.String({ minLength: 1, description: "Initial prompt for Pi" }),

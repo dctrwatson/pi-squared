@@ -314,6 +314,21 @@ test("workspace aliases share local completion discovery and side-effect-free he
   assert.equal(failureDiscoveries, 1);
 });
 
+test("create_workspace describes managed state and excludes plain worktree requests", () => {
+  const tools = new Map();
+  workspaceExtension({
+    on() {},
+    registerCommand() {},
+    registerTool(tool) { tools.set(tool.name, tool); },
+  });
+  const tool = tools.get(CREATE_WORKSPACE_TOOL);
+  assert.ok(tool);
+  assert.match(tool.description, /inactive managed Pi workspace/);
+  assert.match(tool.description, /Git worktree, bound Pi session, and PM repository/);
+  assert.match(tool.description, /only when a workspace is explicitly requested/);
+  assert.match(tool.description, /plain Git worktree, use git worktree/);
+});
+
 test("create_workspace creates an inactive worktree and links an external PM worktree", async () => {
   const root = await repository();
   const pm = await repository();

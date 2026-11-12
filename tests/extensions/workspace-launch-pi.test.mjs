@@ -29,6 +29,13 @@ function register(options = {}, execResult = { code: 0, stdout: "", stderr: "" }
   return { tool, calls };
 }
 
+test("launch_pi describes workspace-bound startup instead of a plain Pi session", () => {
+  const { tool } = register();
+  assert.match(tool.description, /workspace-bound Pi/);
+  assert.match(tool.description, /piw --current/);
+  assert.match(tool.description, /does not start a plain Pi session/);
+});
+
 test("launch_pi starts piw with a quoted prompt", () => {
   assert.equal(
     buildPiwStartupInput("Continue with 'quoted' text."),
