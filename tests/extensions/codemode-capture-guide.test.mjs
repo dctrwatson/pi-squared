@@ -15,6 +15,14 @@ import { createCodemodeExtension } from "../../node_modules/@earendil-works/pi-c
 import { ArtifactResolutionError, createArtifactReadTool } from "../../extensions/agent-tools/artifact-read.ts";
 import { createCaptureReadTool } from "../../extensions/agent-tools/capture-read.ts";
 
+import { fixtureSource } from "../fixtures/codemode/source.mjs";
+import { recipes as skillRecipes } from "../fixtures/codemode/skill.mjs";
+import { recipes as stateRecipes } from "../fixtures/codemode/state.mjs";
+import { recipes as decodingRecipes } from "../fixtures/codemode/decoding.mjs";
+import { recipes as analysisRecipes } from "../fixtures/codemode/analysis.mjs";
+import { recipes as reducersRecipes } from "../fixtures/codemode/reducers.mjs";
+import { recipes as consumerRecipes } from "../fixtures/codemode/consumer.mjs";
+
 const SKILL_PATH = fileURLToPath(new URL("../../skills/codemode/SKILL.md", import.meta.url));
 const REFERENCE_PATH = fileURLToPath(new URL("../../skills/codemode/references/capture-decoding.md", import.meta.url));
 const BATCH_CHECKPOINTS_PATH = fileURLToPath(new URL("../../skills/codemode/references/batch-checkpoints.md", import.meta.url));
@@ -23,8 +31,7 @@ const REDUCERS_PATH = fileURLToPath(new URL("../../skills/codemode/references/ca
 const ANALYSIS_REFERENCE_PATH = fileURLToPath(new URL("../../skills/codemode/references/capture-analysis.md", import.meta.url));
 const STATE_PATH = fileURLToPath(new URL("../../skills/codemode/references/store-state.md", import.meta.url));
 const CONSUMER_SEARCH_PATH = fileURLToPath(new URL("../../skills/codemode/references/consumer-search.md", import.meta.url));
-const stateGuide = await readFile(STATE_PATH, "utf8");
-const [saveCaptureScript, cleanupScript] = [...stateGuide.matchAll(/```js\n([\s\S]*?)\n```/g)].map((match) => match[1]);
+const [saveCaptureScript, cleanupScript] = stateRecipes.map(fixtureSource);
 const decodeScript = `return await tools.capture_read({ saved_capture: load("saved-query-envelope"), selection: load("saved-query-selection") });`;
 const MULTIPAGE_CAPTURE_BYTES = 58_952;
 const CAPTURE_SIZE_LIMIT_BYTES = 1024 * 1024;
@@ -260,8 +267,7 @@ test("codemode capture resources have skill metadata and valid references", asyn
 });
 
 test("capture-decoding examples execute selections, JSONL reductions, and gzip pages", async (t) => {
-  const reference = await readFile(REFERENCE_PATH, "utf8");
-  const scripts = [...reference.matchAll(/```js\n([\s\S]*?)\n```/g)].map((match) => match[1]);
+  const scripts = decodingRecipes.map(fixtureSource);
   assert.equal(scripts.length, 3);
   const metric = { name: "requests", unit: "count" };
   const rows = [
@@ -358,8 +364,7 @@ test("capture-decoding examples execute selections, JSONL reductions, and gzip p
 });
 
 test("short skill recipe checkpoints and reads a capture through the callable helper", async (t) => {
-  const skill = await readFile(SKILL_PATH, "utf8");
-  const [checkpointScript, decodeScript] = [...skill.matchAll(/```js\n([\s\S]*?)\n```/g)].map((match) => match[1]);
+  const [checkpointScript, decodeScript] = skillRecipes.map(fixtureSource);
   const fixture = {
     id: "123e4567-e89b-42d3-a456-426614174141",
     capture: "complete",
@@ -403,8 +408,7 @@ test("short skill recipe checkpoints and reads a capture through the callable he
 });
 
 test("codemode capture-analysis examples separate process, record, argument, and stream outcomes", async (t) => {
-  const reference = await readFile(ANALYSIS_REFERENCE_PATH, "utf8");
-  const [statusScript, parserScript, , timestampScript] = [...reference.matchAll(/```js\n([\s\S]*?)\n```/g)].map((match) => match[1]);
+  const [statusScript, parserScript, , timestampScript] = analysisRecipes.map(fixtureSource);
   const harness = await makeHarness(t, []);
   const emptyStreams = await harness.run(`store("saved-query-envelope", { is_error: false, stdout_text: "", details: {
     ok: false, request: { argv: ["query", "fixture"] }, error: { code: "PROCESS_FAILED" },
@@ -537,8 +541,7 @@ test("codemode capture-analysis examples separate process, record, argument, and
 });
 
 test("codemode capture-analysis keeps source truncation and projection limits separate", async (t) => {
-  const reference = await readFile(ANALYSIS_REFERENCE_PATH, "utf8");
-  const coverageScript = [...reference.matchAll(/```js\n([\s\S]*?)\n```/g)].map((match) => match[1])[2];
+  const coverageScript = fixtureSource(analysisRecipes[2]);
   const coverageHelper = coverageScript.slice(0, coverageScript.indexOf("\nconst decoded = await tools.capture_read("));
   const fixture = {
     id: "123e4567-e89b-42d3-a456-426614174152",
@@ -572,7 +575,7 @@ test("codemode capture-analysis keeps source truncation and projection limits se
   assert.deepEqual(await harness.run(`return load("saved-query-coverage");`).then(returnedValue), coverage);
 });
 
-test("advanced saved-capture template exposes full rows and exact text only after EOF", async (t) => {
+test("source-owned raw decoder reads full rows and exact text only after EOF", async (t) => {
   const rows = Array.from({ length: 20 }, (_, index) => ({ time: `2025-01-02T03:04:${String(index).padStart(2, "0")}Z`, value: index }));
   const documentBytes = paddedDocument(documentFields({ rows, rowCount: rows.length, truncated: false }));
   const fixture = { id: "123e4567-e89b-42d3-a456-426614174140", capture: "complete", documentBytes };
@@ -582,11 +585,32 @@ test("advanced saved-capture template exposes full rows and exact text only afte
   })));
   assert.deepEqual(stored.details.calls, []);
 
-  const advancedReference = await readFile(ADVANCED_REFERENCE_PATH, "utf8");
-  const blocks = [...advancedReference.matchAll(/```js\n([\s\S]*?)\n```/g)];
-  assert.equal(blocks.length, 1);
-  const decoder = blocks[0][1];
-  const script = decoder.replace("return decoded;", `decoded.advanced_probe = { row_count: rows.length, source_text_bytes: utf8ByteLength(sourceText) }; return decoded;`);
+  const script = `
+    const id = load("saved-query-envelope").details.artifact.id;
+    let cursor = 0, sourceText = "", bytes = 0;
+    let provenance;
+    for (let count = 0; count < 26; count++) {
+      const result = await tools.artifact_read({ artifact_id: id, mode: "bytes", start_byte: cursor, max_bytes: 40960 });
+      if (!result.ok) throw new Error(JSON.stringify(result.error));
+      const page = result.page;
+      if (page.start_byte !== cursor || page.total_bytes > 1048576) throw new Error("Invalid page or source limit");
+      const encoded = JSON.stringify(result.provenance);
+      if (provenance !== undefined && provenance !== encoded) throw new Error("Changed provenance");
+      provenance = encoded;
+      sourceText += result.data;
+      bytes += page.end_byte - page.start_byte;
+      if (!page.has_more) {
+        if (page.next_start_byte !== null || page.end_byte !== page.total_bytes) throw new Error("Invalid EOF");
+        const document = JSON.parse(sourceText);
+        return { read_ok: true, capture: { saved_eof: true },
+          document: { rows: { count: document.rows.length, sample: document.rows.slice(0, 10) } },
+          advanced_probe: { row_count: document.rows.length, source_text_bytes: bytes } };
+      }
+      if (!Number.isInteger(page.next_start_byte) || page.next_start_byte <= cursor) throw new Error("Stalled cursor");
+      cursor = page.next_start_byte;
+    }
+    throw new Error("Page budget exceeded");
+  `;
   const result = await harness.run(script);
   assert.ok(result.details.calls.length > 1, "the saved artifact is read in bounded byte pages");
   assert.ok(result.details.calls.every((call) => call.name === "artifact_read"));
@@ -602,8 +626,7 @@ test("advanced saved-capture template exposes full rows and exact text only afte
 });
 
 test("codemode replays all-namespace StatefulSet and namespaced Pod List captures by exact argv", async (t) => {
-  const guide = await readFile(CONSUMER_SEARCH_PATH, "utf8");
-  const blocks = [...guide.matchAll(/```js\n([\s\S]*?)\n```/g)].map((match) => match[1]);
+  const blocks = consumerRecipes.map(fixtureSource);
   assert.equal(blocks.length, 3);
   const [selectionScript, checkpointScript, searchHelper] = blocks;
   const statefulsetItems = [
@@ -1280,8 +1303,7 @@ test("codemode reconstructs exact structured byte payloads across numbers and UT
 });
 
 test("codemode metric and JSONL reducers store bounded evidence for tool-free follow-up", async (t) => {
-  const reference = await readFile(REDUCERS_PATH, "utf8");
-  const blocks = [...reference.matchAll(/```js\n([\s\S]*?)\n```/g)].map((match) => match[1]);
+  const blocks = reducersRecipes.map(fixtureSource);
   assert.equal(blocks.length, 6);
   const helpers = blocks[0];
 
@@ -1407,8 +1429,7 @@ test("codemode metric and JSONL reducers store bounded evidence for tool-free fo
 });
 
 test("codemode reduces 172-pod histories, all 177 series, and duplicate observed events", async (t) => {
-  const reference = await readFile(REDUCERS_PATH, "utf8");
-  const helpers = [...reference.matchAll(/```js\n([\s\S]*?)\n```/g)][0][1];
+  const helpers = fixtureSource(reducersRecipes[0]);
 
   const window = { from: "2026-09-30T23:33:57Z", to: "2026-10-07T23:33:57Z" };
   const historySeries = Array.from({ length: 172 }, (_, pod) => ({
@@ -1516,8 +1537,7 @@ test("codemode reduces 172-pod histories, all 177 series, and duplicate observed
 });
 
 test("temporal matrix normalizes timestamps, keeps stable identities, and checks coverage from retained facts", async (t) => {
-  const reference = await readFile(REDUCERS_PATH, "utf8");
-  const helpers = [...reference.matchAll(/```js\n([\s\S]*?)\n```/g)][0][1];
+  const helpers = fixtureSource(reducersRecipes[0]);
   const harness = await makeHarness(t, []);
   const result = await harness.run(`${helpers}
     const window = { from: "2026-10-20T19:00:00.123456Z", to: "2026-10-20T19:00:40.123456Z" };
@@ -1883,8 +1903,7 @@ test("capture_read reduces all saved rows before returning bounded samples", asy
 });
 
 test("codemode compacts realistic 172-pod histories without inventing resource or unit labels", async (t) => {
-  const reference = await readFile(REDUCERS_PATH, "utf8");
-  const helpers = [...reference.matchAll(/```js\n([\s\S]*?)\n```/g)][0][1];
+  const helpers = fixtureSource(reducersRecipes[0]);
   const harness = await makeHarness(t, []);
   const result = await harness.run(`${helpers}
     const window = { from: "2026-09-30T23:33:57Z", to: "2026-10-07T23:33:57Z", step_seconds: 360 };
@@ -2015,8 +2034,7 @@ test("codemode compacts realistic 172-pod histories without inventing resource o
 });
 
 test("codemode rejects normalized capture metadata above its admission limit without truncating it", async (t) => {
-  const reference = await readFile(REDUCERS_PATH, "utf8");
-  const helpers = [...reference.matchAll(/```js\n([\s\S]*?)\n```/g)][0][1];
+  const helpers = fixtureSource(reducersRecipes[0]);
   const harness = await makeHarness(t, []);
   const result = await harness.run(`${helpers}
     try {
@@ -2033,8 +2051,7 @@ test("codemode rejects normalized capture metadata above its admission limit wit
 });
 
 test("codemode records required-label and missing event-identity gaps", async (t) => {
-  const reference = await readFile(REDUCERS_PATH, "utf8");
-  const helpers = [...reference.matchAll(/```js\n([\s\S]*?)\n```/g)][0][1];
+  const helpers = fixtureSource(reducersRecipes[0]);
   const harness = await makeHarness(t, []);
   const result = await harness.run(`${helpers}
     const base = { source: "vmselect", query: "observed query", window: { from: 1, to: 5 },
@@ -2067,8 +2084,7 @@ test("codemode records required-label and missing event-identity gaps", async (t
 });
 
 test("codemode keeps temporal matrix state under the Pi store bound when evidence is truncated", async (t) => {
-  const reference = await readFile(REDUCERS_PATH, "utf8");
-  const helpers = [...reference.matchAll(/```js\n([\s\S]*?)\n```/g)][0][1];
+  const helpers = fixtureSource(reducersRecipes[0]);
   const harness = await makeHarness(t, []);
   const result = await harness.run(`${helpers}
     const samples = Array.from({ length: 6000 }, (_, index) => [index, index % 101]);

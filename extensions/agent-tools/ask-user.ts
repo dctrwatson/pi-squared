@@ -684,6 +684,7 @@ export function createAskUserTool(
     promptSnippet: "Ask the user for required information or a decision",
     promptGuidelines: [
       "Use ask_user only when required information or a decision cannot be safely inferred.",
+      "Report gaps in tool internals as limits; use ask_user only for facts the user can supply.",
       "Do not use ask_user to request passwords, access tokens, or other secrets.",
     ],
     parameters: askUserParameters,

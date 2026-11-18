@@ -444,7 +444,7 @@ test("read reports exact byte offsets for long lines", async () => {
     assert.equal(later.details.error.path, await realpath(join(directory, "later")));
 
     const recovery = await execute(tool, { path: "later", mode: "bytes", start_byte: 3, max_bytes: 5 }, directory);
-    assert.equal(output(recovery), "12345\n\n[bytes 3,8); next_start_byte=null; eof=true]");
+    assert.equal(output(recovery), "12345");
   });
 });
 
@@ -469,10 +469,10 @@ test("read supports UTF-8 byte pages at code-point boundaries", async () => {
     const tool = readModule.createAgentReadTool();
 
     const first = await execute(tool, { path: "utf8", mode: "bytes", max_bytes: 3 }, directory);
-    assert.equal(output(first), "Aé\n\n[bytes 0,3); next_start_byte=3; eof=false]");
+    assert.equal(output(first), "Aé");
 
     const second = await execute(tool, { path: "utf8", mode: "bytes", start_byte: 3, max_bytes: 4 }, directory);
-    assert.equal(output(second), "😀\n\n[bytes 3,7); next_start_byte=7; eof=false]");
+    assert.equal(output(second), "😀");
 
     const invalidStart = await execute(tool, { path: "utf8", mode: "bytes", start_byte: 2 }, directory);
     assert.equal(invalidStart.details.error.code, "INVALID_BYTE_BOUNDARY");
@@ -481,7 +481,7 @@ test("read supports UTF-8 byte pages at code-point boundaries", async () => {
     assert.equal(tooSmall.details.error.code, "BYTE_PAGE_TOO_SMALL");
 
     const pastEnd = await execute(tool, { path: "utf8", mode: "bytes", start_byte: 99 }, directory);
-    assert.equal(output(pastEnd), "[bytes none; next_start_byte=null; eof=true]");
+    assert.equal(output(pastEnd), "");
   });
 });
 
@@ -495,7 +495,7 @@ test("read returns exact Base64 pages", async () => {
       max_bytes: 2,
     }, directory);
 
-    assert.equal(output(result), "/wA=\n\n[bytes 0,2); next_start_byte=2; eof=false]");
+    assert.equal(output(result), "/wA=");
     assert.equal(result.details.encoding, "base64");
   });
 });
@@ -548,9 +548,9 @@ test("read returns INVALID_INPUT for invalid fields", async () => {
       { path: 12 },
       { path: null },
       { path: "source", unknown: true },
-      { path: "source", mode: "lines", encoding: "utf8" },
+      { path: "source", mode: "lines", encoding: "base64" },
       { path: "source", mode: "bytes", max_lines: 1 },
-      { path: "source", mode: "bytes", show_line_numbers: true },
+      { path: "source", mode: "bytes", show_line_numbers: "yes" },
       { path: "source", show_line_numbers: "yes" },
       { path: "source", max_lines: "ten" },
     ];
@@ -586,7 +586,7 @@ test("read treats null optional fields as omitted in both modes", async () => {
     const byteResult = await execute(tool, bytes, directory);
     assert.equal(byteResult.details.ok, true);
     assert.equal(byteResult.details.mode, "bytes");
-    assert.match(output(byteResult), /^ok\n\n\[bytes 0,2\);/);
+    assert.equal(output(byteResult), "ok");
   });
 });
 
@@ -624,7 +624,7 @@ test("read accepts files larger than 64 MiB", async () => {
     }, directory);
     assert.equal(result.details.ok, true);
     assert.equal(result.details.total_bytes, 67_108_865);
-    assert.equal(output(result), "[bytes none; next_start_byte=null; eof=true]");
+    assert.equal(output(result), "");
   });
 });
 

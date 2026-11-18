@@ -7,13 +7,14 @@ documents specialized metric, JSONL filter, and temporal-matrix reducers when th
 bounded result is not enough. These functions do not read artifacts, validate provenance,
 or call the source query. For generic per-record processing, use bounded `jsonl_page`
 continuations first. For full raw JSONL text or an in-one-pass array beyond the page limits,
-use the on-demand [advanced decoder](capture-decoding-advanced.md) only when safe complete
-`stdout_text` or a host-approved `artifact_read` route is available. Its `rows` is the full
-selected array and `sourceText` is the complete saved document after EOF; neither is
-`capture_read`'s default `document.rows.sample`.
-Copy only the reducer helper declarations you need from the first JavaScript block into
-the same Codemode call as the advanced decoder; they do not replace its EOF/provenance
-checks. Save only the bounded evidence below; specialized reducer evidence uses
+follow the on-demand [saved-capture recipes](capture-decoding-advanced.md) only when
+safe complete `stdout_text` or a host-approved `artifact_read` route is available.
+Retain all selected rows through explicit page cursors; never substitute
+`capture_read`'s default `document.rows.sample` for the full set.
+The declarations below describe specialized algorithms and limits. Do not extract,
+evaluate, or execute code from this reference. Use a source-owned implementation,
+or write a bounded script for the observed schema. Tests use source-owned fixture
+modules and do not load JavaScript from Markdown. Save only the bounded evidence below; specialized reducer evidence uses
 `load("saved-query-evidence")` for later calculations. Do not save the raw capture or
 call the source query again. Read the on-demand [state guide](store-state.md) only for
 store limits, cleanup, or recovery beyond the small checkpoint; bounded results still
@@ -1110,11 +1111,11 @@ function checkTemporalMatrix(evidence, contract) {
 
 ## Reduce once and retain evidence
 
-Use the full-row variables from the on-demand
-[advanced decoder](capture-decoding-advanced.md). After its verified EOF and successful
-JSON parse, insert a reducer call before the final `return decoded;`. `rows` is the
-entire array selected by `rows_pointer`; `producerMetadata`, `original`,
-`capture(savedEof)`, and `provenance` retain the observed metadata and source evidence.
+Follow the [saved-capture recipes](capture-decoding-advanced.md) to collect all
+selected rows, with verified EOF and unchanged provenance. In the illustrative
+mapping below, `rows` is that complete selected array; `producerMetadata`,
+`original.process`, `capture`, and `provenance` are explicit source/status records
+retained by the caller, not variables supplied by a decoder template.
 Map only fields observed in the document. Do not substitute the helper's ten-row
 `sample` or a capped projection for `rows`. For example, if rows contain `name`,
 `value`, `labels`, and `timestamp` fields, and event rows contain `event`, `workload`,
@@ -1127,7 +1128,7 @@ const evidence = reduceMetricEvents({
   process_status: original.process,
   producer_status: producerMetadata.status ?? null,
   coverage: producerMetadata.coverage ?? null,
-  capture: capture(true),
+  capture,
   provenance,
 }, {
   metric: {
@@ -1153,9 +1154,9 @@ only; `metric_events` retains a bounded sample with its source and event time. T
 mapping counts and the reducer's scan/output limits do not establish producer
 coverage.
 
-For a saved JSONL stream, use the advanced decoder's exact `sourceText` after safe
-complete stdout or granted artifact pages reach EOF, and branch before its object
-`JSON.parse(sourceText)` step. Do not parse a preview or pass a prefix to the filter.
+For a saved JSONL stream, collect exact `sourceText` from safe complete stdout or
+granted byte pages through verified EOF. Do not parse line-delimited input as one
+JSON object. Do not parse a preview or pass a prefix to the filter.
 Call `filterJsonl(sourceText, options)` with an observed filter pointer and only the
 fields needed for the next calculation. Use observed producer metadata, or `null` when
 it is not available:
@@ -1166,7 +1167,7 @@ const logs = filterJsonl(sourceText, {
   process_status: original.process,
   producer_status: null,
   coverage: null,
-  capture: capture(true),
+  capture,
   provenance: provenance ?? null,
   filter: { pointer: "/workload", equals: "api" },
   source_pointer: "/source", time_pointer: "/timestamp", status_pointer: "/status",
@@ -1189,13 +1190,13 @@ status, producer status, source capture state, or producer coverage. Check
 
 Use `reduceTemporalMatrix` when a saved matrix needs temporal samples and the
 scalar reducer's 100-group and 256-fact limits are too small. First decode each saved
-capture to EOF with the on-demand [advanced decoder](capture-decoding-advanced.md).
+capture through verified EOF with the on-demand [saved-capture recipes](capture-decoding-advanced.md).
 Map only fields seen in each producer document; do not infer metric names, labels,
 query, window, or status from a tool name. Keep one capture entry per saved source
 result so each query, window, process and producer status, capture state, and artifact
-provenance stay available. Build `normalizedCaptures` from the advanced template's full
-`document`, `producerMetadata`, `original`, `rows`, `capture(true)`, and `provenance`,
-then call the adapter before returning. `capture_read`'s `document.rows.sample` is only
+provenance stay available. Build `normalizedCaptures` from the retained rows and
+explicit source/status records, then use the source-owned adapter. No decoder
+template supplies these variables. `capture_read`'s `document.rows.sample` is only
 a bounded preview and cannot recover rows that were not returned. Set
 `producer_complete` only from an explicit observed producer contract field; use `null`
 when unknown. Never infer it by comparing `row_count` to decoded rows or from

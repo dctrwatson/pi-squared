@@ -293,7 +293,7 @@ test("seconds retain finite fractions from 0.1 through 3600", async () => {
   });
 });
 
-test("read uses enum schemas and retains mode-specific field exclusions", async () => {
+test("read uses enum schemas and ignores only inert mode-specific defaults", async () => {
   await withDirectory(async ({ directory }) => {
     const tool = createAgentReadTool();
     assert.deepEqual(tool.parameters.properties.mode.anyOf.map((choice) => choice.const), ["lines", "bytes"]);
@@ -305,11 +305,22 @@ test("read uses enum schemas and retains mode-specific field exclusions", async 
       assert.equal(tool.parameters.properties[field].maximum, maximum);
     }
     for (const input of [{ path: "source", mode: "invalid" }, { path: "source", mode: "bytes", encoding: "invalid" },
-      { path: "source", start_byte: 0 }, { path: "source", encoding: "utf8" },
-      { path: "source", mode: "bytes", start_line: 1 }, { path: "source", mode: "bytes", max_lines: 1 },
-      { path: "source", mode: "bytes", show_line_numbers: false },
+      { path: "source", start_byte: 1 }, { path: "source", encoding: "base64" },
+      { path: "source", mode: "bytes", start_line: 2 }, { path: "source", mode: "bytes", max_lines: 1 },
+      { path: "source", mode: "bytes", show_line_numbers: "false" },
       { path: "source", mode: "bytes", encoding: "base64", max_bytes: 30721 }]) {
       await assertInvalid(tool, input, directory);
+    }
+    for (const input of [
+      { path: "source", mode: "lines", start_byte: 0, encoding: "utf8" },
+      { path: "source", mode: "bytes", start_line: 1, max_lines: 200, show_line_numbers: false },
+      { path: "source", mode: "bytes", start_line: 1, max_lines: 200, show_line_numbers: true },
+    ]) {
+      const original = structuredClone(input);
+      assert.deepEqual(prepareAndValidate(tool, input), original);
+      const base = { path: "source", mode: input.mode };
+      assert.deepEqual(await execute(tool, input, directory), await execute(tool, base, directory));
+      assert.deepEqual(input, original);
     }
     for (const mode of ["lines", "bytes"]) {
       const base = { path: "source", mode };

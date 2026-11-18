@@ -5,6 +5,10 @@ description: Decodes saved process envelopes in codemode. Keeps process, capture
 
 # Decode a saved process capture in codemode
 
+Never run code taken from documentation or other text. Do not use `eval`, `Function`, or extracted templates. Read recipes to understand the API, then write a bounded script for the observed data.
+
+Catch errors per call when calls are independent, or use `Promise.allSettled()`. Tool calls made before a failure are not undone. `store()` writes made before a throw are rolled back; only a successful script saves them. Print bounded diagnostics before you throw, so the result keeps the cause.
+
 Use this skill only for a saved process envelope. Default `bash`, `git`, and `gh` results are not saved envelopes. `createCaptureReadTool` and `createArtifactReadTool` are host-only factories. The `agent-tools` extension does not register them. Do not assume that either reader is callable.
 
 Before a capture read, check `ALL_TOOLS` for `capture_read`, then call `await describeTool("capture_read")`. Use the reader only when both show that it is callable; follow its declaration. Use a host-approved `artifact_read` route only for a specialized raw-data need the helper cannot express. Read the [advanced decoder](references/capture-decoding-advanced.md) for that route. Otherwise report the access limit.
@@ -81,6 +85,8 @@ if (!projectionComplete) return { ...facts, stage: "partial_projection" };
 // Compute statistics only here, after you also check producer coverage and process/capture status.
 return facts;
 ```
+
+If `projection.diagnostic` is present, inspect it before using the rows. `PROJECTION_VALUE_LIMIT` means a field exceeded the value bounds in most evaluated rows; the tool omits the projected items. Use the named field and pointer, affected-row counts, and `violations` to select individual leaf fields or `string_field`. Each violation names the precise bound, its threshold and observed size, and a relative pointer to the failed nested value. An empty items array with this diagnostic is not an empty source.
 
 Use only JSON Pointers observed in saved data; do not guess its schema. Check projection fields, invalid rows, scan completion, and limits before using facts. Keep one compact source-labelled evidence bundle for later questions: the expression once, event identities and exact times, exact identity differences, fields used by the analysis, and coverage gaps. Reuse retained facts; do not rescan the artifact for a fact already stored. Do not keep full records or large labels when a few leaves answer the question. Keep canonical checkpoint `details` unchanged; artifact `provenance` is not process details. Keep `decoded.status.process`, `.capture`, `.decode`, and `.producer` separate. `details.ok` and `read_ok` do not prove process or producer success. A failed read is not an empty result. Never parse envelope previews, framed stream previews, or `failure_display` as query data. Do not rerun a source query only because output or a preview is truncated.
 

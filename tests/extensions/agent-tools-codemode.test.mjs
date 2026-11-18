@@ -1,9 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { fileURLToPath } from "node:url";
 import {
   InMemoryCredentialStore, fauxProvider, fauxAssistantMessage, fauxToolCall,
   getCurrentSystemMessage,
@@ -14,10 +13,12 @@ import {
 import { Type } from "typebox";
 import { createCodemodeExtension } from "../../node_modules/@earendil-works/pi-coding-agent/dist/extensions/codemode/index.js";
 import agentTools from "../../extensions/agent-tools/index.ts";
+import { createCaptureReadTool } from "../../extensions/agent-tools/capture-read.ts";
 import { createAgentFindTool, createAgentGrepTool } from "../../extensions/agent-tools/search.ts";
 import { removeProcessArtifact } from "../../extensions/agent-tools/process-artifacts.ts";
 
-const BATCH_CHECKPOINTS_PATH = fileURLToPath(new URL("../../skills/codemode/references/batch-checkpoints.md", import.meta.url));
+import { recipes as batchRecipes } from "../fixtures/codemode/batch.mjs";
+import { fixtureSource } from "../fixtures/codemode/source.mjs";
 let fixtureId = 0;
 async function fixture(t, { loadCodemode = true, activateCodemode = true, mode = "print", customTools = [] } = {}) {
   const root = await mkdtemp(join(tmpdir(), "pi-search-codemode-"));
@@ -111,7 +112,7 @@ async function fixture(t, { loadCodemode = true, activateCodemode = true, mode =
     assert.equal(result.isError, false, JSON.stringify(result.content));
     return result;
   }
-  return { session, run, declarations };
+  return { session, run, declarations, provider };
 }
 
 function parseCodemodeOutput(result) {
@@ -245,8 +246,7 @@ test("codemode preflights batch tools and checkpoints settled siblings without r
 });
 
 test("documented batch recipe checkpoints structured process errors and large results without reruns", async (t) => {
-  const reference = await readFile(BATCH_CHECKPOINTS_PATH, "utf8");
-  const scripts = [...reference.matchAll(/```js\n([\s\S]*?)\n```/g)].map((match) => match[1]);
+  const scripts = batchRecipes.map(fixtureSource);
   const batchRecipe = scripts[0];
   assert.ok(batchRecipe, "the documented batch recipe exists");
   const dispatch = (keys) => batchRecipe.replace(
@@ -371,8 +371,7 @@ test("documented batch recipe checkpoints structured process errors and large re
 });
 
 test("documented batch recipe reserves native total-store capacity before any dispatch", async (t) => {
-  const reference = await readFile(BATCH_CHECKPOINTS_PATH, "utf8");
-  const recipe = [...reference.matchAll(/```js\n([\s\S]*?)\n```/g)][0]?.[1];
+  const recipe = fixtureSource(batchRecipes[0]);
   assert.ok(recipe, "the documented batch recipe exists");
   const selectedRecipe = recipe.replace('const selectedKeys = ["branch-a"];', 'const selectedKeys = ["near-cap"];');
   const calls = [];
@@ -426,4 +425,71 @@ test("codemode needs an explicit built-in resource and normal tool activation", 
   assert.ok(!inactive.session.getActiveToolNames().includes("codemode"));
   const active = await fixture(t);
   assert.ok(active.session.getActiveToolNames().includes("codemode"));
+});
+
+test("native read byte pages keep content and continuation separate without changing line reads", async (t) => {
+  const f = await fixture(t);
+  const result = await f.run(`
+    const bytes = await tools.read({ path: "bin/rg", mode: "bytes", max_bytes: 20,
+      start_line: 1, max_lines: 200, show_line_numbers: false });
+    const lines = await tools.read({ path: "bin/rg", max_lines: 1 });
+    return { bytes, line_type: typeof lines };
+  `);
+  const value = parseCodemodeOutput(result);
+  assert.equal(value.bytes.content, "#!/usr/bin/env bash\n");
+  assert.equal(value.bytes.page.start_byte, 0);
+  assert.equal(value.bytes.page.end_byte, 20);
+  assert.equal(value.bytes.page.next_start_byte, 20);
+  assert.equal(value.bytes.page.has_more, true);
+  assert.equal(value.line_type, "string");
+});
+
+test("provider-visible direct byte reads include separate continuation and EOF metadata", async (t) => {
+  const f = await fixture(t, { activateCodemode: false });
+  const received = [];
+  const capture = (context) => {
+    const result = context.messages.findLast((message) => message.role === "toolResult" && message.toolName === "read");
+    assert.ok(result);
+    assert.equal(result.content.length, 2);
+    received.push(result.content);
+  };
+  f.provider.setResponses([
+    fauxAssistantMessage(fauxToolCall("read", { path: "bin/rg", mode: "bytes", max_bytes: 20 }), { stopReason: "toolUse" }),
+    (context) => {
+      capture(context);
+      return fauxAssistantMessage(fauxToolCall("read", { path: "bin/rg", mode: "bytes", start_byte: 20 }), { stopReason: "toolUse" });
+    },
+    (context) => { capture(context); return fauxAssistantMessage("done"); },
+  ]);
+  await f.session.prompt("Read the offline file in direct byte pages");
+  assert.equal(received[0][0].text, "#!/usr/bin/env bash\n", "raw bytes have no footer");
+  const first = JSON.parse(received[0][1].text).page;
+  assert.equal(first.next_start_byte, 20);
+  assert.equal(first.has_more, true);
+  assert.equal(first.eof, false);
+  const last = JSON.parse(received[1][1].text).page;
+  assert.equal(last.start_byte, 20);
+  assert.equal(last.next_start_byte, null);
+  assert.equal(last.has_more, false);
+  assert.equal(last.eof, true);
+});
+
+test("native capture decoding retains provided inline source identity without artifact grants", async (t) => {
+  let resolverCalls = 0;
+  const reader = createCaptureReadTool({ resolveArtifact() { resolverCalls++; throw new Error("no grant"); } });
+  const f = await fixture(t, { customTools: [reader] });
+  const result = await f.run(`
+    const saved = { stdout_text: '{"rows":[]}', details: {
+      ok: true, exit_code: 0, signal: null, timed_out: false, stop_reason: null, cleanup: "complete",
+      source_entry_id: "inline-source-entry", observed_at: "2026-11-18T00:00:00Z",
+      stdout: { capture: "complete", preview: "complete", captured_raw_bytes: 11 },
+      stderr: { capture: "complete", preview: "complete", captured_raw_bytes: 0 },
+    }};
+    const decoded = await tools.capture_read({ saved_capture: saved });
+    return { read_ok: decoded.read_ok, capture_ref: decoded.capture_ref };
+  `);
+  assert.deepEqual(parseCodemodeOutput(result), { read_ok: true,
+    capture_ref: { source: "stdout_text", source_entry_id: "inline-source-entry", observed_at: "2026-11-18T00:00:00Z" },
+  });
+  assert.equal(resolverCalls, 0);
 });

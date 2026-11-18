@@ -406,36 +406,56 @@ function decodeBase64GzipField(
   };
 }
 
+interface ProjectionValueFailure {
+  ok: false;
+  limit: "string_chars" | "container_entries" | "container_depth" | "key_chars" | "finite_numbers" | "value_type";
+  relative_pointer: string;
+  maximum: number | boolean;
+  actual: number | string;
+}
+
 function projectBoundedValue(
   value: unknown,
   depth = 0,
   maxStringChars = 256,
-): { ok: true; value: unknown } | { ok: false } {
-  if (
-    (typeof value === "string" && value.length <= maxStringChars) ||
-    (typeof value === "number" && Number.isFinite(value)) ||
-    typeof value === "boolean" ||
-    value === null
-  ) {
-    return { ok: true, value };
+  relativePointer = "",
+): { ok: true; value: unknown } | ProjectionValueFailure {
+  const failure = (
+    limit: ProjectionValueFailure["limit"],
+    maximum: number | boolean,
+    actual: number | string,
+  ): ProjectionValueFailure => ({ ok: false, limit, relative_pointer: relativePointer, maximum, actual });
+  if (typeof value === "string")
+    return value.length <= maxStringChars ? { ok: true, value } : failure("string_chars", maxStringChars, value.length);
+  if (typeof value === "number")
+    return Number.isFinite(value) ? { ok: true, value } : failure("finite_numbers", true, String(value));
+  if (typeof value === "boolean" || value === null) return { ok: true, value };
+  if (typeof value !== "object") return failure("value_type", true, typeof value);
+  if (depth >= 4) return failure("container_depth", 4, depth);
+  if (Array.isArray(value)) {
+    if (value.length > 16) return failure("container_entries", 16, value.length);
+    const children: unknown[] = [];
+    for (const [index, child] of value.entries()) {
+      const projected = projectBoundedValue(child, depth + 1, maxStringChars, `${relativePointer}/${index}`);
+      if (!projected.ok) return projected;
+      children.push(projected.value);
+    }
+    return { ok: true, value: children };
   }
-  if (depth >= 4) return { ok: false };
-  if (Array.isArray(value) && value.length <= 16) {
-    const children = value.map((child) => projectBoundedValue(child, depth + 1, maxStringChars));
-    return children.every((child) => child.ok)
-      ? { ok: true, value: children.map((child) => child.value) }
-      : { ok: false };
-  }
-  if (isRecord(value) && Object.keys(value).length <= 16) {
+  if (isRecord(value)) {
+    const keys = Object.keys(value);
+    if (keys.length > 16) return failure("container_entries", 16, keys.length);
     const entries: Array<[string, unknown]> = [];
-    for (const [key, child] of Object.entries(value)) {
-      const projected = projectBoundedValue(child, depth + 1, maxStringChars);
-      if (key.length > 256 || !projected.ok) return { ok: false };
+    for (const key of keys) {
+      if (key.length > 256) return failure("key_chars", 256, key.length);
+      const escaped = key.replace(/~/g, "~0").replace(/\//g, "~1");
+      const projected = projectBoundedValue(value[key], depth + 1, maxStringChars, `${relativePointer}/${escaped}`);
+      if (!projected.ok) return projected;
       entries.push([key, projected.value]);
     }
     return { ok: true, value: Object.fromEntries(entries) };
   }
-  return { ok: false };
+  return failure("value_type", true, typeof value);
 }
 
 function normalizeSelection(raw: unknown): {
@@ -629,6 +649,19 @@ function readOriginal(saved: Record<string, unknown>): {
     processDetails.artifact === undefined &&
     details.artifact === undefined;
   if (captureReference === null && stdoutTextIsSafe) original.capture_ref = { source: "stdout_text" };
+  const sourceIdentity: Record<string, unknown> = {};
+  for (const field of ["source_entry_id", "observed_at"] as const) {
+    if (typeof details[field] === "string" && details[field].length > 0) {
+      sourceIdentity[field] = boundedOriginalValue(
+        details[field],
+        `saved_capture.details.${field}`,
+        MAX_PROCESS_VALUE_BYTES,
+      );
+    }
+  }
+  if (Object.keys(sourceIdentity).length > 0) {
+    original.capture_ref = { ...(isRecord(original.capture_ref) ? original.capture_ref : {}), ...sourceIdentity };
+  }
   return { original, details, processDetails, stdout, stderr, artifact, stdoutTextIsSafe };
 }
 
@@ -1098,6 +1131,7 @@ interface ProjectionDiagnostics {
   fields: Record<string, { missing: number; value_limit: number; invalid_row: number }>;
   issues: Array<{ row_index: number; field: string; reason: "missing" | "value_limit" | "invalid_row" }>;
   issues_omitted: number;
+  value_limits?: Record<string, Array<Omit<ProjectionValueFailure, "ok"> & { rows_affected: number }>>;
 }
 
 function createProjectionDiagnostics(fields: Record<string, string>, maxStringChars: number): ProjectionDiagnostics {
@@ -1138,6 +1172,17 @@ function projectRecord(
       item[field] = null;
       const reason = invalidRow ? "invalid_row" : selected.found ? "value_limit" : "missing";
       diagnostics.fields[field]![reason] += 1;
+      if (!safe.ok && "limit" in safe) {
+        diagnostics.value_limits ??= {};
+        diagnostics.value_limits[field] ??= [];
+        const failures = diagnostics.value_limits[field];
+        const prior = failures.find((item) => item.limit === safe.limit);
+        if (prior) prior.rows_affected += 1;
+        else {
+          const { ok: _ok, ...failure } = safe;
+          failures.push({ ...failure, rows_affected: 1 });
+        }
+      }
       if (diagnostics.issues.length < 10) diagnostics.issues.push({ row_index: rowIndex, field, reason });
       else diagnostics.issues_omitted += 1;
     }
@@ -2955,6 +3000,19 @@ async function decodeCapture(
       provenance: provenance ?? null,
     });
   }
+  // Kubernetes /status is object state, not a producer outcome.
+  if (
+    typeof document.apiVersion === "string" &&
+    typeof document.kind === "string" &&
+    !(
+      isRecord(selectionInput) &&
+      isRecord(selectionInput.metadata_pointers) &&
+      own(selectionInput.metadata_pointers, "status")
+    )
+  ) {
+    delete selection.metadataPointers.status;
+    delete selection.metadataParts.status;
+  }
   const producerMetadata: Record<string, unknown> = {};
   const missingMetadata: string[] = [];
   let decodedGzipField:
@@ -2991,6 +3049,12 @@ async function decodeCapture(
         provenance: provenance ?? null,
         metadata_chars: metadataChars,
         max_metadata_chars: MAX_METADATA_CHARS,
+        metadata_sizes: Object.entries(producerMetadata).map(([field, value]) => ({
+          field,
+          pointer: selection.metadataPointers[field],
+          chars: JSON.stringify(value).length,
+          bytes: outputBytes(value),
+        })),
       },
     );
   }
@@ -3315,6 +3379,45 @@ export function createCaptureReadTool(
           stage: "internal",
           decode_error: { code: "INTERNAL_ERROR", message: String(error) },
         };
+      }
+      const document = isRecord(result.document) ? result.document : undefined;
+      const rows = document && isRecord(document.rows) ? document.rows : undefined;
+      const projection = rows && isRecord(rows.projection) ? rows.projection : undefined;
+      const diagnostics = projection && isRecord(projection.diagnostics) ? projection.diagnostics : undefined;
+      if (projection && diagnostics && isRecord(diagnostics.fields) && typeof diagnostics.evaluated_rows === "number") {
+        const failures = Object.entries(diagnostics.fields).filter(
+          ([, counts]) =>
+            isRecord(counts) &&
+            typeof counts.value_limit === "number" &&
+            counts.value_limit > (diagnostics.evaluated_rows as number) / 2,
+        );
+        if (failures.length > 0) {
+          projection.diagnostic = {
+            code: "PROJECTION_VALUE_LIMIT",
+            fields: failures.map(([field, counts]) => ({
+              field,
+              pointer: isRecord(projection.fields) ? projection.fields[field] : null,
+              violations: isRecord(diagnostics.value_limits) ? diagnostics.value_limits[field] : [],
+              rows_affected: (counts as Record<string, unknown>).value_limit,
+            })),
+            evaluated_rows: diagnostics.evaluated_rows,
+            total_rows: projection.row_count,
+            limits: diagnostics.limits,
+            hint: "Project individual leaf fields instead of whole labels or containers; use string_field for long strings.",
+          };
+          projection.items = [];
+          projection.shown_count = 0;
+          if (rows) rows.shown = 0;
+        }
+      }
+      // A host can include the original request in artifact provenance. Keep one copy.
+      if (
+        isRecord(result.provenance) &&
+        own(result, "request") &&
+        JSON.stringify(result.provenance.request) === JSON.stringify(result.request)
+      ) {
+        const { request: _request, ...provenance } = result.provenance;
+        result.provenance = provenance;
       }
       const complete: CaptureReadDetails = { tool: "capture_read", ok: result.read_ok === true, ...result };
       const text = JSON.stringify(complete);

@@ -282,7 +282,10 @@ function normalizeInput(rawInput: unknown): NormalizedReadInput {
   }
 
   if (mode === "lines") {
-    if (rawInput.start_byte !== undefined || rawInput.encoding !== undefined) {
+    if (
+      (rawInput.start_byte !== undefined && rawInput.start_byte !== 0) ||
+      (rawInput.encoding !== undefined && rawInput.encoding !== "utf8")
+    ) {
       throw new ReadToolError("INVALID_INPUT", "start_byte and encoding are valid only in byte mode");
     }
 
@@ -306,9 +309,11 @@ function normalizeInput(rawInput: unknown): NormalizedReadInput {
   }
 
   if (
-    rawInput.start_line !== undefined ||
-    rawInput.max_lines !== undefined ||
-    rawInput.show_line_numbers !== undefined
+    (rawInput.start_line !== undefined && rawInput.start_line !== 1) ||
+    (rawInput.max_lines !== undefined && rawInput.max_lines !== 200) ||
+    (rawInput.show_line_numbers !== undefined &&
+      rawInput.show_line_numbers !== true &&
+      rawInput.show_line_numbers !== false)
   ) {
     throw new ReadToolError(
       "INVALID_INPUT",
@@ -561,13 +566,6 @@ function lineFooter(startLine: number | null, endLine: number | null, hasMore: b
     return "[lines none; next_start_line=null; eof=true]";
   }
   return `[lines ${startLine}-${endLine}; next_start_line=${hasMore ? endLine + 1 : "null"}; eof=${!hasMore}]`;
-}
-
-function byteFooter(startByte: number, endByte: number, hasMore: boolean): string {
-  if (startByte === endByte && !hasMore) {
-    return "[bytes none; next_start_byte=null; eof=true]";
-  }
-  return `[bytes ${startByte},${endByte}); next_start_byte=${hasMore ? endByte : "null"}; eof=${!hasMore}]`;
 }
 
 function contentWithFooter(content: string, footer: string): string {
@@ -866,11 +864,8 @@ function formatReadResult(result: ReadResult): string {
     return `[read error: ${result.error.code}; ${singleLineReadMessage(result.error.message)}${suffix}]`;
   }
 
-  const footer =
-    result.mode === "lines"
-      ? lineFooter(result.start_line, result.end_line, result.has_more)
-      : byteFooter(result.start_byte, result.end_byte, result.has_more);
-  return contentWithFooter(result.content, footer);
+  if (result.mode === "bytes") return result.content;
+  return contentWithFooter(result.content, lineFooter(result.start_line, result.end_line, result.has_more));
 }
 
 function detailsFor(result: ReadResult): ReadToolDetails {
@@ -928,13 +923,44 @@ export function createAgentReadTool(
       "Use read byte mode when line mode reports LINE_TOO_LONG, starting at error.byte_offset.",
     ],
     parameters: readParameters,
+    outputSchema: Type.Union([
+      Type.String(),
+      Type.Object({
+        content: Type.String(),
+        page: Type.Object({
+          encoding: Type.Union([Type.Literal("utf8"), Type.Literal("base64")]),
+          total_bytes: Type.Integer(),
+          start_byte: Type.Integer(),
+          end_byte: Type.Integer(),
+          next_start_byte: Type.Union([Type.Integer(), Type.Null()]),
+          has_more: Type.Boolean(),
+        }),
+      }),
+    ]),
     constrainedSampling: { type: "json_schema", strict: "prefer" },
     prepareArguments: prepareReadArguments,
     async execute(_toolCallId, params, signal, _onUpdate, ctx) {
       const bounded = boundResult(await executeRead(params, ctx, signal, options));
+      const bytePage =
+        bounded.result.ok && bounded.result.mode === "bytes"
+          ? {
+              encoding: bounded.result.encoding,
+              total_bytes: bounded.result.file.total_bytes,
+              start_byte: bounded.result.start_byte,
+              end_byte: bounded.result.end_byte,
+              next_start_byte: bounded.result.next_start_byte,
+              has_more: bounded.result.has_more,
+            }
+          : undefined;
       return {
-        content: [{ type: "text", text: bounded.text }],
+        content: [
+          { type: "text", text: bounded.text },
+          ...(bytePage === undefined
+            ? []
+            : [{ type: "text" as const, text: JSON.stringify({ page: { ...bytePage, eof: !bytePage.has_more } }) }]),
+        ],
         details: detailsFor(bounded.result),
+        structuredContent: bytePage === undefined ? bounded.text : { content: bounded.text, page: bytePage },
       };
     },
   };

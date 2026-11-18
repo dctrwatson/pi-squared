@@ -212,7 +212,7 @@ test("read selects sparse bytes above 64 MiB without reading byte zero", async (
       },
     });
     const result = await execute(tool, { path: "source", mode: "bytes", start_byte: 67_108_861 }, cwd);
-    assert.equal(text(result), "END\n\n[bytes 67108861,67108865); next_start_byte=null; eof=true]");
+    assert.equal(text(result), "END\n");
     assert.equal(result.details.total_bytes, 67_108_865);
     assert.equal(result.details.has_more, false);
     assert.deepEqual(reads, [{ length: 4, position: 67_108_861 }]);
@@ -249,13 +249,13 @@ test("read confines UTF-8 validation to emitted lines and selected byte pages", 
       assert.equal((await runFake(cwd, source, input)).result.details.error.code, "INVALID_ENCODING");
     }
     const bytes = (await runFake(cwd, source, { mode: "bytes", max_bytes: 3 }, { readLimit: 6 })).result;
-    assert.equal(text(bytes), "ok\n\n[bytes 0,3); next_start_byte=3; eof=false]");
+    assert.equal(text(bytes), "ok\n");
     const base64 = (await runFake(cwd, source, { mode: "bytes", start_byte: 3, encoding: "base64" })).result;
-    assert.equal(text(base64), "/w==\n\n[bytes 3,4); next_start_byte=null; eof=true]");
+    assert.equal(text(base64), "/w==");
     const skipped = (await runFake(cwd, Buffer.from([0xff, 10, 0x6f, 0x6b, 10]), { start_line: 2 })).result;
     assert.equal(text(skipped), "2 │ ok\n\n[lines 2-2; next_start_line=null; eof=true]");
     const skippedBytes = (await runFake(cwd, Buffer.from([0xff, 10, 0x6f, 0x6b, 10]), { mode: "bytes", start_byte: 2 })).result;
-    assert.equal(text(skippedBytes), "ok\n\n[bytes 2,5); next_start_byte=null; eof=true]");
+    assert.equal(text(skippedBytes), "ok\n");
     const laterExcluded = (await runFake(cwd, Buffer.from([0x6f, 0x6b, 10, 0xff, 0xff, 0xff, 10]), { max_bytes: 5 })).result;
     assert.equal(laterExcluded.details.ok, true);
     assert.equal(laterExcluded.details.next_start_line, 2);
@@ -283,18 +283,18 @@ test("read retains exact UTF-8, Base64, BOM, and raw byte offsets", async () => 
   await withDirectory(async (cwd) => {
     const source = Buffer.from("Aé😀B");
     const page = (await runFake(cwd, source, { mode: "bytes", start_byte: 1, max_bytes: 2 }, { readLimit: 5 })).result;
-    assert.equal(text(page), "é\n\n[bytes 1,3); next_start_byte=3; eof=false]");
+    assert.equal(text(page), "é");
     assert.equal(page.details.start_byte, 1);
     assert.equal(page.details.end_byte, 3);
     assert.equal(page.details.next_start_byte, 3);
     assert.equal((await runFake(cwd, source, { mode: "bytes", start_byte: 2 })).result.details.error.code, "INVALID_BYTE_BOUNDARY");
     assert.equal((await runFake(cwd, source, { mode: "bytes", start_byte: 1, max_bytes: 1 }, { readLimit: 4 })).result.details.error.code, "BYTE_PAGE_TOO_SMALL");
     const bom = (await runFake(cwd, Buffer.from("\uFEFFx\r\n"), { mode: "bytes", max_bytes: 3 }, { readLimit: 6 })).result;
-    assert.equal(text(bom), "\uFEFF\n\n[bytes 0,3); next_start_byte=3; eof=false]");
+    assert.equal(text(bom), "\uFEFF");
     const raw = (await runFake(cwd, Buffer.from("\uFEFFx\r\n"), { show_line_numbers: false })).result;
     assert.equal(text(raw), "\uFEFFx\r\n\n[lines 1-1; next_start_line=null; eof=true]");
     const binary = (await runFake(cwd, source, { mode: "bytes", start_byte: 2, max_bytes: 3, encoding: "base64" }, { readLimit: 3 })).result;
-    assert.equal(text(binary), `${source.subarray(2, 5).toString("base64")}\n\n[bytes 2,5); next_start_byte=5; eof=false]`);
+    assert.equal(text(binary), `${source.subarray(2, 5).toString("base64")}`);
   });
 });
 
@@ -305,7 +305,7 @@ test("read keeps valid prefixes when malformed bytes start at the byte cap", asy
         const source = Buffer.concat([Buffer.from(prefix), Buffer.from([invalid, 0x42])]);
         const max_bytes = Buffer.byteLength(prefix);
         const { result } = await runFake(cwd, source, { mode: "bytes", max_bytes }, { readLimit: max_bytes + 3 });
-        assert.equal(text(result), `${prefix}\n\n[bytes 0,${max_bytes}); next_start_byte=${max_bytes}; eof=false]`);
+        assert.equal(text(result), `${prefix}`);
         assert.equal(result.details.end_byte, max_bytes);
         assert.equal(result.details.has_more, true);
         const page = decodeBytePage(source, { totalBytes: source.length, startByte: 0, maxBytes: max_bytes, encoding: "utf8" });
@@ -330,7 +330,7 @@ test("read backs up only for complete valid code points that cross the byte cap"
         const expectedEnd = max_bytes <= width ? 1 : width + 1;
         const expectedText = max_bytes <= width ? "A" : `A${point}`;
         const { result } = await runFake(cwd, source, { mode: "bytes", max_bytes }, { readLimit: max_bytes + 3 });
-        assert.equal(text(result), `${expectedText}\n\n[bytes 0,${expectedEnd}); next_start_byte=${expectedEnd}; eof=false]`);
+        assert.equal(text(result), `${expectedText}`);
         assert.equal(result.details.end_byte, expectedEnd);
         assert.equal(result.details.has_more, true);
         if (max_bytes < width) {
@@ -352,7 +352,7 @@ test("read rejects malformed and EOF-truncated code points rather than zero-byte
     }
     const malformed = Buffer.from([65, 0xe2, 0x82, 0xff]);
     const outside = (await runFake(cwd, malformed, { mode: "bytes", max_bytes: 1 }, { readLimit: 4 })).result;
-    assert.equal(text(outside), "A\n\n[bytes 0,1); next_start_byte=1; eof=false]");
+    assert.equal(text(outside), "A");
     const partial = (await runFake(cwd, malformed, { mode: "bytes", max_bytes: 2 }, { readLimit: 5 })).result;
     assert.equal(partial.details.error.code, "INVALID_ENCODING");
     const selected = (await runFake(cwd, Buffer.from([65, 0xc2, 65]), { mode: "bytes", max_bytes: 2 }, { readLimit: 5 })).result;
@@ -543,4 +543,27 @@ test("read source has no whole-file read or decode path", async () => {
   const source = await readFile(new URL("../../extensions/agent-tools/read.ts", import.meta.url), "utf8");
   assert.doesNotMatch(source, /readFile|loadFileBuffer|countLogicalLines|findNextLineSpan|MAX_FILE_BYTES/);
   assert.match(source, /Buffer\.allocUnsafe\(input\.maxBytes \+ 1\)/);
+});
+
+test("byte mode accepts absent and inert line defaults without mixing pagination into bytes", async () => {
+  await withDirectory(async (cwd) => {
+    for (const show_line_numbers of [null, false, true]) {
+      const tool = createAgentReadTool();
+      const input = { path: "source", mode: "bytes", start_line: 1, max_lines: 200, show_line_numbers, start_byte: null, encoding: null };
+      tool.prepareArguments(input);
+      const result = await execute(tool, input, cwd);
+      assert.equal(text(result), "preflight");
+      assert.deepEqual(result.structuredContent, {
+        content: "preflight",
+        page: { encoding: "utf8", total_bytes: 9, start_byte: 0, end_byte: 9, next_start_byte: null, has_more: false },
+      });
+      assert.equal(result.details.end_byte, 9);
+      assert.equal(result.details.next_start_byte, null);
+      assert.equal(result.details.has_more, false);
+    }
+    const lines = await execute(createAgentReadTool(), { path: "source", start_byte: 0, encoding: "utf8" }, cwd);
+    assert.equal(lines.details.ok, true);
+    const rejected = await execute(createAgentReadTool(), { path: "source", mode: "bytes", max_lines: 201 }, cwd);
+    assert.equal(rejected.details.error.code, "INVALID_INPUT");
+  });
 });

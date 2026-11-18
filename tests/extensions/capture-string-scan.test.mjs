@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -7,8 +7,9 @@ import { ArtifactResolutionError } from "../../extensions/agent-tools/artifact-r
 import { createCaptureReadTool } from "../../extensions/agent-tools/capture-read.ts";
 
 const id = "123e4567-e89b-42d3-a456-426614174100";
-const guide = await readFile(new URL("../../skills/codemode/references/capture-string-scan.md", import.meta.url), "utf8");
-const scripts = [...guide.matchAll(/```js\n([\s\S]*?)\n```/g)].map((match) => match[1]);
+import { recipes as scanRecipes } from "../fixtures/codemode/string-scan.mjs";
+import { fixtureSource } from "../fixtures/codemode/source.mjs";
+const scripts = scanRecipes.map(fixtureSource);
 const executeScript = (script, tools, values) => new Function("tools", "load", `return (async () => {${script}})()`)(tools, (key) => values[key]);
 
 function envelope(text, artifact = false, capture = "complete") {

@@ -1,12 +1,15 @@
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { createCaptureReadTool } from "../../extensions/agent-tools/capture-read.ts";
 
-const skill = await readFile(new URL("../../skills/codemode/SKILL.md", import.meta.url), "utf8");
-const [saveScript, decodeScript, factsScript] = [...skill.matchAll(/```js\n([\s\S]*?)\n```/g)].map((match) => match[1]);
+import { recipes as skillRecipes } from "../fixtures/codemode/skill.mjs";
+import { recipes as stateRecipes } from "../fixtures/codemode/state.mjs";
+import { recipes as stringRecipes } from "../fixtures/codemode/string-field.mjs";
+import { fixtureSource } from "../fixtures/codemode/source.mjs";
+const [saveScript, decodeScript, factsScript] = skillRecipes.map(fixtureSource);
 const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
 
 async function harness(t, document, { exitCode = 0, capture = "complete" } = {}) {
@@ -69,8 +72,7 @@ test("short capture recipe rejects missing and wrong-type selected rows without 
 
 test("a new checkpoint clears stale selection and both recipes retain shape-failure diagnostics", async (t) => {
   const h = await harness(t, { rows: [] }, { exitCode: 1 });
-  const stateGuide = await readFile(new URL("../../skills/codemode/references/store-state.md", import.meta.url), "utf8");
-  const stateCheckpointScript = stateGuide.match(/```js\n([\s\S]*?)\n```/)[1];
+  const stateCheckpointScript = fixtureSource(stateRecipes[0]);
   for (const checkpointScript of [saveScript, stateCheckpointScript]) {
     h.state.set("saved-query-selection", { rows_pointer: "/old" });
     h.state.set("saved-string-field-config", { format: "json", selection: { rows_pointer: "/old" } });
@@ -92,8 +94,7 @@ test("a new checkpoint clears stale selection and both recipes retain shape-fail
 });
 
 test("documented string-field recipe advances exact decoded text and does not reread an ended field", async (t) => {
-  const reference = await readFile(new URL("../../skills/codemode/references/string-field.md", import.meta.url), "utf8");
-  const script = reference.match(/```js\n([\s\S]*?)\n```/)[1];
+  const script = fixtureSource(stringRecipes[0]);
   const text = 'escaped="quote\\slash" 🙂'.repeat(260);
   const h = await harness(t, { rows: [{ id: "event-1", message: text }] });
   h.state.set("saved-string-field-config", { format: "json", selection: { rows_pointer: "/rows" },

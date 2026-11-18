@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { readFile } from "node:fs/promises";
+import { recipes as skillRecipes } from "../fixtures/codemode/skill.mjs";
+import { fixtureSource } from "../fixtures/codemode/source.mjs";
 import test from "node:test";
 import { createCaptureReadTool } from "../../extensions/agent-tools/capture-read.ts";
 
@@ -81,7 +82,14 @@ test("nested value bounds do not expose rejected trees", async () => {
     { value: { nested: "z".repeat(257) } },
   ];
   const p = (await decode(rows)).document.rows.projection;
-  assert.deepEqual(p.items, rows.map(() => ({ value: null })));
+  assert.deepEqual(p.items, []);
+  assert.equal(p.diagnostic.code, "PROJECTION_VALUE_LIMIT");
+  assert.deepEqual(p.diagnostic.fields, [{ field: "value", pointer: "/value", rows_affected: 4, violations: [
+    { limit: "container_entries", relative_pointer: "", maximum: 16, actual: 17, rows_affected: 1 },
+    { limit: "key_chars", relative_pointer: "", maximum: 256, actual: 257, rows_affected: 1 },
+    { limit: "container_depth", relative_pointer: "/0/0/0/0", maximum: 4, actual: 4, rows_affected: 1 },
+    { limit: "string_chars", relative_pointer: "/nested", maximum: 256, actual: 257, rows_affected: 1 },
+  ] }]);
   assert.equal(p.diagnostics.fields.value.value_limit, 4);
   assert.deepEqual(p.diagnostics.limits, { string_chars: 256, container_entries: 16, container_depth: 4, key_chars: 256, finite_numbers: true });
 });
@@ -132,8 +140,7 @@ test("full-scan JSONL issue indexes skip blank lines but retain malformed-record
 });
 
 test("saved-query-facts example gates complete facts and retains partial evidence", async () => {
-  const skill = await readFile(new URL("../../skills/codemode/SKILL.md", import.meta.url), "utf8");
-  const script = [...skill.matchAll(/```js\n([\s\S]*?)```/g)][2][1];
+  const script = fixtureSource(skillRecipes[2]);
   const run = new Function("tools", "load", "store", `return (async () => {${script}})()`);
   const base = await decode([{ id: 1, type: "count", value: 2 }], { fields: { id: "/id", type: "/type", value: "/value" } });
   const partial = await decode([{ id: 1, type: "count", value: "x".repeat(257) }], {
