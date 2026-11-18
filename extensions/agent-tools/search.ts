@@ -1104,7 +1104,7 @@ function buildGrepArgs(input: AgentGrepInput, directory: boolean, target: string
   if (input.ignore_case) args.push("--ignore-case");
   if (input.literal) args.push("--fixed-strings");
   if (input.include_ignored) args.push("--no-ignore");
-  if (input.glob !== undefined) args.push("--glob", input.glob);
+  if (input.glob !== undefined) args.push("--glob", input.glob.replace(/^(!?)(?:\.\/)+/, "$1"));
   if (directory) {
     args.push("--glob", "!**/.git/**");
     if (!input.include_ignored) args.push("--glob", "!**/node_modules/**");

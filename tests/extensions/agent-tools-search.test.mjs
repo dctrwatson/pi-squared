@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { chmod, mkdtemp, mkdir, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
+import { chmod, mkdtemp, mkdir, open, readFile, realpath, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { delimiter, dirname, join } from "node:path";
 import { accessSync, constants } from "node:fs";
@@ -317,6 +317,105 @@ nativeTest("grep normalizes directory, file, and outside paths", async () => {
       assert.equal(outsideResult.content[0].text, `${outsideFile}\n1: needle`);
       assert.deepEqual(outsideResult.details.read_paths, [outsideFile]);
     });
+  });
+});
+
+nativeTest("grep globs use the supplied directory and ignore leading dot-slash", async () => {
+  await withDirectory(async (directory) => {
+    const root = join(directory, "repo");
+    await mkdir(join(root, "migrations", "main"), { recursive: true });
+    await writeFile(join(root, "migrations", "main", "a.js"), "needle\n");
+    await writeFile(join(root, "other.js"), "needle\n");
+    await symlink(root, join(directory, "linked"));
+    await symlink(join(root, "migrations", "main", "a.js"), join(directory, "linked.js"));
+    const tool = grepTool();
+    for (const searchPath of ["repo", "linked", root]) {
+      for (const glob of ["migrations/main/*.js", "./migrations/main/*.js"]) {
+        for (const mode of ["content", "files", "count", "exists"]) {
+          const result = await execute(tool, { pattern: "needle", path: searchPath, glob, mode }, directory);
+          assertStructured(tool, result);
+          assert.equal(result.details.ok, true);
+          assert.equal(result.details.result_count, 1, JSON.stringify({ searchPath, glob, mode }));
+          if (mode === "exists") assert.equal(result.details.exists, true);
+          else {
+            const expectedPath = `${searchPath === "linked" ? "linked" : "repo"}/migrations/main/a.js`;
+            assert.deepEqual(result.details.read_paths, [expectedPath]);
+            assert.equal(await readFile(join(directory, expectedPath), "utf8"), "needle\n");
+          }
+        }
+      }
+    }
+    for (const mode of ["content", "files", "count", "exists"]) {
+      const result = await execute(tool, { pattern: "needle", path: "linked.js", mode }, directory);
+      assert.equal(result.details.result_count, 1);
+      if (mode !== "exists") assert.deepEqual(result.details.read_paths, ["linked.js"]);
+    }
+  });
+});
+
+for (const mode of ["content", "files", "count", "exists"]) {
+  nativeTest(`grep ${mode} normalizes negated dot-slash globs and preserves slash anchoring`, async () => {
+    await withDirectory(async (directory) => {
+      const root = join(directory, "repo");
+      await mkdir(join(root, "sub", "deep"), { recursive: true });
+      const names = ["root.js", "sub/nested.js", "sub/deep/nested.js"];
+      for (const name of names) await writeFile(join(root, name), `needle witness:${name}\n`);
+      const tool = grepTool();
+      for (const [glob, selected] of [
+        ["*.js", names],
+        ["./*.js", names],
+        ["/*.js", ["root.js"]],
+        ["!sub/**", ["root.js"]],
+        ["!./sub/**", ["root.js"]],
+        ["!././sub/**", ["root.js"]],
+      ]) {
+        if (mode === "exists") {
+          for (const name of names) {
+            const result = await execute(tool, {
+              pattern: `witness:${name}`, path: "repo", literal: true, glob, mode,
+            }, directory);
+            assertStructured(tool, result);
+            assert.equal(result.details.ok, true);
+            assert.equal(result.details.exists, selected.includes(name), `${glob}: ${name}`);
+          }
+        } else {
+          const result = await execute(tool, { pattern: "needle", path: "repo", glob, mode }, directory);
+          assertStructured(tool, result);
+          assert.equal(result.details.ok, true);
+          assert.equal(result.details.capture, "complete");
+          assert.equal(result.details.result_count, selected.length, glob);
+          assert.deepEqual([...result.details.read_paths].sort(), selected.map((name) => `repo/${name}`).sort(), glob);
+          if (mode === "count") assert.equal(result.details.total_matching_lines, selected.length, glob);
+        }
+      }
+    });
+  });
+}
+
+nativeTest("grep streams context from files larger than the capture bound at an exact match limit", async () => {
+  await withDirectory(async (directory) => {
+    const file = await open(join(directory, "large.txt"), "w");
+    const chunk = "unmatched line\n".repeat(8192);
+    const chunks = 600;
+    try {
+      for (let index = 0; index < chunks; index += 1) await file.write(chunk);
+      await file.write("before\nneedle\nafter\n");
+    } finally { await file.close(); }
+    assert.ok((await stat(join(directory, "large.txt"))).size > 64 * 1024 * 1024);
+    const tool = grepTool();
+    const result = await execute(tool, { pattern: "needle", path: "large.txt", context: 1, limit: 1 }, directory);
+    assertStructured(tool, result);
+    assert.equal(result.details.capture, "complete");
+    assert.equal(result.details.preview, "complete");
+    assert.equal(result.details.match_limit, undefined);
+    assert.equal(result.details.artifact, undefined);
+    assert.equal(result.details.result_count, 1);
+    const firstLine = chunks * 8192 + 1;
+    assert.deepEqual(result.structuredContent.records, [
+      { path: "large.txt", line_number: firstLine, text: "before", match: false },
+      { path: "large.txt", line_number: firstLine + 1, text: "needle", match: true },
+      { path: "large.txt", line_number: firstLine + 2, text: "after", match: false },
+    ]);
   });
 });
 
