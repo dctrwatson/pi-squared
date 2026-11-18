@@ -150,6 +150,8 @@ Existing `<repo>/.ws/<12-character-branch-hash>/src` workspaces remain supported
 
 The extension validates session cwd and workspace metadata before reuse. It adds workspace metadata to active Pi sessions before it maps them. A live lease prevents another process from changing the same checkout, including serial primary workspaces. It can repair a stale branch session mapping when its checkout is usable.
 
+Activation rejects a registered checkout whose directory is missing before it changes bindings or leases or switches sessions. It does not use Pi's missing-directory `Continue` or `Fork` choices. Restore the directory, or inspect `git worktree list` and use `git worktree prune` to remove stale registrations. Then run `/ws <branch>` without `--worktree` to recover into the primary checkout. This recovery forks the saved session before the switch and preserves the original session file. It does not remove the old workspace's PM directory.
+
 The extension refuses branch changes when the target checkout has staged, unstaged, untracked, dirty-submodule, merge, or rebase state. It does not stash. It does not reset a trusted PR branch without the explicit reset action. It uses `gh pr view` for explicit pull request targets and PR links. It uses `gh pr checkout` only for explicit pull request targets. GitHub CLI authentication and normal GitHub CLI behavior still apply.
 
 ## Limits

@@ -1321,6 +1321,12 @@ export class WorkspaceService {
         throw new WorkspaceError(`Workspace ${branch} is active in another Pi session`);
       }
       const mutableCheckout = await this.mutableCheckoutForActivation(branch, options.parallel);
+      // Pi can fork a missing-directory session to another path without its workspace lease.
+      if (mutableCheckout && !(await pathExists(mutableCheckout))) {
+        throw new WorkspaceError(
+          `Registered workspace checkout is missing: ${mutableCheckout}. Restore the directory, or inspect git worktree list and remove stale registrations with git worktree prune. Then retry without --worktree to use the primary checkout.`,
+        );
+      }
       if (mutableCheckout) await this.assertCheckoutAvailable(state, mutableCheckout, ownerPid);
       const rollback: Rollback = {
         primary: paths.primaryCwd,
