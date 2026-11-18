@@ -1239,8 +1239,17 @@ export class SubagentSessionController {
         this.state.phase = `Retry ${event.attempt}/${event.maxAttempts} in ${Math.round(event.delayMs / 1000)}s`;
         this.addStatus(`${this.state.phase}: ${event.errorMessage}`, "warning");
         return;
-      case "retry_completed":
-        if (!this.isActiveRun(event.run)) return;
+      case "retry_completed": {
+        const accumulator = this.getActiveRunAccumulator(event.run);
+        if (!accumulator) return;
+        // A successful retry replaces the earlier stream failure, not an abort.
+        if (
+          event.success &&
+          !this.interruptPending &&
+          accumulator.assistantStopReason !== "error" &&
+          accumulator.assistantStopReason !== "aborted"
+        )
+          accumulator.failure = undefined;
         this.addStatus(
           event.success
             ? "Automatic retry succeeded"
@@ -1248,6 +1257,7 @@ export class SubagentSessionController {
           event.success ? "success" : "error",
         );
         return;
+      }
       case "summary_retry_scheduled":
         if (!this.isActiveRun(event.run)) return;
         this.addStatus(`Summary retry scheduled${event.errorMessage ? `: ${event.errorMessage}` : ""}`, "warning");

@@ -45,7 +45,7 @@ One `subagent` tool has these actions, in order:
 | `send` | `id`, `prompt` | Send input to an active run. |
 | `cancel` | `id` | Cancel active work; retain the child context. |
 | `status` | `id` | Show child state, recent run IDs, result IDs, and message status. |
-| `inspect` | `id`; optional `after`, `limit`, `tool_call_id` | Read bounded live activity without prompting the child. |
+| `inspect` | `id`; optional `after`, `limit`, `tool_call_id`, `max_bytes` | Read bounded live activity without prompting the child. |
 | `stop` | `id` | Stop the child permanently. |
 | `report` | `id`; optional `byte_offset`, `max_bytes`, `sha256` | Read exact saved report bytes without a child turn. |
 
@@ -64,7 +64,7 @@ subagent({
 })
 // The result text includes child_id and run_id.
 subagent({ action: "wait", run_ids: ["<run-id>"], wait_for: "all", timeout_ms: 1000 })
-subagent({ action: "inspect", id: "auth-fix" })
+subagent({ action: "inspect", id: "auth-fix", max_bytes: 3500 })
 subagent({ action: "send", id: "<run-id>", prompt: "Use the newly supplied test evidence." })
 subagent({ action: "status", id: "auth-fix" })
 subagent({ action: "prompt", id: "auth-fix", prompt: "Validate the integration change." })
@@ -80,7 +80,7 @@ Run states are `starting`, `running`, `completed`, `failed`, `blocked`, `cancell
 
 Before a model follow-up `prompt`, read the latest result with `wait`. The report or large-report discovery notice must return before the assistant turn that requests the follow-up. A `wait_for_result: true` response also counts. `status`, a wait without a final result, and a sibling wait in the same turn do not count. For nested tool calls, return the complete wait text, as plain text or a JSON string. A failed outer call or omitted report does not count. This check does not restrict human panel input or direct registry API calls.
 
-`send` reports `message_id`, `run_id`, and `queued`, `delivered`, or `undelivered` status. Queued does not mean delivered. Check `status` or `wait` for the later state. `cancel` is explicit; it cancels the active run and keeps the child available for a later prompt. `stop` is terminal for the child and cancels active work as needed. Its session file remains on disk.
+`send` reports `message_id`, `run_id`, and `queued`, `delivered`, or `undelivered` status. It also warns that a later report in the same active run replaces its earlier report. If you correct a child that has already reported but has not settled, ask for the full corrected report. Settled reports remain readable by exact run ID after follow-up prompts. Queued does not mean delivered. Check `status` or `wait` for the later state. `cancel` is explicit; it cancels the active run and keeps the child available for a later prompt. `stop` is terminal for the child and cancels active work as needed. Its session file remains on disk.
 
 ### Inspect active work
 
@@ -90,7 +90,7 @@ The response includes the child purpose, exact run ID and state, recent steering
 
 Without `after`, inspection shows up to five recent events. `limit` accepts 1 through 50. Use the returned `nextCursor` as `after` with the same run ID for events in order. `hasMore` indicates another page. `gap` and omission counts identify removed or undisplayed activity. Active-tool summaries are separate from recent events, so event removal does not hide a retained active call.
 
-Use `tool_call_id` for bounded arguments and output from a retained tool call. Do not combine it with `after`. Terminal control sequences are removed. Truncation is explicit and is separate from text cleaning. Removed tool details are unavailable; inspection does not rerun the tool. Each collector keeps at most 64 events and 32 tool records. Arguments are limited to 1 KiB and output to 2 KiB per tool. The global snapshot limit can reduce these excerpts further. Each activity snapshot is at most 6 KiB of JSON. The complete tool response is at most 8 KiB.
+Use `tool_call_id` for bounded arguments and output from a retained tool call. Do not combine it with `after`. Terminal control sequences are removed. Truncation is explicit and is separate from text cleaning. Removed tool details are unavailable; inspection does not rerun the tool. Each collector keeps at most 64 events and 32 tool records. Arguments are limited to 1 KiB and output to 2 KiB per tool. The global snapshot limit can reduce these excerpts further. Each activity snapshot is at most 6 KiB of JSON. `max_bytes` accepts 1 through 8192 and defaults to 8192. It limits the complete successful JSON response, including inspection metadata. Smaller limits can remove events, active-tool summaries, or message text and reduce tool excerpts. Omission counts, truncation flags, and event cursors remain available. If required metadata cannot fit, inspection returns an error instead of incomplete JSON. Error responses use the standard error limit, not `max_bytes`.
 
 Activity is held in memory only for the latest run of each retained child. A new run replaces the previous activity. Reload and branch navigation discard activity. Inspection reports unavailable activity without starting work. Durable reports remain available through `wait`; inspection does not count as reading a final report.
 
@@ -98,7 +98,7 @@ After inspection, target `send` or `cancel` with the exact run ID. A message for
 
 ### Context and reuse
 
-Check retained children before creation. Reuse relevant context for follow-up, integration, and validation. Exact active purpose matches are rejected; this check does not detect all related work. `purpose` defaults to the prompt or persona description.
+Check retained children before creation. Reuse relevant context for follow-up, integration, and validation. Exact active purpose matches are rejected; this check does not detect all related work. Give parallel children distinct purposes. On `create`, `purpose` defaults to the nonblank initial prompt, then the persona description. It is normalized and limited to 240 characters. `prompt` keeps the stored purpose and rejects a supplied `purpose` field.
 
 Fresh context is the default. Supply a small handoff with the objective, scope, project constraints, and required output. Do not embed full transcripts or already discoverable source. Use `mode: "fork"` only when parent history matters. A fork does not change the parent branch. A model-tool fork excludes the in-progress assistant/tool call and ends at the latest parent user request. An ephemeral parent can fall back to fresh mode; the tool reports that fallback.
 
@@ -163,13 +163,25 @@ subagent({ action: "report", id: "<run-id>", max_bytes: 4096 })
 ```
 
 `report` selects the exact run ID, or the latest run for a retained child. It
-returns base64 pages of the UTF-8 `JSON.stringify(report)` bytes. Concatenate the
-decoded bytes before JSON parsing. The digest covers those complete bytes, not
-only the page. `max_bytes` accepts 1 through 8192; the default is 4096.
-`byte_offset` is zero-based. `nextOffset: null` marks EOF. An optional `sha256`
+returns a JSON page with `encoding: "utf8"` and decoded text in `data`. In
+codemode, parse the returned string with `JSON.parse`, then concatenate page
+`data` values before parsing the report. No base64 decoder is needed. The digest
+covers the complete UTF-8 `JSON.stringify(report)` bytes, not only the page. `max_bytes` accepts 1 through 8192; the default is 4096.
+`byte_offset` is zero-based. Pages end at a UTF-8 character boundary; use the
+returned `nextOffset` for the next read. A split start or a byte limit too small
+for the next character fails explicitly. `nextOffset: null` marks EOF. An optional `sha256`
 rejects changed content. Missing files, invalid snapshots, symlinks, and digest
 mismatches fail explicitly; reads do not start a child or replace saved data.
-Small reports still return complete readable text through `wait`.
+Reports that fit the global response limit still return complete readable text
+through one `wait`, including a 9,976-byte report. The separate 8,192-byte
+`report` read cap is unchanged. The registry `readReport` API still returns
+base64 byte pages for host callers.
+
+```js
+const page = JSON.parse(await tools.subagent({ action: "report", id: "<run-id>" }));
+// For a complete single page; otherwise concatenate data using nextOffset first.
+text(JSON.parse(page.data));
+```
 
 The index uses existing immutable run snapshots, not a second report store.
 Reload restores only references on the current parent branch. Abandoned and
@@ -186,7 +198,10 @@ in the report or host metadata. This shared extension does not assign live budge
 A stopped run without a valid report is failed with `completionIssue:
 "missing-report"`. This does not establish a report-schema defect. The snapshot
 keeps the available completion usage, capture references, host metadata, and
-session reference. No recovery turn starts automatically. A valid report needs no
+session reference. No recovery turn starts automatically. An automatic transport
+retry that succeeds delivers its recorded report without another parent prompt.
+A failed retry, an abort, or a run without a valid report is not completed.
+A valid report needs no
 assistant prose; an omitted or empty `result` remains valid when the required
 outcome and nonblank summary pass validation.
 

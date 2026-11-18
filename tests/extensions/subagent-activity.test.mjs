@@ -96,6 +96,28 @@ test("JSON byte limits account for escaping, multibyte text, active tools, and t
   assert.equal(next.events[0].seq, overview.events.at(-1).seq + 1);
 });
 
+test("smaller byte limits preserve event cursors and retained evidence", () => {
+  const activity = new SubagentActivity("sar_one", 0);
+  const initial = activity.inspect({}, 1).nextCursor;
+  for (let index = 0; index < 20; index++) {
+    emit(activity, { type: "status_update", status: '"\\界😀'.repeat(40) }, index + 2);
+  }
+  let cursor = initial;
+  const sequences = [];
+  for (let page = 0; page < 20; page++) {
+    const snapshot = activity.inspect({ after: cursor, limit: 50, maxBytes: 1000 }, 30);
+    assert.ok(Buffer.byteLength(JSON.stringify(snapshot)) <= 1000);
+    assert.ok(snapshot.events.length > 0);
+    sequences.push(...snapshot.events.map(({ seq }) => seq));
+    cursor = snapshot.nextCursor;
+    if (!snapshot.hasMore) break;
+  }
+  assert.deepEqual(sequences, Array.from({ length: 20 }, (_, index) => index + 1));
+  assert.equal(activity.inspect({ after: initial, limit: 50 }, 30).events[0].seq, 1);
+  for (const maxBytes of [0, -1, 1.5, NaN]) assert.throws(() => activity.inspect({ maxBytes }));
+  assert.throws(() => activity.inspect({ maxBytes: 1 }), /metadata/);
+});
+
 test("snapshots cannot mutate retained activity and inspection does not consume events", () => {
   const activity = new SubagentActivity("sar_one", 0);
   startTool(activity, "one");

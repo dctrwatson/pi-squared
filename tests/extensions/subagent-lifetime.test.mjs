@@ -291,7 +291,8 @@ test("wait retrieves reports after stopped child metadata is pruned", async (t) 
         assert.match(waited.content[0].text, /Read exact saved report bytes with action "report"/);
         const page = await h.call({ action: "report", id: original.details.run_id });
         assert.equal(page.details.ok, true);
-        assert.match(Buffer.from(page.details.page.data, "base64").toString(), /x{100}/);
+        assert.equal(page.details.page.encoding, "utf8");
+        assert.ok(page.details.page.data.includes(body.slice(0, 100)), "the decoded page retains exact report bytes");
         assert.doesNotMatch(waited.content[0].text, /Use action "prompt"/);
       } else assert.match(waited.content[0].text, /Original retained report/);
     });

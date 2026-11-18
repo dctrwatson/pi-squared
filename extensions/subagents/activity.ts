@@ -9,6 +9,7 @@ export interface SubagentActivityQuery {
   after?: string;
   limit?: number;
   toolCallId?: string;
+  maxBytes?: number;
 }
 
 interface ActivityEvent {
@@ -285,6 +286,9 @@ export class SubagentActivity {
   }
 
   inspect(query: SubagentActivityQuery = {}, now = Date.now()): SubagentActivitySnapshot {
+    const maxBytes = Math.min(query.maxBytes ?? MAX_SUBAGENT_ACTIVITY_BYTES, MAX_SUBAGENT_ACTIVITY_BYTES);
+    if (!Number.isSafeInteger(maxBytes) || maxBytes < 1)
+      throw new Error("Inspection byte limit must be a positive integer");
     const limit = query.limit ?? 5;
     if (!Number.isSafeInteger(limit) || limit < 1 || limit > 50)
       throw new Error("Inspection limit must be 1 through 50");
@@ -345,7 +349,7 @@ export class SubagentActivity {
       snapshot.nextCursor = `${this.runId}:${last}`;
       snapshot.hasMore = last < this.sequence;
       snapshot.omittedEvents = this.sequence - snapshot.events.length;
-      if (Buffer.byteLength(JSON.stringify(snapshot), "utf8") <= MAX_SUBAGENT_ACTIVITY_BYTES) return snapshot;
+      if (Buffer.byteLength(JSON.stringify(snapshot), "utf8") <= maxBytes) return snapshot;
       if (snapshot.events.length > 1) snapshot.events.pop();
       else if (snapshot.activeTools.length) {
         snapshot.activeTools.pop();

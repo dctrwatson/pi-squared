@@ -128,6 +128,9 @@ test("validation is action-specific and rejects removed or misplaced fields", as
     [{ action: "inspect", id: "child", after: "a", tool_call_id: "t" }, /cannot be used together/],
     [{ action: "inspect", id: "child", after: "x".repeat(257) }, /after exceeds/],
     [{ action: "inspect", id: "child", limit: 51 }, /limit is not valid/],
+    ...[0, 8193, 1.5, "3500"].map((max_bytes) => [
+      { action: "inspect", id: "child", max_bytes }, /max_bytes is not valid/,
+    ]),
     [{ action: "create" }, /persona is required/],
     [{ action: "create", persona: "missing" }, /Unknown subagent persona.*scout/],
     [{ action: "create", persona: "scout", context: "only context" }, /context requires an accompanying prompt/],
@@ -164,6 +167,11 @@ test("dormant create needs no context and returns visible child identity", async
   assert.equal(inspection.details.ok, true);
   assert.match(inspection.content[0].text, /not retained/);
   assert.equal(inspection.details.inspection.activity, undefined);
+  const bounded = await h.call({ action: "inspect", id: "evidence", max_bytes: 3500 });
+  assert.equal(bounded.details.ok, true);
+  assert.ok(Buffer.byteLength(bounded.content[0].text) <= 3500);
+  const tooSmall = await h.call({ action: "inspect", id: "evidence", max_bytes: 1 });
+  assert.equal(tooSmall.details.ok, false);
   const stopped = await h.call({ action: "stop", id: "evidence" });
   assert.match(stopped.content[0].text, /Stopped evidence; child_id=/);
 });
@@ -225,6 +233,19 @@ test("parent inspection is bounded, supports run-specific steering, and does not
   assert.equal(detail.details.ok, true);
   assert.ok(JSON.parse(detail.content[0].text).activity.tool);
   for (const result of [inspected, page, detail]) assert.ok(Buffer.byteLength(result.content[0].text) <= MAX_SUBAGENT_INSPECTION_BYTES);
+  assert.ok(Buffer.byteLength(detail.content[0].text) > 3500);
+  for (const query of [{}, { tool_call_id: "tool-1" }, { after: visible.activity.nextCursor }]) {
+    const bounded = await h.call({ action: "inspect", id: runId, ...query, max_bytes: 3500 });
+    assert.equal(bounded.details.ok, true, bounded.content[0].text);
+    assert.ok(Buffer.byteLength(bounded.content[0].text) <= 3500);
+    assert.deepEqual(JSON.parse(bounded.content[0].text), bounded.details.inspection);
+    assert.doesNotMatch(bounded.content[0].text, /\ufffd/);
+    if (query.tool_call_id) assert.equal(bounded.details.inspection.activity.tool.truncated, true);
+  }
+  const explicitDefault = await h.call({ action: "inspect", id: runId, max_bytes: 8192 });
+  assert.equal(explicitDefault.details.ok, true);
+  const tooSmall = await h.call({ action: "inspect", id: runId, max_bytes: 1 });
+  assert.equal(tooSmall.details.ok, false);
   const sent = await h.call({ action: "send", id: runId, prompt: "Use the focused check" });
   assert.equal(sent.details.ok, true, sent.content[0].text);
   assert.match(sent.content[0].text, /child_id=sa_/);

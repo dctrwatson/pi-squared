@@ -45,6 +45,7 @@ function makePiBackend({
     },
   ],
   onPrompt,
+  eventSink,
   clearQueueResult = { steering: [], followUp: [] },
   clearQueueError,
 } = {}) {
@@ -80,7 +81,7 @@ function makePiBackend({
   const backend = new PiRpcBackend({
     cwd: "/tmp",
     args: [],
-    onEvent(event) { events.push(event); },
+    onEvent(event) { events.push(event); eventSink?.(event); },
     onExit() {},
   }, (options) => {
     rpcOptions = options;
@@ -782,4 +783,58 @@ test("PiRpcBackend preserves boolean provider cost metadata in history, messages
     }
     await backend.stop();
   }
+});
+
+test("a transport retry delivers its recorded report without another prompt", async () => {
+  for (const withReport of [true, false]) {
+    let prompts = 0;
+    const report = makeReport("Recovered UTF-8: café 😀");
+    const controller = new SubagentSessionController({ ui: {} }, {
+      args: [], cwd: "/tmp", mode: "fresh", initialPrompt: "", scopedModels: [],
+    }, (callbacks) => makePiBackend({
+      messages: [], eventSink: callbacks.onEvent,
+      state: { thinkingLevel: "off", isStreaming: false, isCompacting: false },
+      onPrompt(_message, emit) {
+        prompts++;
+        emit({ type: "agent_start" });
+        emit({ type: "message_end", message: { role: "assistant", content: "", stopReason: "error", errorMessage: "stream disconnected" } });
+        emit({ type: "agent_end", willRetry: true });
+        emit({ type: "auto_retry_start", attempt: 1, maxAttempts: 2, delayMs: 0, errorMessage: "stream disconnected" });
+        emit({ type: "agent_start" });
+        if (withReport) {
+          emit({ type: "message_end", message: { role: "assistant", content: [], stopReason: "toolUse" } });
+          emitReport(emit, report);
+        }
+        emit({ type: "auto_retry_end", success: withReport, ...(withReport ? {} : { finalError: "stream disconnected" }) });
+        emit({ type: "agent_settled" });
+      },
+    }).backend);
+    try {
+      if (withReport) {
+        const completion = await controller.promptAndWait("Finish the assigned request");
+        assert.deepEqual(completion.report, report);
+        assert.equal(controller.returnText(), report.result);
+      } else {
+        await assert.rejects(controller.promptAndWait("Finish the assigned request"), /stream disconnected/);
+        assert.equal(controller.returnText(), undefined);
+      }
+      assert.equal(prompts, 1);
+    } finally {
+      await controller.stop();
+    }
+  }
+});
+
+test("a later report in the same unsettled run replaces the earlier report", async () => {
+  const { backend, events, emit } = makePiBackend();
+  emit({ type: "agent_start" });
+  const run = events[0].run;
+  const first = makeReport("First full report");
+  emitReport(emit, first, { id: "first" });
+  emit({ type: "message_start", message: { role: "user", content: "Correct the report" } });
+  const corrected = makeReport("Corrected full report");
+  emitReport(emit, corrected, { id: "corrected" });
+  emit({ type: "agent_settled" });
+  assert.deepEqual((await backend.getRunCompletion(run)).report, corrected);
+  assert.notDeepEqual((await backend.getRunCompletion(run)).report, first);
 });

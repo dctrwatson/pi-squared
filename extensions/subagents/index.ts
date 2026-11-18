@@ -43,8 +43,8 @@ import {
   type SubagentPiLaunchPolicy,
   type SubagentRunRecord,
 } from "./registry.ts";
-
 import { subagentReportReference } from "./report.ts";
+import { boundSubagentReportPage, MAX_SUBAGENT_RESPONSE_BYTES } from "./report-page.ts";
 
 export type { SubagentActivityQuery, SubagentActivitySnapshot } from "./activity.ts";
 export {
@@ -115,20 +115,21 @@ export {
   type SubagentRunRecord,
   type SubagentTargetContract,
 } from "./registry.ts";
-
 export type { SubagentReport } from "./report.ts";
+export { MAX_SUBAGENT_RESPONSE_BYTES } from "./report-page.ts";
 export { getPiInvocation } from "./rpc.ts";
 export { getSubagentPanelWidths } from "./ui.ts";
 
 const MAX_PARENT_CONTEXT_CHARS = 8_000;
 // These limits apply to the complete wait response, not to each report.
-export const MAX_SUBAGENT_RESPONSE_BYTES = 16 * 1_024;
 export const MAX_SUBAGENT_RESPONSE_LINES = 400;
 export const MAX_SUBAGENT_INSPECTION_BYTES = 8 * 1_024;
 const MAX_SUBAGENT_ERROR_BYTES = 2_000;
 const MAX_STATUS_RUNS = 5;
 const MAX_STATUS_MESSAGES = 10;
 const RESULT_DELIVERY_ENTRY_TYPE = "subagent-result-delivery";
+const REPORT_REPLACEMENT_WARNING =
+  "If this run has already reported, a later report replaces its earlier report. Ask for the full corrected report. Settled runs remain readable by run ID.";
 
 interface SubagentResultDelivery {
   runIds: string[];
@@ -149,13 +150,18 @@ export function resolveSubagentCreationSettings(persona?: SubagentPersona): {
 
 const ACTIONS = ["create", "list", "prompt", "wait", "send", "cancel", "status", "inspect", "stop", "report"] as const;
 const SubagentParameters = Type.Object({
-  action: Type.Enum(ACTIONS, { description: "inspect: read live activity, at most 8 KiB" }),
+  action: Type.Enum(ACTIONS, { description: "inspect: live activity" }),
   id: Type.Optional(
-    Type.String({ maxLength: 64, description: "Child name/ID; inspect/send/cancel/report also accept run ID" }),
+    Type.String({ maxLength: 64, description: "Child name/ID; inspect/send/cancel/report: run ID too" }),
   ),
   name: Type.Optional(Type.String({ maxLength: 64 })),
-  purpose: Type.Optional(Type.String({ maxLength: 240, description: "Stable objective" })),
-  persona: Type.Optional(Type.String({ maxLength: 64, description: "Exact listed persona; required for create" })),
+  purpose: Type.Optional(
+    Type.String({
+      maxLength: 240,
+      description: "Distinct purpose; create only",
+    }),
+  ),
+  persona: Type.Optional(Type.String({ maxLength: 64, description: "create: exact listed persona" })),
   lifetime: Type.Optional(Type.Enum(SUBAGENT_LIFETIMES, { description: "task default; one-shot needs prompt" })),
   mode: Type.Optional(Type.Enum(["fresh", "fork"] as const, { description: "fresh default; fork parent history" })),
   skills: Type.Optional(
@@ -169,33 +175,32 @@ const SubagentParameters = Type.Object({
       { additionalProperties: false, description: "Host may enforce" },
     ),
   ),
-  prompt: Type.Optional(Type.String({ description: "Request or active-run message" })),
-  wait_for_result: Type.Optional(Type.Boolean({ description: "create/prompt only; default false" })),
+  prompt: Type.Optional(Type.String({ description: "Task or steering" })),
+  wait_for_result: Type.Optional(Type.Boolean({ description: "create/prompt; false default" })),
   context: Type.Optional(
     Type.String({
       maxLength: MAX_PARENT_CONTEXT_CHARS,
-      description:
-        "First fresh prompt (also after dormant create): put required persona context here, not in prompt. Fork satisfies it; later context optional.",
+      description: "First fresh prompt needs persona context here, also after dormant create; fork satisfies it.",
     }),
   ),
   run_ids: Type.Optional(Type.Array(Type.String({ minLength: 1, maxLength: 128 }), { minItems: 1, maxItems: 20 })),
   wait_for: Type.Optional(Type.Enum(["any", "all"] as const)),
   timeout_ms: Type.Optional(
-    Type.Integer({ minimum: 0, maximum: 2_147_483_647, description: "Wait only; timeout does not cancel runs" }),
+    Type.Integer({ minimum: 0, maximum: 2_147_483_647, description: "wait only; does not cancel runs" }),
   ),
   kind: Type.Optional(Type.Enum(["subagents", "personas", "runs"] as const)),
   outcome: Type.Optional(
     Type.Enum(["completed", "failed", "blocked", "cancelled", "interrupted", "starting", "running"] as const),
   ),
   byte_offset: Type.Optional(Type.Integer({ minimum: 0, maximum: 1_048_576 })),
-  max_bytes: Type.Optional(Type.Integer({ minimum: 1, maximum: 8_192 })),
+  max_bytes: Type.Optional(
+    Type.Integer({ minimum: 1, maximum: 8_192, description: "inspect/report; defaults 8192/4096 bytes" }),
+  ),
   sha256: Type.Optional(Type.String({ pattern: "^[a-f0-9]{64}$" })),
   offset: Type.Optional(Type.Integer({ minimum: 0, maximum: 10_000 })),
   limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 50 })),
-  after: Type.Optional(Type.String({ maxLength: 256, description: "Inspect events after this returned cursor" })),
-  tool_call_id: Type.Optional(
-    Type.String({ maxLength: 256, description: "Inspect bounded tool arguments and output" }),
-  ),
+  after: Type.Optional(Type.String({ maxLength: 256, description: "inspect: returned event cursor" })),
+  tool_call_id: Type.Optional(Type.String({ maxLength: 256, description: "inspect: bounded arguments/output" })),
 });
 type SubagentToolInput = Static<typeof SubagentParameters>;
 
@@ -219,7 +224,7 @@ const ACTION_FIELDS: Record<string, readonly string[]> = {
   send: ["id", "prompt"],
   cancel: ["id"],
   status: ["id"],
-  inspect: ["id", "after", "limit", "tool_call_id"],
+  inspect: ["id", "after", "limit", "tool_call_id", "max_bytes"],
   stop: ["id"],
 };
 class SubagentInputError extends Error {}
@@ -231,7 +236,11 @@ function validateInput(params: SubagentToolInput): void {
   const allowed = ACTION_FIELDS[params.action] ?? [];
   for (const [field, value] of Object.entries(params)) {
     if (field !== "action" && !allowed.includes(field)) {
-      throw new SubagentInputError(`${field} is not valid for ${params.action}`);
+      throw new SubagentInputError(
+        field === "purpose" && params.action === "prompt"
+          ? "purpose is valid only for create; prompt keeps the child's stored purpose. Use a distinct purpose when you create parallel children."
+          : `${field} is not valid for ${params.action}`,
+      );
     }
     if (value === undefined) continue;
     if (
@@ -862,19 +871,19 @@ export default function (host: ExtensionAPI, options: SubagentExtensionOptions &
     name: "subagent",
     label: "Subagent",
     description: [
-      `Delegate scoped Pi work. Retain ${MAX_RETAINED_SUBAGENTS} children; run ${MAX_CONCURRENT_SUBAGENTS}. Children share local authority.`,
+      `Scoped Pi children share host authority. Retain ${MAX_RETAINED_SUBAGENTS}; run ${MAX_CONCURRENT_SUBAGENTS}.`,
       ...discovery.personas.flatMap((persona) =>
-        persona.contextRequirements ? [`${persona.name} first-prompt context: ${persona.contextRequirements}`] : [],
+        persona.contextRequirements ? [`${persona.name} context: ${persona.contextRequirements}`] : [],
       ),
     ].join("\n"),
     promptSnippet: "Delegate scoped work; reuse child context",
     promptGuidelines: [
-      "Check retained children before create; list unknown personas. Select by the delegated output. Give workers explicit file or responsibility ownership and preserve concurrent work.",
-      "For read-only analysis with subagent, assign explorer bounded evidence collection; keep comparisons, diagnosis, and recommendations in the primary agent. Do not use worker for investigation alone; reviewer is for independent defect review.",
-      "create/prompt return child_id and run_id before startup. Start independent work, then wait on run_ids. Read the last report with wait before a follow-up prompt. Wait timeout or cancellation does not cancel children; use cancel explicitly. Use inspect for on-demand activity and send for active-run input. Target its run ID to avoid newer work.",
-      'Use subagent list kind "runs" to find earlier outcomes; report reads saved bytes without a child turn. References do not grant artifact access.',
-      "For subagent, default to task and fresh context. Put required first-prompt background in the context field, not only in prompt; omit both for dormant create. Fork only when parent history matters.",
-      "Reuse children for follow-up, integration, and validation. For DETAILS_AVAILABLE request an index or named sections, not the task again. Stop only on request, when context is no longer useful, or to free retention capacity.",
+      "Before create, check retained children; list unknown personas. Give parallel children distinct purposes. purpose is create-only; default: initial prompt, then persona description. prompt keeps it. Select by delegated output. Give workers explicit ownership; preserve concurrent work.",
+      "For read-only analysis, assign explorer bounded evidence collection; keep comparisons, diagnosis, and recommendations in the parent. Do not use worker for investigation alone; use reviewer for independent defect review.",
+      "create/prompt return child_id/run_id before startup. Start independent work, then wait on run_ids. Read the last report with wait before follow-up prompt. Wait timeout/cancellation does not cancel children; use cancel. inspect reads activity; send steers active work. Target the run ID to avoid newer work.",
+      'list kind "runs" finds earlier outcomes; report reads saved bytes without a child turn. References grant no artifact access.',
+      "Default to task/fresh. Put required first-prompt background in context, not prompt; omit both for dormant create. Fork only when parent history matters.",
+      "Reuse children for follow-up, integration, and validation. For DETAILS_AVAILABLE request an index or named sections, not a rerun. Stop only on request, when context is no longer useful, or to free capacity.",
     ],
     parameters: SubagentParameters,
     async execute(toolCallId, params, signal, onUpdate, ctx) {
@@ -913,7 +922,7 @@ export default function (host: ExtensionAPI, options: SubagentExtensionOptions &
               .find((item) => item.status !== "stopped" && item.purpose.toLowerCase() === purpose.toLowerCase());
             if (reusable)
               throw new SubagentInputError(
-                `child_id=${reusable.id} already retains this purpose; reuse it with prompt`,
+                `child_id=${reusable.id} already retains this purpose; reuse it with prompt, or give parallel children distinct purposes. purpose defaults to the initial prompt, then the persona description.`,
               );
             const skills = resolveSelectedSubagentSkills(params.skills, parentSkills);
             validateSelectedPersonaSkills(persona, params.skills, parentSkills);
@@ -1004,12 +1013,31 @@ export default function (host: ExtensionAPI, options: SubagentExtensionOptions &
           }
           case "report": {
             signal?.throwIfAborted();
-            const page = registry.readReport(
+            const saved = registry.readReport(
               requireText(params.id, "id"),
               params.byte_offset,
               params.max_bytes,
               params.sha256,
             );
+            const bytes = Buffer.from(saved.data, "base64");
+            let data: string;
+            try {
+              // Keep complete UTF-8 characters while retaining byte-based cursors.
+              data = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes, {
+                stream: saved.nextOffset !== null,
+              });
+            } catch {
+              throw new SubagentInputError("byte_offset must be at a UTF-8 character boundary; use nextOffset");
+            }
+            if (bytes.length && !data.length)
+              throw new SubagentInputError("max_bytes is too small for the next UTF-8 character");
+            const end = saved.offset + Buffer.byteLength(data, "utf8");
+            const page = boundSubagentReportPage({
+              ...saved,
+              encoding: "utf8",
+              data,
+              nextOffset: end < saved.bytes ? end : null,
+            });
             return {
               content: [{ type: "text", text: JSON.stringify(page) }],
               details: { ok: true, tool: "subagent", action: "report", page },
@@ -1141,7 +1169,7 @@ export default function (host: ExtensionAPI, options: SubagentExtensionOptions &
               content: [
                 {
                   type: "text",
-                  text: `child_id=${registry.runFor(message.runId).childId}; run_id=${message.runId}; message_id=${message.id}; status=${message.status}`,
+                  text: `child_id=${registry.runFor(message.runId).childId}; run_id=${message.runId}; message_id=${message.id}; status=${message.status}\n${REPORT_REPLACEMENT_WARNING}`,
                 },
               ],
               details: {
@@ -1149,6 +1177,7 @@ export default function (host: ExtensionAPI, options: SubagentExtensionOptions &
                 tool: "subagent",
                 action: "send",
                 message: { id: message.id, runId: message.runId, status: message.status },
+                reportReplacementWarning: REPORT_REPLACEMENT_WARNING,
               },
             };
           }
@@ -1192,14 +1221,20 @@ export default function (host: ExtensionAPI, options: SubagentExtensionOptions &
             };
           }
           case "inspect": {
-            const inspection = registry.inspect(requireText(params.id, "id"), {
-              after: params.after,
-              limit: params.limit,
-              toolCallId: params.tool_call_id,
-            });
-            const text = JSON.stringify(inspection);
-            if (Buffer.byteLength(text, "utf8") > MAX_SUBAGENT_INSPECTION_BYTES)
-              throw new Error("Inspection metadata exceeds the 8 KiB response limit");
+            const id = requireText(params.id, "id");
+            const query = { after: params.after, limit: params.limit, toolCallId: params.tool_call_id };
+            const maxBytes = params.max_bytes ?? MAX_SUBAGENT_INSPECTION_BYTES;
+            let inspection = registry.inspect(id, query);
+            let text = JSON.stringify(inspection);
+            if (Buffer.byteLength(text, "utf8") > maxBytes && inspection.activity) {
+              // Reserve space for the complete inspection envelope before reducing activity.
+              const overhead = Buffer.byteLength(text, "utf8") - Buffer.byteLength(JSON.stringify(inspection.activity));
+              if (overhead >= maxBytes) throw new SubagentInputError("max_bytes is too small for inspection metadata");
+              inspection = registry.inspect(id, { ...query, maxBytes: maxBytes - overhead });
+              text = JSON.stringify(inspection);
+            }
+            if (Buffer.byteLength(text, "utf8") > maxBytes)
+              throw new SubagentInputError("max_bytes is too small for inspection metadata");
             return {
               content: [{ type: "text", text }],
               details: { ok: true, tool: "subagent", action: "inspect", inspection },

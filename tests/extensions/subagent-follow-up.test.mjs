@@ -7,8 +7,9 @@ import { InMemoryCredentialStore, fauxAssistantMessage, fauxProvider, fauxToolCa
 import { createAgentSession, DefaultResourceLoader, ModelRuntime, SessionManager, SettingsManager } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import subagents from "../../extensions/subagents/index.ts";
+import { createCodemodeExtension } from "../../node_modules/@earendil-works/pi-coding-agent/dist/extensions/codemode/index.js";
 
-async function harness(t) {
+async function harness(t, { holdRun = false, codemode = false, reportResult = "Review findings" } = {}) {
   const cwd = await mkdtemp(join(tmpdir(), "pi-subagent-follow-up-"));
   t.after(() => rm(cwd, { recursive: true, force: true }));
   const personaDirectory = join(cwd, "personas");
@@ -16,25 +17,29 @@ async function harness(t) {
   await writeFile(join(personaDirectory, "reviewer.md"), "---\nname: reviewer\ndescription: Review assigned work\n---\nReview only assigned work.\n");
   let sequence = 0;
   let nestedMode = "complete";
+  let settle;
   const backendFactory = (callbacks) => ({
     runtime: "pi", displayName: "Offline Pi",
-    capabilities: { extensionUi: false, steering: false, queuedFollowUp: false, modelControls: false,
+    capabilities: { extensionUi: false, steering: true, queuedFollowUp: false, modelControls: false,
       thinkingControls: false, sessionHistory: false, sessionFile: false, usage: false, toolOutput: false },
     async start() {}, async stop() {}, getDiagnostics: () => "",
     async getState() { return { connection: { runtime: "pi", id: "offline" }, thinkingLevel: "off", isStreaming: false, isCompacting: false }; },
     async prompt() {
       const run = { runtime: "pi", id: `offline-${++sequence}` };
       callbacks.onEvent({ type: "run_started", run });
-      callbacks.onEvent({ type: "run_settled", run });
+      settle = () => callbacks.onEvent({ type: "run_settled", run });
+      if (!holdRun) settle();
       return { run };
     },
-    async getRunCompletion() { return { text: "Review findings", report: { outcome: "completed", summary: "Review complete", result: "Review findings" }, responseProduced: true, stopReason: "toolUse" }; },
+    async steer() {},
+    async getRunCompletion() { return { text: reportResult, report: { outcome: "completed", summary: "Review complete", result: reportResult }, responseProduced: true, stopReason: "toolUse" }; },
   });
-  const settingsManager = SettingsManager.inMemory({ compaction: { enabled: false }, retry: { enabled: false }, images: { autoResize: false }, defaultTools: [] });
+  const settingsManager = SettingsManager.inMemory({ compaction: { enabled: false }, retry: { enabled: false }, images: { autoResize: false }, defaultTools: codemode ? ["+codemode"] : [] });
   const resourceLoader = new DefaultResourceLoader({ cwd, agentDir: join(cwd, "agent"), settingsManager,
     noExtensions: true, noSkills: true, noPromptTemplates: true, noThemes: true, noContextFiles: true,
     systemPrompt: "", appendSystemPrompt: [],
-    extensionFactories: [(pi) => subagents(pi, { personaDirectory, backendFactory }), (pi) => {
+    additionalExtensionPaths: codemode ? ["builtin:codemode"] : [],
+    extensionFactories: [...(codemode ? [{ name: "codemode", builtin: true, factory: createCodemodeExtension({ models: false }) }] : []), (pi) => subagents(pi, { personaDirectory, backendFactory }), (pi) => {
       pi.registerTool({ name: "nested_subagent", label: "Nested subagent", description: "Call the subagent tool",
         parameters: Type.Object({}, { additionalProperties: true }),
         async execute(_id, input, signal, _update, ctx) {
@@ -83,7 +88,7 @@ async function harness(t) {
     assert.equal(result.isError, expectedError, JSON.stringify(result));
     return result;
   };
-  return { session, call, provider, prompts: () => sequence, setNestedMode(value) { nestedMode = value; } };
+  return { session, call, provider, prompts: () => sequence, settle: () => settle(), setNestedMode(value) { nestedMode = value; } };
 }
 
 for (const toolName of ["subagent", "nested_subagent"]) {
@@ -202,4 +207,45 @@ test("offline SDK rejects follow-up calls issued with an unread wait result", as
   const next = await h.call("subagent", { action: "prompt", id: childId, prompt: "Review the next change", wait_for_result: true });
   assert.equal(next.details.ok, true, next.content[0].text);
   assert.equal(h.prompts(), 2);
+});
+
+test("purpose defaults use the initial prompt or persona description and remain create-only", async (t) => {
+  const h = await harness(t);
+  const first = await h.call("subagent", { action: "create", persona: "reviewer", prompt: "Review alpha", wait_for_result: true });
+  assert.equal(first.details.subagent.purpose, "Review alpha");
+  const duplicate = await h.call("subagent", { action: "create", persona: "reviewer", prompt: "Review alpha" });
+  assert.equal(duplicate.details.error.code, "INVALID_INPUT");
+  assert.ok(duplicate.details.error.message.includes("distinct purposes"));
+  const second = await h.call("subagent", { action: "create", persona: "reviewer", purpose: "Review beta", prompt: "Review alpha", wait_for_result: true });
+  assert.equal(second.details.subagent.purpose, "Review beta");
+  const invalid = await h.call("subagent", { action: "prompt", id: first.details.subagent.id, purpose: "Replacement", prompt: "Next" });
+  assert.equal(invalid.details.error.code, "INVALID_INPUT");
+  assert.ok(invalid.details.error.message.includes("prompt keeps"));
+  const followup = await h.call("subagent", { action: "prompt", id: first.details.subagent.id, prompt: "Review gamma", wait_for_result: true });
+  assert.equal(followup.details.subagent.purpose, "Review alpha");
+  const dormant = await h.call("subagent", { action: "create", persona: "reviewer" });
+  assert.equal(dormant.details.subagent.purpose, "Review assigned work");
+});
+
+test("send warns that a correction can replace a report in the same active run", async (t) => {
+  const h = await harness(t, { holdRun: true });
+  const first = await h.call("subagent", { action: "create", persona: "reviewer", prompt: "Review the work" });
+  await new Promise(setImmediate);
+  const sent = await h.call("subagent", { action: "send", id: first.details.run_id, prompt: "Return the full corrected report" });
+  assert.equal(sent.details.ok, true, sent.content[0].text);
+  assert.ok(sent.details.reportReplacementWarning.includes("replaces its earlier report"));
+  assert.ok(sent.content[0].text.includes(sent.details.reportReplacementWarning));
+  h.settle();
+  await h.call("subagent", { action: "wait", run_ids: [first.details.run_id] });
+});
+
+test("native codemode parses and prints a Unicode report with one output item and no decoder", async (t) => {
+  const reportResult = 'Exact UTF-8 café 😀 {"checked":true}\n';
+  const h = await harness(t, { codemode: true, reportResult });
+  const first = await h.call("subagent", { action: "create", persona: "reviewer", prompt: "Review the work", wait_for_result: true });
+  const runId = first.details.runs[0].id;
+  const result = await h.call("codemode", { code: `const page = JSON.parse(await tools.subagent({action:"report",id:${JSON.stringify(runId)}})); text(JSON.parse(page.data));` });
+  const outputs = result.content.filter((block) => block.type === "text");
+  assert.equal(result.details.calls.length, 1, "one report read and one text call deliver the complete decoded report");
+  assert.deepEqual(JSON.parse(outputs.at(-1).text), { outcome: "completed", summary: "Review complete", result: reportResult });
 });
