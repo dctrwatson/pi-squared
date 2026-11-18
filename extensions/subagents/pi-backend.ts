@@ -877,6 +877,15 @@ export class PiRpcBackend implements SubagentBackend {
   }
 
   private handleOutput(output: SubagentRpcOutput): void {
+    if (output.type === "entry_appended") {
+      const entry = isRecord(output.entry) ? output.entry : undefined;
+      const usage = entry?.type === "usage" && entry.kind === "cache_warm" ? usageFrom(entry.usage) : undefined;
+      if (usage) {
+        // Pi's usage entry has no run ID. Attribute it to the run active at receipt.
+        this.options.onEvent({ type: "cache_warmed", ...(this.activeRun ? { run: this.activeRun } : {}), usage });
+      }
+      return;
+    }
     if (output.type === "agent_start") {
       this.options.onEvent({ type: "run_started", run: this.ensureActiveRun() });
       return;

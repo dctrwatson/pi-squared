@@ -349,6 +349,7 @@ export type SubagentBackendEvent =
       readonly truncated?: true;
     }
   | { readonly type: "usage_update"; readonly run: SubagentRun; readonly usage: SubagentUsage }
+  | { readonly type: "cache_warmed"; readonly run?: SubagentRun; readonly usage: SubagentUsage }
   | { readonly type: "status_update"; readonly run: SubagentRun; readonly status: string; readonly truncated?: true }
   | { readonly type: "runtime_warning"; readonly run: SubagentRun; readonly warning: string; readonly truncated?: true }
   | { readonly type: "policy_warning"; readonly run: SubagentRun; readonly warning: string; readonly truncated?: true }

@@ -186,6 +186,17 @@ interface SubagentSubmission {
   runResult?: SubagentPromptRequestResult;
 }
 
+function emptyUsage(): Omit<UsageTotals, "turns"> {
+  return {
+    input: 0,
+    output: 0,
+    cacheRead: 0,
+    cacheWrite: 0,
+    totalTokens: 0,
+    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+  };
+}
+
 function boundedError(error: unknown): Error {
   const message = error instanceof Error ? error.message : String(error);
   if (message.length <= MAX_ERROR_CHARS) return new Error(message);
@@ -225,6 +236,8 @@ export class SubagentSessionController {
   private stopping = false;
   private startPromise: Promise<void> | undefined;
   private settledRevision = 0;
+  // Idle refreshes belong to panel totals, not to a prompt's reported usage.
+  private readonly promptUsage = emptyUsage();
   // Part counts keep prompt cost sources separate from earlier session costs.
   private usageParts = 0;
   private estimatedCostParts = 0;
@@ -268,15 +281,7 @@ export class SubagentSessionController {
       thinking: "off",
       items: [],
       omittedItems: 0,
-      usage: {
-        turns: 0,
-        input: 0,
-        output: 0,
-        cacheRead: 0,
-        cacheWrite: 0,
-        totalTokens: 0,
-        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-      },
+      usage: { ...emptyUsage(), turns: 0 },
       extensionUi: false,
       extensionStatuses: new Map(),
       extensionWidgets: new Map(),
@@ -461,8 +466,8 @@ export class SubagentSessionController {
         );
       }
       const usageBefore = {
-        ...this.state.usage,
-        cost: { ...this.state.usage.cost },
+        ...this.promptUsage,
+        cost: { ...this.promptUsage.cost },
         parts: this.usageParts,
         estimatedCostParts: this.estimatedCostParts,
       };
@@ -485,7 +490,7 @@ export class SubagentSessionController {
   }
 
   private usageSince(before: Usage & { parts: number; estimatedCostParts: number }): SubagentUsage {
-    const current = this.state.usage;
+    const current = this.promptUsage;
     return {
       input: Math.max(0, current.input - before.input),
       output: Math.max(0, current.output - before.output),
@@ -1283,6 +1288,11 @@ export class SubagentSessionController {
         this.addUsage(event.usage, false);
         this.touch();
         return;
+      case "cache_warmed":
+        if (event.run && !this.isActiveRun(event.run)) return;
+        this.addUsage(event.usage, false, event.run !== undefined);
+        this.touch();
+        return;
       case "status_update":
         if (!this.isActiveRun(event.run)) return;
         this.setTransientStatus(event.status, "info");
@@ -1426,19 +1436,25 @@ export class SubagentSessionController {
     this.touch();
   }
 
-  private addUsage(usage: SubagentUsage | undefined, countTurn: boolean): void {
+  private addUsage(usage: SubagentUsage | undefined, countTurn: boolean, includeInPrompt = true): void {
     if (!usage) return;
-    this.usageParts++;
-    if (usage.cost?.totalFromProvider !== true) this.estimatedCostParts++;
-    this.state.usage.cost.totalFromProvider = this.estimatedCostParts === 0;
-    if (countTurn) this.state.usage.turns++;
-    for (const field of ["input", "output", "cacheRead", "cacheWrite", "totalTokens"] as const) {
-      this.state.usage[field] += usage[field] ?? 0;
+    const providerReported = usage.cost?.totalFromProvider === true;
+    this.state.usage.cost.totalFromProvider = this.state.usage.cost.totalFromProvider !== false && providerReported;
+    if (includeInPrompt) {
+      this.usageParts++;
+      if (!providerReported) this.estimatedCostParts++;
     }
-    if (usage.reasoningTokens !== undefined)
-      this.state.usage.reasoningTokens = (this.state.usage.reasoningTokens ?? 0) + usage.reasoningTokens;
-    for (const field of ["input", "output", "cacheRead", "cacheWrite", "total"] as const) {
-      this.state.usage.cost[field] += usage.cost?.[field] ?? 0;
+    if (countTurn) this.state.usage.turns++;
+    const totals = includeInPrompt ? [this.state.usage, this.promptUsage] : [this.state.usage];
+    for (const total of totals) {
+      for (const field of ["input", "output", "cacheRead", "cacheWrite", "totalTokens"] as const) {
+        total[field] += usage[field] ?? 0;
+      }
+      if (usage.reasoningTokens !== undefined)
+        total.reasoningTokens = (total.reasoningTokens ?? 0) + usage.reasoningTokens;
+      for (const field of ["input", "output", "cacheRead", "cacheWrite", "total"] as const) {
+        total.cost[field] += usage.cost?.[field] ?? 0;
+      }
     }
   }
 

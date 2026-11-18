@@ -699,6 +699,58 @@ test("cost totals are provider-reported only when every usage part is provider-r
   }
 });
 
+test("cache refreshes update panel totals without adding turns or charging idle work to a prompt", async () => {
+  let releaseCompletion;
+  const harness = makeControllerHarness({ getRunCompletion: () => new Promise((resolve) => { releaseCompletion = resolve; }) });
+  const usage = (total, provider = true) => ({ input: 1, output: 0, cacheRead: 9, cacheWrite: 0, totalTokens: 10,
+    cost: { input: total, output: 0, cacheRead: 0, cacheWrite: 0, total, totalFromProvider: provider } });
+  await harness.controller.start();
+  harness.emit({ type: "cache_warmed", usage: usage(0.125, false) });
+  assert.equal(harness.controller.state.busy, false);
+  assert.equal(harness.controller.state.run, undefined);
+  assert.deepEqual(harness.controller.state.items, []);
+  assert.equal(harness.controller.state.usage.turns, 0);
+  assert.equal(harness.controller.state.usage.cost.total, 0.125);
+  const pending = harness.controller.promptAndWait("Work");
+  await waitFor(() => harness.calls.prompt.length === 1);
+  const run = harness.currentRun();
+  harness.emit({ type: "cache_warmed", run: { id: "stale", runtime: "pi" }, usage: usage(50) });
+  harness.emit({ type: "cache_warmed", run, usage: usage(0.25) });
+  harness.emit({ type: "message_completed", run, message: { role: "assistant", text: "Done", thinking: "",
+    stopReason: "stop", usage: usage(0.5) } });
+  harness.settle(run);
+  harness.emit({ type: "cache_warmed", usage: usage(0.125, false) });
+  releaseCompletion(undefined);
+  const result = await pending;
+  assert.equal(result.usage.cost.total, 0.75, "idle refreshes during finalization stay outside prompt usage");
+  assert.equal(result.usage.cost.totalFromProvider, true);
+  assert.equal(result.usage.totalTokens, 20);
+  assert.equal(harness.controller.state.usage.cost.total, 1);
+  assert.equal(harness.controller.state.usage.cost.totalFromProvider, false);
+  assert.equal(harness.controller.state.usage.totalTokens, 40);
+  assert.equal(harness.controller.state.usage.turns, 1);
+  await harness.controller.stop();
+  harness.emit({ type: "cache_warmed", usage: usage(10) });
+  assert.equal(harness.controller.state.usage.cost.total, 1, "stopped controllers ignore late usage");
+});
+
+test("active cache refresh estimates affect only the prompt that incurred them", async () => {
+  const harness = makeControllerHarness();
+  for (const index of [0, 1]) {
+    const pending = harness.controller.promptAndWait(`Work ${index}`);
+    await waitFor(() => harness.calls.prompt.length === index + 1);
+    const run = harness.currentRun();
+    if (index === 0) harness.emit({ type: "cache_warmed", run, usage: { cost: { total: 0 } } });
+    harness.emit({ type: "message_completed", run, message: { role: "assistant", text: "Done", thinking: "",
+      stopReason: "stop", usage: { cost: { total: 0.25, totalFromProvider: true } } } });
+    harness.settle(run);
+    const result = await pending;
+    assert.equal(result.usage.cost.total, 0.25);
+    assert.equal(result.usage.cost.totalFromProvider, index === 1);
+  }
+  await harness.controller.stop();
+});
+
 test("prompt cost metadata excludes earlier usage, including zero-cost estimates", async () => {
   const harness = makeControllerHarness();
   for (const [index, flags] of [[true], [undefined], [true, true], [true, false], []].entries()) {

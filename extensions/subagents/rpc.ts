@@ -11,7 +11,8 @@ import type {
 } from "./backend.ts";
 
 const REQUEST_TIMEOUT_MS = 30_000;
-const STOP_TERM_GRACE_MS = 1_000;
+// RPC shutdown waits for runtime disposal, which can include pending credential writes.
+const STOP_TERM_GRACE_MS = 30_000;
 const STOP_KILL_CLOSE_MS = 5_000;
 /** Do not delay a user interrupt on an unavailable clear_queue response. */
 export const CLEAR_QUEUE_TIMEOUT_MS = 1_000;
@@ -201,6 +202,8 @@ export class SubagentRpcClient {
         clearTimeout(closeTimer);
         resolve();
       });
+      subagent.stdin.end();
+      // EOF and one SIGTERM are orderly. Do not send a second signal before the deadline.
       signal("SIGTERM");
     });
     this.stopPromise = stopping;

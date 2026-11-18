@@ -825,6 +825,39 @@ test("a transport retry delivers its recorded report without another prompt", as
   }
 });
 
+test("PiRpcBackend forwards cache refresh usage without creating an idle run", () => {
+  const { events, emit } = makePiBackend();
+  const manager = SessionManager.inMemory("/tmp");
+  const usage = { input: 2, output: 0, cacheRead: 10, cacheWrite: 0, totalTokens: 12,
+    cost: { input: 0.01, output: 0, cacheRead: 0.02, cacheWrite: 0, total: 0.03, totalFromProvider: true } };
+  const entry = manager.appendUsage("cache_warm", "test", "model", usage);
+  emit({ type: "entry_appended", entry });
+  assert.deepEqual(events, [{ type: "cache_warmed", usage }]);
+  emit({ type: "agent_start" });
+  const run = events[1].run;
+  emit({ type: "entry_appended", entry: manager.appendUsage("cache_warm", "test", "model", usage) });
+  assert.deepEqual(events[2], { type: "cache_warmed", run, usage });
+  emit({ type: "agent_settled" });
+  emit({ type: "entry_appended", entry: manager.appendUsage("cache_warm", "test", "model", usage) });
+  assert.deepEqual(events.at(-1), { type: "cache_warmed", usage });
+  assert.equal(events.filter((event) => event.type === "run_started").length, 1);
+  assert.deepEqual(manager.buildSessionContext().messages, [], "usage entries do not enter model context");
+});
+
+test("PiRpcBackend ignores other entries and invalid cache refresh usage", () => {
+  const { events, emit } = makePiBackend();
+  for (const entry of [undefined, null, [], {}, { type: "custom", kind: "cache_warm", usage: {} },
+    { type: "usage", kind: "other", usage: {} }, { type: "usage", kind: "cache_warm", usage: null }]) {
+    emit({ type: "entry_appended", entry });
+  }
+  assert.deepEqual(events, []);
+  emit({ type: "entry_appended", entry: { type: "usage", kind: "cache_warm", usage: {
+    input: Infinity, output: "4", cost: { total: NaN, totalFromProvider: "true" },
+  } } });
+  assert.deepEqual(events[0].usage, { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0,
+    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } });
+});
+
 test("a later report in the same unsettled run replaces the earlier report", async () => {
   const { backend, events, emit } = makePiBackend();
   emit({ type: "agent_start" });

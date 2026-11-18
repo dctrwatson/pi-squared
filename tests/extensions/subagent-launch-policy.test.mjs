@@ -507,6 +507,8 @@ async function scriptedClient(t, observer, { ignoreTerm = false, missingCommand 
   const script = `
     const fs = require("node:fs");
     const readline = require("node:readline");
+    // Keep an unresponsive child alive after stdin EOF and SIGTERM.
+    if (${ignoreTerm}) setInterval(() => {}, 1_000);
     process.on("SIGTERM", () => { if (!${ignoreTerm}) process.exit(0); });
     readline.createInterface({input:process.stdin}).on("line", (line) => {
       const request = JSON.parse(line);
@@ -531,6 +533,7 @@ async function scriptedClient(t, observer, { ignoreTerm = false, missingCommand 
     onOutput() {}, onExit(details) { exits.push(details); },
   });
   t.after(async () => {
+    t.mock.timers.reset();
     try {
       if (child && !closed) { kill("SIGKILL"); await deadline(nativeClose.promise); }
     } finally { await rm(root, { recursive: true, force: true }); }
@@ -591,9 +594,14 @@ test("failed native spawn has handlers and closes without readiness or prompt di
 test("stop waits for actual close after SIGKILL when a native child ignores SIGTERM", { timeout: 12_000 }, async (t) => {
   const h = await scriptedClient(t, undefined, { ignoreTerm: true });
   await h.client.start();
+  t.mock.timers.enable({ apis: ["setTimeout"] });
   const first = h.client.stop();
   const concurrent = h.client.stop();
-  await deadline(Promise.all([first, concurrent]));
+  t.mock.timers.tick(29_999);
+  assert.equal(h.closed(), false);
+  assert.doesNotThrow(() => process.kill(h.child().pid, 0));
+  t.mock.timers.tick(1);
+  await Promise.all([first, concurrent]);
   assert.equal(h.closed(), true, "sending SIGKILL is not the close receipt");
   assert.equal(h.exits.length, 1);
   assert.equal(h.exits[0].signal, "SIGKILL");
@@ -601,17 +609,30 @@ test("stop waits for actual close after SIGKILL when a native child ignores SIGT
 });
 
 test("unknown native closure fails closed and preserves the original observer rejection", { timeout: 12_000 }, async (t) => {
+  const cleanupStarted = deferred();
   const h = await scriptedClient(t, async (child) => {
+    // Use native I/O turns while host timeout timers are under test control.
+    while (!existsSync(h.ready)) await new Promise((resolve) => setImmediate(resolve));
     // Host-only seam: signal delivery cannot prove closure. Cleanup uses the captured native kill.
-    child.kill = () => true;
+    child.kill = (signal) => {
+      if (signal === "SIGTERM") cleanupStarted.resolve();
+      return true;
+    };
     throw new Error("Exact observer rejection must remain visible");
-  });
-  await assert.rejects(deadline(h.client.start()), (error) => {
+  }, { ignoreTerm: true });
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const starting = assert.rejects(h.client.start(), (error) => {
     assert.match(error.message, /Exact observer rejection must remain visible/);
     assert.match(error.message, /cleanup failed:.*closure is unknown after SIGKILL/);
     assert.equal(error.cause.message, "Exact observer rejection must remain visible");
     return true;
   });
+  await cleanupStarted.promise;
+  t.mock.timers.tick(34_999);
+  assert.equal(h.closed(), false);
+  assert.doesNotThrow(() => process.kill(h.child().pid, 0));
+  t.mock.timers.tick(1);
+  await starting;
   assert.equal(h.closed(), false);
   assert.deepEqual(h.commands(), []);
 });
