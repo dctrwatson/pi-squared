@@ -177,7 +177,8 @@ process.exitCode = 1;
         const result = await tool.execute("invariant", { ...input, max_output_bytes: 2048 }, abort.signal, (update) => {
           if (!injected && update.content[0].text.includes("READY")) {
             injected = true;
-            child.emit("exit", null, "S".repeat(3000));
+            const length = name === "bash" ? 50_000 : 3000;
+            child.emit("exit", null, "S".repeat(length));
             abort.abort();
           }
         }, context(directory));
@@ -189,6 +190,14 @@ process.exitCode = 1;
         assert.equal(result.details.process.cleanup, "complete");
         assert.equal(result.details.process.stdout.captured_raw_bytes, 6);
         assert.equal(await readFile(result.details.process.stdout.artifact, "utf8"), "READY\n");
+        if (name === "bash") {
+          const envelope = result.structuredContent;
+          assert.equal(envelope.is_error, true);
+          assert.equal(envelope.details.error.code, "RESULT_BUDGET_TOO_SMALL");
+          assert.equal(envelope.details.process, undefined, "oversized snapshot is not passed to Codemode");
+          assert.equal(envelope.details.artifact.stdout_path, result.details.process.stdout.artifact);
+          assert.ok(Buffer.byteLength(JSON.stringify(envelope)) <= 48 * 1024);
+        }
         assert.equal(await readFile(join(directory, "executions"), "utf8"), "once\n");
         assert.equal(spawns, 1);
         assert.throws(() => process.kill(-child.pid, 0), { code: "ESRCH" });

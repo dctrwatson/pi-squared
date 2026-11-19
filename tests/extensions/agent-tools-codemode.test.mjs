@@ -1,8 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import {
   InMemoryCredentialStore, fauxProvider, fauxAssistantMessage, fauxToolCall,
   getCurrentSystemMessage,
@@ -80,6 +80,13 @@ async function fixture(t, { loadCodemode = true, activateCodemode = true, mode =
             return pi.on(event, handler);
           },
         });
+        pi.on("tool_result", (event) => {
+          if (event.toolName !== "bash") return;
+          const details = event.details;
+          const process = details?.job?.process ?? details?.process ?? details;
+          const path = process?.artifact?.stdout_path ?? process?.stdout?.artifact ?? process?.stderr?.artifact;
+          if (path) artifacts.add(dirname(path));
+        });
         for (const tool of customTools) pi.registerTool(tool);
       },
     ],
@@ -112,7 +119,7 @@ async function fixture(t, { loadCodemode = true, activateCodemode = true, mode =
     assert.equal(result.isError, false, JSON.stringify(result.content));
     return result;
   }
-  return { session, run, declarations, provider };
+  return { session, run, declarations, provider, root };
 }
 
 function parseCodemodeOutput(result) {
@@ -163,6 +170,72 @@ test("real codemode receives structured search errors and records the nested fai
   assert.equal(result.details.calls[0].name, "grep");
   assert.equal(result.details.calls[0].status, "error");
   assert.match(result.details.calls[0].error, /Path not found/);
+});
+
+test("real codemode inspects Bash status and reads a failing command's saved output without a rerun", async (t) => {
+  const f = await fixture(t);
+  const result = await f.run(`
+    const [success, failed, missing, invalid] = await Promise.allSettled([
+      tools.bash({ command: "printf 'small stdout\\n'; printf 'small stderr\\n' >&2" }),
+      tools.bash({ command: "printf 'once\\n' >> runs; printf 'SAVED\\n'; head -c 12000 /dev/zero; exit 7" }),
+      tools.bash({ command: "true", cwd: "absent-directory" }),
+      tools.bash({ command: 42 }),
+    ]);
+    for (const outcome of [success, failed, missing]) {
+      if (outcome.status !== "fulfilled" || !outcome.value.details) throw new Error("expected Bash envelope");
+    }
+    const ok = success.value;
+    const bad = failed.value;
+    const page = await tools.read({ path: bad.details.stdout.artifact, mode: "bytes", max_bytes: 6 });
+    return {
+      ok: { is_error: ok.is_error, exit_code: ok.details.exit_code, stdout_text: ok.stdout_text,
+        stderr_bytes: ok.details.stderr.captured_raw_bytes },
+      failed: { is_error: bad.is_error, wrapper_ok: bad.details.ok, exit_code: bad.details.exit_code,
+        capture: bad.details.stdout.capture, stream_preview: bad.details.stdout.preview,
+        inline_stdout: "stdout_text" in bad, saved_head: page.content, saved_bytes: page.page.total_bytes },
+      missing: { is_error: missing.value.is_error, error: missing.value.details.error.code,
+        has_process: "process" in missing.value.details },
+      invalid: invalid.status,
+    };
+  `);
+  assert.deepEqual(parseCodemodeOutput(result), {
+    ok: { is_error: false, exit_code: 0, stdout_text: "small stdout\n", stderr_bytes: 13 },
+    failed: { is_error: true, wrapper_ok: true, exit_code: 7, capture: "complete", stream_preview: "truncated",
+      inline_stdout: false, saved_head: "SAVED\n", saved_bytes: 12006 },
+    missing: { is_error: true, error: "INVALID_CWD", has_process: false },
+    invalid: "rejected",
+  });
+  assert.equal(await readFile(join(f.root, "runs"), "utf8"), "once\n");
+  const bashStatuses = result.details.calls.filter(({ name }) => name === "bash").map(({ status }) => status).sort();
+  assert.deepEqual(bashStatuses, ["error", "error", "error", "ok"]);
+});
+
+test("real codemode gets a Bash job snapshot, not a foreground exit status", async (t) => {
+  const f = await fixture(t);
+  const result = await f.run(`
+    const job = await tools.bash({ command: "exec sleep 10", background: true });
+    return { is_error: job.is_error, id: job.details.job.job_id, state: job.details.job.state,
+      cleanup: job.details.job.process.cleanup, inline_stdout: "stdout_text" in job };
+  `);
+  const job = parseCodemodeOutput(result);
+  assert.match(job.id, /^job_[0-9a-f-]+$/);
+  assert.deepEqual(job, { is_error: false, id: job.id, state: "running", cleanup: "pending", inline_stdout: false });
+});
+
+test("a direct Bash call still sends framed text, not the envelope, to the provider", async (t) => {
+  const f = await fixture(t, { activateCodemode: false });
+  const next = fauxAssistantMessage(fauxToolCall("bash", { command: "printf 'out\\n'; printf 'err\\n' >&2; exit 7" }), { stopReason: "toolUse" });
+  let received;
+  f.provider.setResponses([next, (context) => {
+    received = context.messages.findLast((message) => message.role === "toolResult" && message.toolName === "bash");
+    return fauxAssistantMessage("done");
+  }]);
+  await f.session.prompt("Run a direct Bash command");
+  assert.equal(received.isError, true);
+  assert.equal(received.content.length, 1);
+  // This is the direct text protocol, with independent stdout and stderr sections.
+  assert.match(received.content[0].text,
+    /^\[bash: exit_code=7; signal=none; timed_out=false; stop_reason=null; cleanup=complete; duration_ms=\d+\]\n\[stdout: capture=complete; preview=complete; captured_raw_bytes=4\]\nout\n\n\[stderr: capture=complete; preview=complete; captured_raw_bytes=4\]\nerr\n$/);
 });
 
 test("codemode preflights batch tools and checkpoints settled siblings without reruns", async (t) => {

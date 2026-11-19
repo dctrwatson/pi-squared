@@ -68,8 +68,7 @@ function boundedCompleteStdoutText(
   return stdoutText;
 }
 
-/** Build a codemode result with optional verified stdout separate from the preview. */
-export function createProcessEnvelope(
+function completeProcessEnvelope(
   preview: string,
   details: Record<string, unknown>,
   isError: boolean,
@@ -77,26 +76,40 @@ export function createProcessEnvelope(
 ): ProcessEnvelopeOutput {
   const jsonDetails = details as ProcessEnvelopeOutput["details"];
   const boundedStdoutText = boundedCompleteStdoutText(details, stdoutText);
-  const complete: ProcessEnvelopeOutput = {
+  return {
     preview,
     details: jsonDetails,
     ...(boundedStdoutText !== undefined ? { stdout_text: boundedStdoutText } : {}),
     is_error: isError,
     preview_truncated: false,
   };
+}
+
+/** Check whether the process envelope fits without a shorter preview. */
+export function processEnvelopeFits(
+  preview: string,
+  details: Record<string, unknown>,
+  isError: boolean,
+  stdoutText?: string,
+): boolean {
+  return encodedByteLength(completeProcessEnvelope(preview, details, isError, stdoutText)) <= MAX_PROCESS_RESULT_BYTES;
+}
+
+/** Build a codemode result with optional verified stdout separate from the preview. */
+export function createProcessEnvelope(
+  preview: string,
+  details: Record<string, unknown>,
+  isError: boolean,
+  stdoutText?: string,
+): ProcessEnvelopeOutput {
+  const complete = completeProcessEnvelope(preview, details, isError, stdoutText);
   if (encodedByteLength(complete) <= MAX_PROCESS_RESULT_BYTES) return complete;
 
   if (preview.length === 0) {
     throw new RangeError("Process metadata exceeds the 48 KiB JSON envelope limit");
   }
 
-  const truncated: ProcessEnvelopeOutput = {
-    preview: "",
-    details: jsonDetails,
-    ...(boundedStdoutText !== undefined ? { stdout_text: boundedStdoutText } : {}),
-    is_error: isError,
-    preview_truncated: true,
-  };
+  const truncated: ProcessEnvelopeOutput = { ...complete, preview: "", preview_truncated: true };
   const baseBytes = encodedByteLength(truncated);
   if (baseBytes > MAX_PROCESS_RESULT_BYTES) {
     throw new RangeError("Process metadata exceeds the 48 KiB JSON envelope limit");

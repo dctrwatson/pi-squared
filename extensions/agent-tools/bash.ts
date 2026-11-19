@@ -1,11 +1,12 @@
 import { stripVTControlCharacters } from "node:util";
-import type { ExtensionContext, ToolDefinition } from "@earendil-works/pi-coding-agent";
+import type { AgentToolResult, ExtensionContext, ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
 import { type Static, Type } from "typebox";
 import { type BashBackgroundDetails, type BashJobRegistry, formatBashJobStart } from "./bash-jobs.ts";
 import { BashProcessOwner, BashToolError, startBashProcess } from "./bash-process.ts";
 import { omitNullOptionalFields, prepareInputArguments } from "./optional-input.ts";
 import type { ProcessArtifact } from "./process-artifacts.ts";
+import { createProcessEnvelope, processEnvelopeFits, processEnvelopeOutputSchema } from "./process-envelope.ts";
 import {
   DEFAULT_PROCESS_OUTPUT_BYTES,
   formatProcessFailure,
@@ -60,7 +61,7 @@ export const agentBashParameters = Type.Object(
       Type.Integer({
         minimum: MIN_PROCESS_OUTPUT_BYTES,
         maximum: MAX_PROCESS_OUTPUT_BYTES,
-        description: `Total result bytes, including status and previews; background: startup response only; default: ${DEFAULT_PROCESS_OUTPUT_BYTES}; range: ${MIN_PROCESS_OUTPUT_BYTES} through ${MAX_PROCESS_OUTPUT_BYTES}`,
+        description: `Text result bytes, including status and previews; background: startup response only; default: ${DEFAULT_PROCESS_OUTPUT_BYTES}; range: ${MIN_PROCESS_OUTPUT_BYTES} through ${MAX_PROCESS_OUTPUT_BYTES}`,
       }),
     ),
   },
@@ -185,6 +186,49 @@ function environmentForTool(ctx: ExtensionContext): NodeJS.ProcessEnv {
   return env;
 }
 
+interface BashResultData {
+  text: string;
+  details: BashToolDetails;
+  stdout_text?: string;
+}
+
+function bashToolResult({ text, details, stdout_text }: BashResultData): AgentToolResult<BashToolDetails> {
+  const isError = hasUnsuccessfulProcessStatus(details);
+  const result: AgentToolResult<BashToolDetails> = { content: [{ type: "text", text }], details, isError };
+  try {
+    result.structuredContent = createProcessEnvelope(text, { ...details }, isError, stdout_text);
+  } catch (error) {
+    if (!(error instanceof RangeError)) throw error;
+    // Do not replace the direct result or report a pre-spawn failure after the command ran.
+    const job = "job" in details ? details.job : undefined;
+    const process =
+      job?.process ?? ("process" in details ? details.process : "stdout" in details ? details : undefined);
+    const failure = {
+      ok: false,
+      tool: "bash",
+      error: {
+        code: "RESULT_BUDGET_TOO_SMALL",
+        message: "Bash metadata exceeds the Codemode result limit. The command can have run. Do not rerun it.",
+      },
+      ...(job ? { job_id: job.job_id } : {}),
+    };
+    const artifact: { stderr_path?: string; stdout_path?: string } = {};
+    for (const stream of ["stderr", "stdout"] as const) {
+      const key = `${stream}_path` as const;
+      const path = process?.[stream].artifact ?? process?.artifact?.[key];
+      if (path && processEnvelopeFits("", { ...failure, artifact: { ...artifact, [key]: path } }, true)) {
+        artifact[key] = path;
+      }
+    }
+    result.structuredContent = createProcessEnvelope(
+      text,
+      { ...failure, ...(Object.keys(artifact).length ? { artifact } : {}) },
+      true,
+    );
+  }
+  return result;
+}
+
 export function createAgentBashTool(
   options: AgentBashToolOptions = {},
 ): ToolDefinition<typeof bashParameters, BashToolDetails> {
@@ -193,13 +237,15 @@ export function createAgentBashTool(
     name: "bash",
     label: "bash",
     description:
-      "Run Bash with a 120-second default deadline. Foreground calls have bounded previews; background calls return a managed job. Read saved logs for omitted output.",
+      "Run Bash with a 120-second default deadline. Read saved logs for omitted output. In Codemode, check is_error; use details.process ?? details for foreground status or details.job for a managed job.",
     promptSnippet: "Run Bash with bounded status and previews",
     parameters: bashParameters,
+    outputSchema: processEnvelopeOutputSchema,
     constrainedSampling: { type: "json_schema", strict: "prefer" },
     prepareArguments: prepareBashArguments,
     async execute(_toolCallId, params, signal, onUpdate, ctx) {
       let maxOutputBytes = DEFAULT_PROCESS_OUTPUT_BYTES;
+      let result: BashResultData;
       try {
         const input = normalizeInput(params);
         maxOutputBytes = input.maxOutputBytes;
@@ -226,30 +272,21 @@ export function createAgentBashTool(
             controlAvailable: options.controlAvailable,
           });
           if (signal?.aborted && job.process?.cleanup === "pending") job = await registry.cancel(job.job_id);
-          const result = formatBashJobStart(job, input.maxOutputBytes);
+          result = formatBashJobStart(job, input.maxOutputBytes);
           registry.transfer(job.job_id);
-          return {
-            content: [{ type: "text", text: result.text }],
-            details: result.details,
-            isError: hasUnsuccessfulProcessStatus(result.details),
-          };
+        } else {
+          const controller = startBashProcess(owner, {
+            input,
+            sessionCwd: ctx.cwd,
+            environment: environmentForTool(ctx),
+            signal,
+            onUpdate,
+            ...options,
+          });
+          result = await controller.finished;
         }
-        const controller = startBashProcess(owner, {
-          input,
-          sessionCwd: ctx.cwd,
-          environment: environmentForTool(ctx),
-          signal,
-          onUpdate: onUpdate as import("@earendil-works/pi-coding-agent").AgentToolUpdateCallback<ProcessToolDetails>,
-          ...options,
-        });
-        const result = await controller.finished;
-        return {
-          content: [{ type: "text", text: result.text }],
-          details: result.details,
-          isError: result.details.ok === false,
-        };
       } catch (error) {
-        const failure =
+        result =
           error instanceof BashToolError
             ? formatProcessFailure("bash", error.code, error.detailMessage, undefined, maxOutputBytes)
             : formatProcessFailure(
@@ -259,12 +296,8 @@ export function createAgentBashTool(
                 undefined,
                 maxOutputBytes,
               );
-        return {
-          content: [{ type: "text", text: failure.text }],
-          details: failure.details,
-          isError: true,
-        };
       }
+      return bashToolResult(result);
     },
     renderCall(args, theme, context) {
       let call = theme.fg("toolTitle", theme.bold(`$ ${safeRenderArgument(args.command)}`));

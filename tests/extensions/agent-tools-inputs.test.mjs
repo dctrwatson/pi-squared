@@ -83,10 +83,15 @@ async function execute(tool, input, directory) {
 
 function comparableResult(result) {
   const copy = structuredClone(result);
+  const duration = /duration_ms=\d+/;
   if (copy.details.duration_ms !== undefined) {
     delete copy.details.duration_ms;
     delete copy.details.artifact;
-    copy.content[0].text = copy.content[0].text.replace(/duration_ms=\d+/, "duration_ms=0");
+    copy.content[0].text = copy.content[0].text.replace(duration, "duration_ms=0");
+  }
+  if (copy.structuredContent?.details?.tool === "bash") {
+    delete copy.structuredContent.details.duration_ms;
+    copy.structuredContent.preview = copy.structuredContent.preview.replace(duration, "duration_ms=0");
   }
   return copy;
 }

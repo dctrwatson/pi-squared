@@ -16,6 +16,7 @@ import {
   removeProcessArtifact,
   verifiedProcessStreamBytes,
 } from "./process-artifacts.ts";
+import { processEnvelopeFits } from "./process-envelope.ts";
 import {
   appendCapturedProcessStream,
   capturedProcessLines,
@@ -561,8 +562,14 @@ export function startBashProcess(owner: BashProcessOwner, options: BashProcessOp
     }
     let failure = controlError ?? artifactError ?? budgetError ?? firstFailure ?? captureError;
     let preliminary: FormattedProcessResult | undefined;
+    let needsArtifact = true;
     try {
       preliminary = format();
+      // A complete text preview can exceed the separate JSON budget after escaping.
+      needsArtifact =
+        preliminary.needsArtifact ||
+        (!options.background &&
+          !processEnvelopeFits(preliminary.text, { ...preliminary.details }, false, preliminary.stdout_text));
     } catch {
       budgetError ??= new BashToolError(
         "RESULT_BUDGET_TOO_SMALL",
@@ -573,7 +580,7 @@ export function startBashProcess(owner: BashProcessOwner, options: BashProcessOp
     }
     if (cleanup === "complete") {
       try {
-        if (!options.background && !failure && preliminary && !preliminary.needsArtifact) {
+        if (!options.background && !failure && !needsArtifact) {
           await finalizeProcessArtifact(artifact, "when-needed", false);
           stdout.path = undefined;
           stderr.path = undefined;
@@ -626,7 +633,7 @@ export function startBashProcess(owner: BashProcessOwner, options: BashProcessOp
         input.maxOutputBytes,
       );
     }
-    if (preliminary && !preliminary.needsArtifact) return preliminary;
+    if (preliminary && !needsArtifact) return preliminary;
     try {
       return format(completedArtifact);
     } catch {

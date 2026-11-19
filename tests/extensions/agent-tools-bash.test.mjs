@@ -6,6 +6,7 @@ import { validateToolArguments } from "@earendil-works/pi-ai";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { stripTerminalSequences, visibleWidth } from "@earendil-works/pi-tui";
+import { Check } from "typebox/value";
 
 const bashModule = await import("../../extensions/agent-tools/bash.ts");
 const readModule = await import("../../extensions/agent-tools/read.ts");
@@ -280,6 +281,40 @@ test("bash preserves head and tail with a bounded artifact-backed preview", asyn
   });
 });
 
+test("bash keeps a complete stderr log when JSON escaping alone clips the Codemode preview", async () => {
+  await withDirectory(async (directory) => {
+    const tool = bashModule.createAgentBashTool();
+    const result = await executeTool(tool, { command: "head -c 16000 /dev/zero >&2", max_output_bytes: 40_960 }, directory);
+    try {
+      const envelope = result.structuredContent;
+      assert.equal(Check(tool.outputSchema, envelope), true);
+      assert.deepEqual(envelope.details, result.details);
+      assert.equal(envelope.is_error, false);
+      assert.equal(envelope.preview_truncated, true);
+      assert.equal(envelope.stdout_text, undefined);
+      assert.ok(Buffer.byteLength(JSON.stringify(envelope)) <= 48 * 1024);
+      assert.ok(result.content[0].text.startsWith(envelope.preview));
+      assert.ok(result.content[0].text.endsWith("\0".repeat(16000)), "direct preview keeps the complete stream");
+      assert.equal(result.details.stderr.preview, "complete");
+      assert.deepEqual(await readFile(envelope.details.artifact.stderr_path), Buffer.alloc(16000));
+    } finally { await removeArtifact(result.details); }
+  });
+});
+
+test("bash preserves malformed stdout that decodes to the same byte length", async () => {
+  await withDirectory(async (directory) => {
+    const tool = bashModule.createAgentBashTool();
+    const result = await executeTool(tool, { command: "printf '\\360\\237\\222'" }, directory);
+    try {
+      assert.equal(result.details.stdout.capture, "complete");
+      assert.equal(result.details.stdout.preview, "complete");
+      assert.equal(result.details.stdout.captured_raw_bytes, result.details.stdout.preview_bytes);
+      assert.equal(result.structuredContent.stdout_text, undefined);
+      assert.deepEqual(await readFile(result.structuredContent.details.artifact.stdout_path), Buffer.from([0xf0, 0x9f, 0x92]));
+    } finally { await removeArtifact(result.details); }
+  });
+});
+
 test("bash passes session and noninteractive pager environment", async () => {
   await withDirectory(async (directory) => {
     const result = await execute(bashModule.createAgentBashTool(), {
@@ -354,21 +389,29 @@ test("bash keeps signals as normal process results", async () => {
 
 test("bash keeps timeout enforcement and captured grace-period output", async () => {
   await withDirectory(async (directory) => {
-    const result = await execute(bashModule.createAgentBashTool(), {
+    const tool = bashModule.createAgentBashTool();
+    const result = await executeTool(tool, {
       command: "trap 'printf \"TERM\\n\"; exit 0' TERM; while :; do printf 'tick\\n'; sleep 0.01; done",
       // Give the shell time to install its trap under suite load.
       timeout_seconds: 1,
     }, directory);
     try {
-      assert.equal(result.ok, true);
-      assert.equal(result.timed_out, true);
-      assert.equal(result.exit_code, null);
-      assert.match(result.text, /^\[bash: exit_code=null; signal=/);
-      const exact = await readFile(result.artifact.stdout_path, "utf8");
+      const envelope = result.structuredContent;
+      assert.equal(Check(tool.outputSchema, envelope), true);
+      assert.equal(envelope.is_error, true);
+      assert.equal(result.isError, true);
+      assert.deepEqual(envelope.details, result.details);
+      assert.equal(envelope.details.ok, true);
+      assert.equal(envelope.details.timed_out, true);
+      assert.equal(envelope.details.exit_code, null);
+      assert.equal(envelope.details.stop_reason, "timeout");
+      assert.equal(envelope.stdout_text, undefined);
+      assert.match(result.content[0].text, /^\[bash: exit_code=null; signal=/);
+      const exact = await readFile(envelope.details.artifact.stdout_path, "utf8");
       assert.match(exact, /tick\n/);
       assert.match(exact, /TERM\n/);
     } finally {
-      await removeArtifact(result);
+      await removeArtifact(result.details);
     }
   });
 });

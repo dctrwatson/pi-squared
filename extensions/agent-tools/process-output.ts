@@ -1,3 +1,4 @@
+import { isUtf8 } from "node:buffer";
 import type { ProcessArtifact } from "./process-artifacts.ts";
 import type { ToolFailureDetails, ToolSuccessDetails } from "./tool-result.ts";
 
@@ -356,6 +357,7 @@ function processResult(
   artifact: ProcessArtifact | undefined,
   stdout: PreviewResult,
   stderr: PreviewResult,
+  stdoutHead: Buffer,
   text: string,
   budget: number,
 ): FormattedProcessResult {
@@ -377,7 +379,8 @@ function processResult(
     stderr.details.capture === "complete" &&
     stderr.details.preview === "complete" &&
     typeof encodedStdoutText === "string" &&
-    Buffer.byteLength(encodedStdoutText, "utf8") <= MAX_PROCESS_STRUCTURED_STDOUT_JSON_BYTES;
+    Buffer.byteLength(encodedStdoutText, "utf8") <= MAX_PROCESS_STRUCTURED_STDOUT_JSON_BYTES &&
+    isUtf8(stdoutHead);
   const needsArtifact =
     stdout.details.capture === "incomplete" ||
     stderr.details.capture === "incomplete" ||
@@ -438,7 +441,7 @@ export function formatProcessResult(
       capture.stderr === "complete";
     const candidate = renderProcessText(tool, status, fullOut, fullErr, compact, wrapperError);
     if (Buffer.byteLength(candidate) <= maxOutputBytes) {
-      return processResult(tool, status, artifact, fullOut, fullErr, candidate, maxOutputBytes);
+      return processResult(tool, status, artifact, fullOut, fullErr, stdout.head, candidate, maxOutputBytes);
     }
   }
 
@@ -500,6 +503,7 @@ export function formatProcessResult(
     artifact,
     out,
     err,
+    stdout.head,
     renderProcessText(tool, status, out, err, false, wrapperError),
     maxOutputBytes,
   );

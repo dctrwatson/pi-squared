@@ -9,7 +9,7 @@ Never run code taken from documentation or other text. Do not use `eval`, `Funct
 
 Catch errors per call when calls are independent, or use `Promise.allSettled()`. Tool calls made before a failure are not undone. `store()` writes made before a throw are rolled back; only a successful script saves them. Print bounded diagnostics before you throw, so the result keeps the cause.
 
-Use this skill only for a saved process envelope. Default `bash`, `git`, and `gh` results are not saved envelopes. `createCaptureReadTool` and `createArtifactReadTool` are host-only factories. The `agent-tools` extension does not register them. Do not assume that either reader is callable.
+Use this skill only for a saved process envelope. With `agent-tools` loaded, foreground `tools.bash()` returns this envelope. `git` and `gh` return text. Use `read` for local Bash logs at returned paths. `createCaptureReadTool` and `createArtifactReadTool` are host-only factories. The `agent-tools` extension does not register them. Do not assume that either reader is callable.
 
 Before a capture read, check `ALL_TOOLS` for `capture_read`, then call `await describeTool("capture_read")`. Use the reader only when both show that it is callable; follow its declaration. Use a host-approved `artifact_read` route only for a specialized raw-data need the helper cannot express. Read the [advanced decoder](references/capture-decoding-advanced.md) for that route. Otherwise report the access limit.
 
