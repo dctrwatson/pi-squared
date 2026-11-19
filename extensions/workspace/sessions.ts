@@ -26,14 +26,8 @@ interface ParsedWorkspaceMetadata {
   repository?: unknown;
   branch?: unknown;
   cwd?: unknown;
-  pr?: {
-    number?: unknown;
-    url?: unknown;
-    baseRepository?: unknown;
-    headRepository?: unknown;
-    headRef?: unknown;
-    headOid?: unknown;
-  };
+  pr?: unknown;
+  prs?: unknown;
 }
 
 export interface SessionStore {
@@ -68,9 +62,16 @@ async function ensurePersisted(manager: SessionManager): Promise<string> {
   return session;
 }
 
-function toPullRequest(value: ParsedWorkspaceMetadata["pr"]): PullRequest | undefined {
+function toPullRequest(value: unknown): PullRequest | undefined {
+  if (!value || typeof value !== "object") return undefined;
   if (
-    !value ||
+    !(
+      "number" in value &&
+      "url" in value &&
+      "baseRepository" in value &&
+      "headRepository" in value &&
+      "headRef" in value
+    ) ||
     typeof value.number !== "number" ||
     typeof value.url !== "string" ||
     typeof value.baseRepository !== "string" ||
@@ -84,16 +85,22 @@ function toPullRequest(value: ParsedWorkspaceMetadata["pr"]): PullRequest | unde
     baseRepository: value.baseRepository,
     headRepository: value.headRepository,
     headRef: value.headRef,
-    ...(typeof value.headOid === "string" ? { headOid: value.headOid } : {}),
+    ...("headOid" in value && typeof value.headOid === "string" ? { headOid: value.headOid } : {}),
   };
 }
 
 function toMetadata(value: ParsedWorkspaceMetadata): WorkspaceMetadata | undefined {
   if (typeof value.repository !== "string" || typeof value.branch !== "string" || typeof value.cwd !== "string")
     return undefined;
-  if (value.pr !== undefined && !toPullRequest(value.pr)) return undefined;
-  const pr = toPullRequest(value.pr);
-  return { repository: value.repository, branch: value.branch, cwd: value.cwd, ...(pr ? { pr } : {}) };
+  const items = value.prs === undefined ? (value.pr === undefined ? [] : [value.pr]) : value.prs;
+  if (!Array.isArray(items)) return undefined;
+  const prs: PullRequest[] = [];
+  for (const item of items) {
+    const pr = toPullRequest(item);
+    if (!pr) return undefined;
+    prs.push(pr);
+  }
+  return { repository: value.repository, branch: value.branch, cwd: value.cwd, ...(prs.length ? { prs } : {}) };
 }
 
 function sameRepository(left: string, right: string): boolean {
@@ -111,12 +118,16 @@ export function samePullRequest(left: PullRequest | undefined, right: PullReques
   );
 }
 
+export function samePullRequests(left: readonly PullRequest[] = [], right: readonly PullRequest[] = []): boolean {
+  return left.length === right.length && left.every((pr, index) => samePullRequest(pr, right[index]));
+}
+
 export async function workspaceMetadataMatches(left: WorkspaceMetadata, right: WorkspaceMetadata): Promise<boolean> {
   return (
     (await canonicalPath(left.repository)) === (await canonicalPath(right.repository)) &&
     left.branch === right.branch &&
     (await canonicalPath(left.cwd)) === (await canonicalPath(right.cwd)) &&
-    samePullRequest(left.pr, right.pr)
+    samePullRequests(left.prs, right.prs)
   );
 }
 
@@ -235,7 +246,7 @@ export class PiSessionStore implements SessionStore {
     if (
       (await canonicalPath(current.metadata.repository)) !== (await canonicalPath(expected.repository)) ||
       (await canonicalPath(current.metadata.cwd)) !== (await canonicalPath(expected.cwd)) ||
-      !samePullRequest(current.metadata.pr, expected.pr)
+      !samePullRequests(current.metadata.prs, expected.prs)
     )
       return false;
     try {
@@ -261,12 +272,12 @@ export function workspaceMetadata(
   repository: string,
   branch: string,
   cwd: string,
-  pr?: PullRequest,
+  prs?: PullRequest[],
 ): WorkspaceMetadata {
   return {
     repository: resolve(repository),
     branch,
     cwd: resolve(cwd),
-    ...(pr ? { pr } : {}),
+    ...(prs?.length ? { prs } : {}),
   };
 }

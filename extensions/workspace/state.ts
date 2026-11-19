@@ -4,7 +4,7 @@ import { hostname } from "node:os";
 import { join } from "node:path";
 import type { GitRepository } from "./git.ts";
 import { normalizeWorkspaceLabels, workspaceLabelText } from "./labels.ts";
-import { WorkspaceError } from "./process.ts";
+import { conciseProcessError, WorkspaceError } from "./process.ts";
 import { rememberWorkspaceRepository } from "./registry.ts";
 import { readWorkspaceSession, type WorkspaceSessionSnapshot } from "./sessions.ts";
 import type { LeaseRecord, WorkspaceLabels, WorkspaceMergeCleanup, WorkspaceRecord } from "./types.ts";
@@ -19,7 +19,7 @@ export interface WorkspaceRecordSnapshot {
 
 interface WorkspaceConfigValues {
   session?: string;
-  prUrl?: string;
+  prUrls?: string[];
   baseBranch?: string;
   baseOid?: string;
   name?: string;
@@ -28,7 +28,7 @@ interface WorkspaceConfigValues {
 
 const WORKSPACE_CONFIG_SUFFIXES: readonly (readonly [string, keyof WorkspaceConfigValues])[] = [
   [".pi-workspace-session", "session"],
-  [".pi-workspace-pr", "prUrl"],
+  [".pi-workspace-pr", "prUrls"],
   [".pi-workspace-base", "baseBranch"],
   [".pi-workspace-base-oid", "baseOid"],
   [".pi-workspace-name", "name"],
@@ -152,8 +152,33 @@ export class WorkspaceState {
     return result.ok ? result.stdout.trim() : undefined;
   }
 
+  async getConfigValues(key: string): Promise<string[]> {
+    const args = ["config", "--local", "--null", "--get-all", "--", key];
+    const result = await this.git.runner.run("git", args, { cwd: this.git.cwd });
+    if (result.code === 0) return result.stdout.split("\0").slice(0, -1);
+    if (result.code === 1 && !result.stderr) return [];
+    throw conciseProcessError("git", args, result);
+  }
+
   async setConfig(key: string, value: string): Promise<void> {
     await this.git.run(["config", "--local", "--", key, value]);
+  }
+
+  async setConfigValues(key: string, values: readonly string[]): Promise<void> {
+    const current = await this.getConfigValues(key);
+    if (current.length <= values.length && current.every((value, index) => value === values[index])) {
+      for (const value of values.slice(current.length)) {
+        await this.git.run(["config", "--local", "--add", "--", key, value]);
+      }
+      return;
+    }
+    const [first, ...rest] = values;
+    if (first === undefined) {
+      await this.unsetConfig(key);
+      return;
+    }
+    await this.git.run(["config", "--local", "--replace-all", "--", key, first]);
+    for (const value of rest) await this.git.run(["config", "--local", "--add", "--", key, value]);
   }
 
   async unsetConfig(key: string): Promise<void> {
@@ -196,25 +221,25 @@ export class WorkspaceState {
     const session = config ? config.session : await this.getConfig(this.sessionKey(branch));
     if (!session) return undefined;
     const stored = await readWorkspaceSession(session);
-    let prUrl: string | undefined;
+    let prUrls: string[] | undefined;
     let baseBranch: string | undefined;
     let baseOid: string | undefined;
     let labels: WorkspaceLabels;
     if (config) {
-      ({ prUrl, baseBranch, baseOid } = config);
+      ({ prUrls, baseBranch, baseOid } = config);
       const name = workspaceLabelText(config.name);
       const description = workspaceLabelText(config.description);
       labels = { ...(name ? { name } : {}), ...(description ? { description } : {}) };
     } else {
-      [prUrl, baseBranch, baseOid, labels] = await Promise.all([
-        this.getConfig(this.prKey(branch)),
+      [prUrls, baseBranch, baseOid, labels] = await Promise.all([
+        this.getConfigValues(this.prKey(branch)),
         this.getConfig(this.baseKey(branch)),
         this.getConfig(this.baseOidKey(branch)),
         this.getWorkspaceLabels(branch),
       ]);
     }
     const metadata = stored?.metadata;
-    const pr = metadata?.pr && prUrl && sameUrl(metadata.pr.url, prUrl) ? metadata.pr : undefined;
+    const prs = metadata?.prs?.filter((pr) => prUrls?.some((url) => sameUrl(pr.url, url)));
     return {
       record: {
         version: 2,
@@ -225,8 +250,8 @@ export class WorkspaceState {
         ...labels,
         session,
         cwd: metadata?.cwd ?? stored?.header.cwd ?? this.commonDir,
-        ...(pr ? { pr } : {}),
-        ...(prUrl ? { prUrl } : {}),
+        ...(prs?.length ? { prs } : {}),
+        ...(prUrls?.length ? { prUrls } : {}),
         updatedAt: now(),
       },
       session: stored,
@@ -286,11 +311,17 @@ export class WorkspaceState {
     const sessionBranches: string[] = [];
     for (const entry of result.stdout.split("\0")) {
       const separator = entry.indexOf("\n");
-      if (separator === -1) continue;
-      const parsed = workspaceConfigEntry(entry.slice(0, separator));
+      const parsed = workspaceConfigEntry(separator === -1 ? entry : entry.slice(0, separator));
       if (!parsed) continue;
       const config = configByBranch.get(parsed.branch) ?? {};
-      config[parsed.field] = entry.slice(separator + 1).trim();
+      if (parsed.field === "prUrls") {
+        config.prUrls ??= [];
+        config.prUrls.push(separator === -1 ? "" : entry.slice(separator + 1));
+      } else if (separator !== -1) {
+        config[parsed.field] = entry.slice(separator + 1).trim();
+      } else {
+        continue;
+      }
       configByBranch.set(parsed.branch, config);
       if (parsed.field === "session") sessionBranches.push(parsed.branch);
     }
@@ -319,9 +350,7 @@ export class WorkspaceState {
   async putWorkspace(record: WorkspaceRecord): Promise<void> {
     const current: WorkspaceRecord = { ...record, ...normalizeWorkspaceLabels(record), version: 2 };
     await this.setConfig(this.sessionKey(current.branch), current.session);
-    const prUrl = current.pr?.url ?? current.prUrl;
-    if (prUrl) await this.setConfig(this.prKey(current.branch), prUrl);
-    else await this.unsetConfig(this.prKey(current.branch));
+    await this.setConfigValues(this.prKey(current.branch), current.prUrls ?? current.prs?.map((pr) => pr.url) ?? []);
     if (current.baseBranch) await this.setConfig(this.baseKey(current.branch), current.baseBranch);
     if (current.baseOid) await this.setConfig(this.baseOidKey(current.branch), current.baseOid);
     await this.putWorkspaceLabels(current.branch, current);
@@ -347,17 +376,14 @@ export class WorkspaceState {
     return this.getConfig(this.lastKey);
   }
 
-  async snapshot(keys: string[]): Promise<Map<string, string | undefined>> {
-    const snapshot = new Map<string, string | undefined>();
-    for (const key of keys) snapshot.set(key, await this.getConfig(key));
+  async snapshot(keys: readonly string[]): Promise<Map<string, string[]>> {
+    const snapshot = new Map<string, string[]>();
+    for (const key of keys) snapshot.set(key, await this.getConfigValues(key));
     return snapshot;
   }
 
-  async restore(snapshot: ReadonlyMap<string, string | undefined>): Promise<void> {
-    for (const [key, value] of snapshot) {
-      if (value === undefined) await this.unsetConfig(key);
-      else await this.setConfig(key, value);
-    }
+  async restore(snapshot: ReadonlyMap<string, string[]>): Promise<void> {
+    for (const [key, values] of snapshot) await this.setConfigValues(key, values);
   }
 
   leasePath(session: string): string {

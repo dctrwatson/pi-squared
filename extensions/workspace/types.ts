@@ -26,8 +26,8 @@ export interface WorkspaceRecord extends WorkspaceLabels {
   baseOid?: string;
   session: string;
   cwd: string;
-  pr?: PullRequest;
-  prUrl?: string;
+  prs?: PullRequest[];
+  prUrls?: string[];
   updatedAt: string;
 }
 
@@ -35,7 +35,7 @@ export interface WorkspaceMetadata {
   repository: string;
   branch: string;
   cwd: string;
-  pr?: PullRequest;
+  prs?: PullRequest[];
 }
 
 export interface LeaseRecord {

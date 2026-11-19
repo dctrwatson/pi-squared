@@ -32,11 +32,12 @@ async function activeWorkspace(managed = false) {
         return { code: 0, stdout: JSON.stringify({ nameWithOwner: "owner/repo" }), stderr: "" };
       }
       assert.equal(args[1], "view");
+      const number = Number(args[2].split("/").at(-1));
       return {
         code: 0,
         stdout: JSON.stringify({
-          number: 42,
-          url: "https://github.com/owner/repo/pull/42",
+          number,
+          url: `https://github.com/owner/repo/pull/${number}`,
           headRefName: "feature",
           headRefOid: git(options.cwd, "rev-parse", "HEAD"),
           headRepository: { nameWithOwner: "owner/repo" },
@@ -113,19 +114,25 @@ test("the PR-link tool updates live and saved session metadata for primary and m
         const state = await service.state();
         const lease = await readFile(state.leasePath(fixture.record.session), "utf8");
         const head = git(fixture.record.cwd, "rev-parse", "HEAD");
-        const result = await link(fixture);
-        assert.deepEqual(result.details, { branch: "feature", number: 42, url: "https://github.com/owner/repo/pull/42" });
-        assert.match(result.content[0].text, /Linked \[#42\]\(https:\/\/github.com\/owner\/repo\/pull\/42\) to workspace feature/);
+        for (const number of [42, 43]) {
+          const url = `https://github.com/owner/repo/pull/${number}`;
+          const result = await link(fixture, url);
+          assert.deepEqual(result.details, { branch: "feature", number, url });
+          assert.ok(result.content[0].text.includes(url));
+        }
         const metadataEntries = () => fixture.manager.getEntries().filter((entry) =>
           entry.type === "custom" && entry.customType === WORKSPACE_SESSION_TYPE);
-        assert.equal(metadataEntries().at(-1).data.pr.number, 42);
-        assert.equal((await state.getWorkspace("feature")).pr.number, 42);
-        assert.match(formatWorkspaceList(await fixture.createService(fixture.record.cwd).list()), /#42/);
-        assert.deepEqual(await fixture.commands.get("ws").getArgumentCompletions("#"), [{
-          value: "#42", label: "#42", description: "Known pull request",
-        }]);
+        assert.deepEqual(metadataEntries().at(-1).data.prs.map(({ number }) => number), [42, 43]);
+        assert.deepEqual((await state.getWorkspace("feature")).prs.map(({ number }) => number), [42, 43]);
+        const list = formatWorkspaceList(await service.list());
+        const row = list.split("\n").find((line) => line.startsWith("feature"));
+        assert.ok(row?.includes("#42"));
+        assert.ok(row?.includes("#43"));
+        const completions = await fixture.commands.get("ws").getArgumentCompletions("#");
+        assert.deepEqual(completions?.map(({ value }) => value), ["#42", "#43"]);
         const entryCount = metadataEntries().length;
-        await link(fixture, "42");
+        const retry = await link(fixture, "42");
+        assert.deepEqual(retry.details, { branch: "feature", number: 42, url: "https://github.com/owner/repo/pull/42" });
         assert.equal(metadataEntries().length, entryCount);
         assert.equal(fixture.manager.getSessionFile(), fixture.record.session);
         assert.equal(git(fixture.record.cwd, "branch", "--show-current"), "feature");
@@ -135,7 +142,7 @@ test("the PR-link tool updates live and saved session metadata for primary and m
         assert.equal(linkTool(fixture).exposure, "hidden");
         await fixture.handlers.get("session_start")({}, fixture.ctx);
         assert.equal(linkTool(fixture).exposure, "direct");
-        assert.equal((await state.getWorkspace("feature")).pr.number, 42);
+        assert.deepEqual((await state.getWorkspace("feature")).prs.map(({ number }) => number), [42, 43]);
       } finally {
         await removeRepository(fixture.root);
       }
@@ -188,8 +195,8 @@ test("a session change during PR lookup prevents a link and restores PR config",
     };
     await assert.rejects(link(fixture), /active workspace session changed/);
     const record = await (await service.state()).getWorkspace("feature");
-    assert.equal(record.pr, undefined);
-    assert.equal(record.prUrl, undefined);
+    assert.equal(record.prs, undefined);
+    assert.equal(record.prUrls, undefined);
   } finally {
     await removeRepository(fixture.root);
   }

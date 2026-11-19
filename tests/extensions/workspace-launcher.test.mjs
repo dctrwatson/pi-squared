@@ -133,13 +133,13 @@ test("piw --list reports local workspace status without starting Pi", async () =
     git(root, "checkout", "-b", "feature/list");
     const sessions = new FakeSessions(root);
     const service = new WorkspaceService(root, { sessions });
-    const mapped = await mapWorkspace(service, sessions, "feature/list", root, {
+    const mapped = await mapWorkspace(service, sessions, "feature/list", root, [{
       number: 42,
       url: "https://github.com/a/b/pull/42",
       baseRepository: "a/b",
       headRepository: "a/b",
       headRef: "feature/list",
-    });
+    }]);
     await mapped.state.acquireLease(mapped.record);
 
     const plan = await resolveLaunch(["--list"], root);
@@ -331,7 +331,7 @@ async function divergenceFixture(localAhead) {
     headRef: "pr-branch",
     headOid: base,
   };
-  await mapWorkspace(baseService, sessions, "pr-branch", root, pr);
+  await mapWorkspace(baseService, sessions, "pr-branch", root, [pr]);
   const calls = [];
   const nodeRunner = new NodeProcessRunner();
   const runner = {

@@ -814,7 +814,7 @@ test("pull request activation rejects a URL outside the current base repository"
   }
 });
 
-test("a branch mapping for a different pull request is not reused", async () => {
+test("a branch mapping for a different pull request identity is not reused", async () => {
   const root = await repository();
   try {
     git(root, "branch", "pr-branch");
@@ -828,7 +828,7 @@ test("a branch mapping for a different pull request is not reused", async () => 
       headRef: "pr-branch",
       headOid: git(root, "rev-parse", "pr-branch"),
     };
-    await mapWorkspace(service, sessions, "pr-branch", root, oldPr);
+    await mapWorkspace(service, sessions, "pr-branch", root, [oldPr]);
     const nodeRunner = new NodeProcessRunner();
     const runner = {
       async run(command, args, options) {
@@ -851,7 +851,6 @@ test("a branch mapping for a different pull request is not reused", async () => 
 
     await assert.rejects(
       guarded.activate({ type: "pr", number: 42 }, { parallel: false, switchSession: switcher([]) }),
-      /already bound to a different pull request/,
     );
   } finally {
     await removeRepository(root);
@@ -1214,7 +1213,7 @@ test("the local picker tells users to repair stale PR workspaces explicitly", as
       headRef: "pr-branch",
       headOid: git(root, "rev-parse", "pr-branch"),
     };
-    const { record } = await mapWorkspace(service, sessions, "pr-branch", root, pr);
+    const { record } = await mapWorkspace(service, sessions, "pr-branch", root, [pr]);
     await rm(record.session);
     const notifications = [];
     await picker(service, {

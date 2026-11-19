@@ -17,6 +17,8 @@ import {
   FakeSessions,
   mapWorkspace,
   git,
+  gitSucceeds,
+  switcher,
 } from "./workspace-test-support.mjs";
 import { readWorkspaceSession } from "../../extensions/workspace/sessions.ts";
 
@@ -31,13 +33,15 @@ function mockedRunner(options = {}) {
       if (args[0] === "repo") {
         return { stdout: JSON.stringify({ nameWithOwner: options.baseRepository ?? "owner/repo" }), stderr: "", code: 0 };
       }
-      if (args[0] === "pr") {
+      if (args[0] === "pr" && args[1] === "view") {
         await options.onPrView?.();
-        const pr = options.pr ?? {};
+        const requested = Number(args[2].split("/").at(-1));
+        const pr = { ...options.pr, ...options.prOverrides?.get(requested) };
+        const number = pr.number ?? requested;
         return {
           stdout: JSON.stringify({
-            number: pr.number ?? 42,
-            url: pr.url ?? "https://github.com/owner/repo/pull/42",
+            number,
+            url: pr.url ?? `https://github.com/owner/repo/pull/${number}`,
             headRefName: pr.headRefName ?? options.branch ?? "main",
             headRefOid: pr.headRefOid ?? options.headOid ?? "0123456789abcdef0123456789abcdef01234567",
             headRepository: { nameWithOwner: pr.headRepository ?? "owner/repo" },
@@ -55,8 +59,10 @@ async function fixture({ managed = false, pr = {}, onPrView, branch } = {}) {
   const root = await repository();
   const sessions = new FakeSessions(root);
   const actualBranch = branch ?? (managed ? "feature/pr-link" : "main");
-  const runner = mockedRunner({ branch: actualBranch, pr, onPrView, headOid: git(root, "rev-parse", "HEAD") });
+  const prOverrides = new Map();
+  const runner = mockedRunner({ branch: actualBranch, pr, prOverrides, onPrView, headOid: git(root, "rev-parse", "HEAD") });
   let cwd = await realpath(root);
+  if (!managed && actualBranch !== "main") git(root, "checkout", "-b", actualBranch);
   if (managed) {
     const setupService = new WorkspaceService(root, { git: new GitRepository(root, runner), sessions });
     const setupState = await setupService.state();
@@ -78,7 +84,7 @@ async function fixture({ managed = false, pr = {}, onPrView, branch } = {}) {
   await state.putLast(record);
   await state.acquireLease(record);
   const savedRecord = await state.getWorkspace(actualBranch);
-  return { root, cwd, service, sessions, state, runner, branch: actualBranch, record: savedRecord, head };
+  return { root, cwd, service, sessions, state, runner, prOverrides, branch: actualBranch, record: savedRecord, head };
 }
 
 function appendMetadata(sessions, record, entries) {
@@ -100,7 +106,7 @@ async function link(ctx, target = { type: "pr", number: 42 }, append = () => {})
   return ctx.service.linkPullRequest(target, { branch: ctx.branch, session: ctx.record.session }, append);
 }
 
-test("links a PR to the active primary and managed workspaces without changing checkout or lease", async (t) => {
+test("links multiple PRs to primary and managed workspaces without changing checkout or lease", async (t) => {
   for (const managed of [false, true]) {
     await t.test(managed ? "managed" : "primary", async () => {
       const ctx = await fixture({ managed });
@@ -112,7 +118,7 @@ test("links a PR to the active primary and managed workspaces without changing c
         const appended = appendMetadata(ctx.sessions, ctx.record, entries);
         const result = await link(ctx, { type: "pr", number: 42 }, appended);
 
-        assert.equal(result.prUrl, "https://github.com/owner/repo/pull/42");
+        assert.equal(result.branch, ctx.branch);
         assert.deepEqual(result.pr, {
           number: 42,
           url: "https://github.com/owner/repo/pull/42",
@@ -125,8 +131,16 @@ test("links a PR to the active primary and managed workspaces without changing c
           repository: ctx.state.commonDir,
           branch: ctx.branch,
           cwd: ctx.cwd,
-          pr: result.pr,
+          prs: [result.pr],
         }]);
+        const second = await link(ctx, { type: "pr", number: 43 }, appended);
+        assert.deepEqual(second, {
+          branch: ctx.branch,
+          pr: { ...result.pr, number: 43, url: "https://github.com/owner/repo/pull/43" },
+        });
+        assert.deepEqual(entries[1], { ...entries[0], prs: [result.pr, second.pr] });
+        const urls = [result.pr.url, second.pr.url];
+        assert.deepEqual(git(ctx.root, "config", "--local", "--get-all", ctx.state.prKey(ctx.branch)).split("\n"), urls);
         assert.equal(git(ctx.cwd, "rev-parse", "HEAD"), ctx.head);
         assert.equal(git(ctx.cwd, "branch", "--show-current"), ctx.branch);
         assert.equal(await readFile(dirtyFile, "utf8"), "keep dirty files\n");
@@ -139,8 +153,8 @@ test("links a PR to the active primary and managed workspaces without changing c
           sessions: ctx.sessions,
         });
         const persisted = await (await freshService.state()).getWorkspace(ctx.branch);
-        assert.deepEqual(persisted.pr, result.pr);
-        assert.equal(persisted.prUrl, result.pr.url);
+        assert.deepEqual(persisted.prs, [result.pr, second.pr]);
+        assert.deepEqual(persisted.prUrls, urls);
         assert.equal(persisted.session, ctx.record.session);
         assert.equal(persisted.cwd, ctx.cwd);
         assert.equal(persisted.name, "PR workspace");
@@ -148,11 +162,22 @@ test("links a PR to the active primary and managed workspaces without changing c
         assert.equal(persisted.baseBranch, "release");
         assert.equal(persisted.baseOid, ctx.head);
         assert.equal(await (await freshService.state()).getLast(), ctx.branch);
-        assert.deepEqual((await readWorkspaceSession(ctx.record.session)).metadata.pr, result.pr);
+        assert.deepEqual((await readWorkspaceSession(ctx.record.session)).metadata.prs, [result.pr, second.pr]);
 
         const retried = await link(ctx, { type: "pr", number: 42 }, appended);
-        assert.deepEqual(retried.pr, result.pr);
-        assert.equal(entries.length, 1);
+        assert.deepEqual(retried, result);
+        assert.equal(entries.length, 2);
+
+        git(ctx.cwd, "commit", "--allow-empty", "-m", "Update PR head");
+        const newHead = git(ctx.cwd, "rev-parse", "HEAD");
+        ctx.prOverrides.set(43, { headRefOid: newHead });
+        const refreshed = await link(ctx, { type: "pr", number: 43 }, appended);
+        assert.deepEqual(refreshed, { branch: ctx.branch, pr: { ...second.pr, headOid: newHead } });
+        assert.deepEqual(entries[2].prs, [result.pr, refreshed.pr]);
+        assert.deepEqual((await ctx.state.getWorkspace(ctx.branch)).prs, [result.pr, refreshed.pr]);
+        assert.deepEqual(git(ctx.root, "config", "--local", "--get-all", ctx.state.prKey(ctx.branch)).split("\n"), urls);
+        assert.deepEqual(await link(ctx, { type: "pr", number: 43 }, appended), refreshed);
+        assert.equal(entries.length, 3);
       } finally {
         await removeRepository(ctx.root);
       }
@@ -160,33 +185,44 @@ test("links a PR to the active primary and managed workspaces without changing c
   }
 });
 
-test("rejects a different PR and rejects a wrong head branch, fork, or repository", async (t) => {
-  await t.test("different PR", async () => {
-    const ctx = await fixture();
-    try {
-      const entries = [];
-      const appended = appendMetadata(ctx.sessions, ctx.record, entries);
-      await link(ctx, { type: "pr", number: 42 }, appended);
-      ctx.runner.calls.length = 0;
-      ctx.runner.run = async function (command, args, processOptions) {
-        if (command !== "gh") return new NodeProcessRunner().run(command, args, processOptions);
-        if (args[0] === "repo") return { stdout: JSON.stringify({ nameWithOwner: "owner/repo" }), stderr: "", code: 0 };
-        return { stdout: JSON.stringify({
-          number: 43,
-          url: "https://github.com/owner/repo/pull/43",
-          headRefName: ctx.branch,
-          headRefOid: ctx.head,
-          headRepository: { nameWithOwner: "owner/repo" },
-        }), stderr: "", code: 0 };
-      };
-      await assert.rejects(link(ctx, { type: "pr", number: 43 }, appended), /already bound to a different pull request/);
-      assert.equal(entries.length, 1);
-      assert.equal((await ctx.state.getWorkspace(ctx.branch)).pr.number, 42);
-    } finally {
-      await removeRepository(ctx.root);
-    }
-  });
+test("activates the mapped session by either linked PR but not by an unlinked PR", async () => {
+  const ctx = await fixture({ branch: "feature/pr-link" });
+  try {
+    const appended = appendMetadata(ctx.sessions, ctx.record, []);
+    const first = await link(ctx, { type: "pr", number: 42 }, appended);
+    const second = await link(ctx, { type: "pr", number: 43 }, appended);
+    const prs = [first.pr, second.pr];
+    const urls = prs.map(({ url }) => url);
+    const switched = [];
 
+    for (const target of [{ type: "pr", number: 43, url: second.pr.url }, { type: "pr", number: 42 }]) {
+      await ctx.state.releaseLease(ctx.record);
+      git(ctx.root, "checkout", "main");
+      const { record, createdSession } = await ctx.service.activate(target, {
+        parallel: false,
+        switchSession: switcher(switched),
+      });
+      assert.equal(record.session, ctx.record.session);
+      assert.equal(createdSession, false);
+      assert.deepEqual(record.prs, prs);
+      assert.deepEqual((await ctx.state.getWorkspace(ctx.branch)).prUrls, urls);
+      assert.equal(git(ctx.cwd, "branch", "--show-current"), ctx.branch);
+    }
+
+    await assert.rejects(ctx.service.activate({ type: "pr", number: 44 }, {
+      parallel: false,
+      switchSession: switcher(switched),
+    }));
+    assert.deepEqual(switched, [ctx.record.session, ctx.record.session]);
+    assert.equal(ctx.runner.calls.some(({ command, args }) => command === "gh" && args[1] === "checkout"), false);
+    assert.deepEqual((await ctx.state.getWorkspace(ctx.branch)).prs, prs);
+    assert.equal(git(ctx.cwd, "rev-parse", "HEAD"), ctx.head);
+  } finally {
+    await removeRepository(ctx.root);
+  }
+});
+
+test("rejects a wrong PR head branch, fork, or repository", async (t) => {
   for (const [name, setup, message] of [
     ["wrong head branch", { pr: { headRefName: "other-branch" } }, /does not match workspace branch/],
     ["fork", { pr: { headRepository: "contributor/repo" } }, /another repository/],
@@ -198,7 +234,7 @@ test("rejects a different PR and rejects a wrong head branch, fork, or repositor
         const entries = [];
         await assert.rejects(link(ctx, { type: "pr", number: 42 }, appendMetadata(ctx.sessions, ctx.record, entries)), message);
         assert.equal(entries.length, 0);
-        assert.equal(await ctx.state.getConfig(ctx.state.prKey(ctx.branch)), undefined);
+        assert.equal(gitSucceeds(ctx.root, "config", "--local", "--get-all", ctx.state.prKey(ctx.branch)), false);
       } finally {
         await removeRepository(ctx.root);
       }
@@ -223,7 +259,7 @@ test("requires the saved current-session binding and its owned live lease", asyn
         await assert.rejects(ctx.service.linkPullRequest({ type: "pr", number: 42 }, binding,
           appendMetadata(ctx.sessions, ctx.record, entries)));
         assert.equal(entries.length, 0);
-        assert.equal(await ctx.state.getConfig(ctx.state.prKey(ctx.branch)), undefined);
+        assert.equal(gitSucceeds(ctx.root, "config", "--local", "--get-all", ctx.state.prKey(ctx.branch)), false);
       } finally {
         await removeRepository(ctx.root);
       }
@@ -231,29 +267,42 @@ test("requires the saved current-session binding and its owned live lease", asyn
   }
 });
 
-test("rolls back PR config when metadata append or config update fails", async (t) => {
+test("restores all existing PR links when metadata append or config update fails", async (t) => {
   for (const failure of ["metadata append", "config update"]) {
     await t.test(failure, async () => {
       const ctx = await fixture();
       try {
-        ctx.service.state = async () => ctx.state;
+        const appended = appendMetadata(ctx.sessions, ctx.record, []);
+        const first = await link(ctx, { type: "pr", number: 42 }, appended);
+        const second = await link(ctx, { type: "pr", number: 43 }, appended);
+        const prs = [first.pr, second.pr];
         const prKey = ctx.state.prKey(ctx.branch);
+        const sessionBefore = await readFile(ctx.record.session, "utf8");
+        const leaseBefore = await readFile(ctx.state.leasePath(ctx.record.session), "utf8");
         if (failure === "metadata append") {
-          await assert.rejects(link(ctx, { type: "pr", number: 42 }, () => { throw new Error("append failed"); }), /append failed/);
+          await assert.rejects(link(ctx, { type: "pr", number: 44 }, () => {
+            throw new Error("append failed");
+          }), /append failed/);
         } else {
-          const setConfig = ctx.state.setConfig.bind(ctx.state);
+          const run = ctx.runner.run.bind(ctx.runner);
           let failOnce = true;
-          ctx.state.setConfig = async (key, value) => {
-            await setConfig(key, value);
-            if (key === prKey && failOnce) {
+          ctx.runner.run = async (command, args, options) => {
+            const result = await run(command, args, options);
+            if (failOnce && command === "git" && args[0] === "config" && args.includes(prKey)
+              && args.includes("https://github.com/owner/repo/pull/44")) {
               failOnce = false;
               throw new Error("config write failed");
             }
+            return result;
           };
-          await assert.rejects(link(ctx, { type: "pr", number: 42 }, () => assert.fail("metadata must not be appended")), /config write failed/);
+          await assert.rejects(link(ctx, { type: "pr", number: 44 }, () => {
+            assert.fail("Metadata must not be appended after a config failure");
+          }), /config write failed/);
         }
-        assert.equal(await ctx.state.getConfig(prKey), undefined);
-        assert.equal((await ctx.state.getWorkspace(ctx.branch)).pr, undefined);
+        assert.deepEqual(git(ctx.root, "config", "--local", "--get-all", prKey).split("\n"), prs.map(({ url }) => url));
+        assert.deepEqual((await ctx.state.getWorkspace(ctx.branch)).prs, prs);
+        assert.equal(await readFile(ctx.record.session, "utf8"), sessionBefore);
+        assert.equal(await readFile(ctx.state.leasePath(ctx.record.session), "utf8"), leaseBefore);
       } finally {
         await removeRepository(ctx.root);
       }
@@ -273,7 +322,7 @@ test("rechecks branch and session binding after PR lookup", async (t) => {
         const entries = [];
         await assert.rejects(link(ctx, { type: "pr", number: 42 }, appendMetadata(ctx.sessions, ctx.record, entries)));
         assert.equal(entries.length, 0);
-        assert.equal(await ctx.state.getConfig(ctx.state.prKey(ctx.branch)), undefined);
+        assert.equal(gitSucceeds(ctx.root, "config", "--local", "--get-all", ctx.state.prKey(ctx.branch)), false);
       } finally {
         await removeRepository(ctx.root);
       }

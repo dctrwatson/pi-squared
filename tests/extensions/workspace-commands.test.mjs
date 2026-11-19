@@ -181,13 +181,13 @@ test("workspace aliases share local completion discovery and side-effect-free he
     sessions,
   });
   const service = createService(root);
-  await mapWorkspace(service, sessions, "feature/auth", root, {
+  await mapWorkspace(service, sessions, "feature/auth", root, [{
     number: 42,
     url: "https://github.com/example/project/pull/42",
     baseRepository: "example/project",
     headRepository: "example/project",
     headRef: "feature/auth",
-  });
+  }]);
 
   const commands = new Map();
   let serviceCreations = 0;

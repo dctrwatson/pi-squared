@@ -15,7 +15,7 @@ import {
 import { GitRepository } from "../../extensions/workspace/git.ts";
 import { NodeProcessRunner } from "../../extensions/workspace/process.ts";
 import { stableHash } from "../../extensions/workspace/state.ts";
-import { PiSessionStore, workspaceMetadata } from "../../extensions/workspace/sessions.ts";
+import { PiSessionStore, samePullRequests, workspaceMetadata } from "../../extensions/workspace/sessions.ts";
 import { WORKSPACE_LAUNCH_CAPABILITIES, formatWorkspaceList, parseLauncherArguments, resolveLaunch, validateForwardedPiArguments } from "../../extensions/workspace/launcher.ts";
 import workspaceExtension, { CREATE_WORKSPACE_TOOL, WORKSPACE_MERGE_FINALIZE_TOOL, WORKSPACE_PM_SKILL_PATH, handleWorkspace, picker, staleWorkspaceTarget } from "../../extensions/workspace/index.ts";
 
@@ -53,15 +53,6 @@ async function repository() {
 
 async function removeRepository(root) {
   await rm(root, { recursive: true, force: true });
-}
-
-function samePr(left, right) {
-  if (!left || !right) return left === right;
-  return left.number === right.number
-    && left.url.toLowerCase() === right.url.toLowerCase()
-    && left.baseRepository.toLowerCase() === right.baseRepository.toLowerCase()
-    && left.headRepository.toLowerCase() === right.headRepository.toLowerCase()
-    && left.headRef === right.headRef;
 }
 
 class FakeSessions {
@@ -118,7 +109,7 @@ class FakeSessions {
     return entry?.repository === metadata.repository
       && entry.branch === metadata.branch
       && resolve(entry.cwd) === resolve(metadata.cwd)
-      && samePr(entry.pr, metadata.pr);
+      && samePullRequests(entry.prs, metadata.prs);
   }
 }
 
@@ -129,18 +120,18 @@ function switcher(calls, cancelled = false) {
   };
 }
 
-async function mapWorkspace(service, sessions, branch, cwd, pr) {
+async function mapWorkspace(service, sessions, branch, cwd, prs) {
   const state = await service.state();
   const paths = await service.git.paths();
   const mappedCwd = await realpath(cwd);
-  const session = await sessions.create({ repository: paths.commonDir, branch, cwd: mappedCwd, ...(pr ? { pr } : {}) });
+  const session = await sessions.create(workspaceMetadata(paths.commonDir, branch, mappedCwd, prs));
   const record = {
     version: 2,
     repository: paths.commonDir,
     branch,
     session,
     cwd: mappedCwd,
-    ...(pr ? { pr } : {}),
+    ...(prs ? { prs } : {}),
     updatedAt: new Date().toISOString(),
   };
   await state.putWorkspace(record);

@@ -3,6 +3,7 @@ import { basename, dirname } from "node:path";
 import type { ActivationOptions } from "./core.ts";
 import { parseNewWorkspace, parseWorkspaceDescribe, parseWorkspaceTarget, WorkspaceService } from "./core.ts";
 import { workspaceLabelText } from "./labels.ts";
+import { savedPullRequestNumbers } from "./pr-display.ts";
 import { WorkspaceError } from "./process.ts";
 import { readWorkspaceRepositories } from "./registry.ts";
 import type {
@@ -121,12 +122,6 @@ function recency(timestamp: number | undefined): string {
   return `${Math.round(seconds / 86_400)}d`;
 }
 
-function pullRequestNumber(status: WorkspaceStatus): number | undefined {
-  if (status.record.pr) return status.record.pr.number;
-  const match = status.record.prUrl?.match(/\/pull\/(\d+)$/i);
-  return match?.[1] ? Number(match[1]) : undefined;
-}
-
 function workspaceState(status: WorkspaceStatus): string {
   const state = [status.active ? `active (PID ${status.activeLease?.pid ?? "unknown"})` : "inactive"];
   if (status.dirty) state.push("dirty");
@@ -139,13 +134,13 @@ export function formatWorkspaceList(statuses: WorkspaceStatus[], includeReposito
   const includeNames = statuses.some((status) => workspaceLabelText(status.record.name));
   const includeDescriptions = statuses.some((status) => workspaceLabelText(status.record.description));
   const rows = statuses.map((status) => {
-    const pr = pullRequestNumber(status);
+    const pullRequests = savedPullRequestNumbers(status.record).map((number) => `#${number}`);
     const repository = status.record.repository;
     return [
       ...(includeRepository ? [basename(repository) === ".git" ? dirname(repository) : repository] : []),
       status.record.branch,
       ...(includeNames ? [workspaceLabelText(status.record.name) ?? "-"] : []),
-      pr ? `#${pr}` : "-",
+      pullRequests.length > 0 ? pullRequests.join(", ") : "-",
       status.placement === "primary" ? "primary" : "worktree",
       workspaceState(status),
       recency(status.recency),

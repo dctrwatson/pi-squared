@@ -15,6 +15,7 @@ import {
 } from "./core.ts";
 import { normalizeWorkspaceLabels } from "./labels.ts";
 import { registerLaunchPi } from "./launch-pi.ts";
+import { savedPullRequestNumbers, savedPullRequestTarget } from "./pr-display.ts";
 import { WorkspaceError } from "./process.ts";
 import { sessionHasAutomaticWorkspaceName, WORKSPACE_SESSION_NAME_TYPE, WORKSPACE_SESSION_TYPE } from "./sessions.ts";
 import type {
@@ -22,7 +23,6 @@ import type {
   PullRequestDivergenceChoice,
   WorkspaceMergeCleanup,
   WorkspaceMergePlan,
-  WorkspaceRecord,
   WorkspaceStatus,
 } from "./types.ts";
 
@@ -89,18 +89,12 @@ function recency(timestamp: number | undefined): string {
   return `${Math.round(seconds / 86_400)}d`;
 }
 
-function pullRequestNumber(record: Pick<WorkspaceRecord, "pr" | "prUrl">): number | undefined {
-  if (record.pr) return record.pr.number;
-  const match = record.prUrl?.match(/\/pull\/(\d+)$/i);
-  return match?.[1] ? Number(match[1]) : undefined;
-}
-
 function workspaceLabel(status: WorkspaceStatus): string {
   const parts = [status.record.branch];
   if (status.record.name) parts.push(`name: ${status.record.name}`);
   if (status.record.description) parts.push(`description: ${status.record.description}`);
-  const number = pullRequestNumber(status.record);
-  if (number) parts.push(`#${number}`);
+  const pullRequests = savedPullRequestNumbers(status.record).map((number) => `#${number}`);
+  if (pullRequests.length > 0) parts.push(pullRequests.join(", "));
   parts.push(status.placement === "primary" ? "primary" : "worktree");
   parts.push(recency(status.recency));
   if (status.dirty) parts.push("dirty");
@@ -460,13 +454,7 @@ async function discoverWorkspaceCompletionCandidates(
     service.git.localRefs(),
   ]);
   const records = await state.listWorkspaces();
-  const pullRequests = [
-    ...new Set(
-      records
-        .map(pullRequestNumber)
-        .filter((number): number is number => number !== undefined && Number.isSafeInteger(number)),
-    ),
-  ].sort((left, right) => left - right);
+  const pullRequests = [...new Set(records.flatMap(savedPullRequestNumbers))].sort((left, right) => left - right);
   return { branches, refs, pullRequests };
 }
 
@@ -530,10 +518,9 @@ async function replaceCurrentWorkspaceSession(service: WorkspaceService, ctx: Ex
 }
 
 export function staleWorkspaceTarget(status: WorkspaceStatus): NonNullable<ReturnType<typeof parseWorkspaceTarget>> {
-  const pr = status.record.pr;
-  if (pr) {
-    const target = parseWorkspaceTarget(pr.url);
-    if (target?.type === "pr" && target.number === pr.number) return target;
+  for (const pr of status.record.prs ?? []) {
+    const target = savedPullRequestTarget(pr.url);
+    if (target?.number === pr.number) return target;
   }
   return { type: "branch", branch: status.record.branch };
 }
@@ -572,9 +559,11 @@ export async function picker(service: WorkspaceService, ctx: ExtensionCommandCon
   const status = labeledStatuses.find((candidate) => candidate.label === selected)?.status;
   if (!status) return;
   if (status.stale) {
-    const number = pullRequestNumber(status.record);
-    if (number) {
-      ctx.ui.notify(`Workspace #${number} is stale. Run /ws #${number} to repair it.`, "info");
+    const pullRequests = savedPullRequestNumbers(status.record);
+    if (pullRequests.length > 0) {
+      const numbers = pullRequests.map((number) => `#${number}`);
+      const commands = numbers.map((number) => `/ws ${number}`);
+      ctx.ui.notify(`Workspace ${numbers.join(", ")} is stale. Run ${commands.join(" or ")} to repair it.`, "info");
       return;
     }
     const repair = await ctx.ui.confirm("Repair workspace", `Create a new session for ${status.record.branch}?`);
@@ -706,17 +695,16 @@ export default function workspaceExtension(pi: ExtensionAPI, options: WorkspaceE
         }
         const target = parseWorkspaceTarget(params.pr);
         if (target?.type !== "pr") throw new WorkspaceError("A GitHub pull request URL or number is required");
-        const record = await createService(ctx.cwd).linkPullRequest(target, binding, (metadata) => {
+        const { branch, pr } = await createService(ctx.cwd).linkPullRequest(target, binding, (metadata) => {
           if (owned !== binding || ctx.sessionManager.getSessionFile() !== session) {
             throw new WorkspaceError("The active workspace session changed before its pull request was linked");
           }
           pi.appendEntry(WORKSPACE_SESSION_TYPE, metadata);
         });
         completionCandidates = undefined;
-        const pr = record.pr!;
         return {
-          content: [{ type: "text", text: `Linked [#${pr.number}](${pr.url}) to workspace ${record.branch}.` }],
-          details: { branch: record.branch, number: pr.number, url: pr.url },
+          content: [{ type: "text", text: `Linked [#${pr.number}](${pr.url}) to workspace ${branch}.` }],
+          details: { branch, number: pr.number, url: pr.url },
         };
       },
     });

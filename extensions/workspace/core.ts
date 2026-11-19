@@ -11,6 +11,7 @@ import {
   readWorkspaceSession,
   type SessionStore,
   samePullRequest,
+  samePullRequests,
   type WorkspaceSessionSnapshot,
   workspaceMetadata,
 } from "./sessions.ts";
@@ -61,7 +62,7 @@ interface BranchMutation {
 interface Rollback {
   record?: WorkspaceRecord;
   branchMutation?: BranchMutation;
-  config?: Map<string, string | undefined>;
+  config?: Map<string, string[]>;
   createdSession?: string;
   createdWorktree?: string;
   createdWorkspace?: string;
@@ -124,6 +125,10 @@ function isPullRequest(value: unknown): value is PullRequest {
     typeof pr.headRepository === "string" &&
     typeof pr.headRef === "string"
   );
+}
+
+function workspacePullRequestFields(prs: PullRequest[] | undefined): Pick<WorkspaceRecord, "prs" | "prUrls"> {
+  return prs?.length ? { prs, prUrls: prs.map((pr) => pr.url) } : {};
 }
 
 async function samePath(left: string, right: string): Promise<boolean> {
@@ -340,7 +345,7 @@ export class WorkspaceService {
     target: Extract<WorkspaceTarget, { type: "pr" }>,
     binding: { branch: string; session: string },
     appendMetadata: (metadata: WorkspaceMetadata) => void,
-  ): Promise<WorkspaceRecord> {
+  ): Promise<{ branch: string; pr: PullRequest }> {
     const state = await this.state();
     return state.withMutationLock(async () => {
       const validateBinding = async (): Promise<{ record: WorkspaceRecord; cwd: string }> => {
@@ -386,27 +391,31 @@ export class WorkspaceService {
       const current = await validateBinding();
       if (current.cwd !== initial.cwd)
         throw new WorkspaceError("The current workspace changed before its pull request was linked");
-      if (current.record.pr && !samePullRequest(current.record.pr, pr)) {
-        throw new WorkspaceError(`Branch ${binding.branch} is already bound to a different pull request`);
+      const prs = current.record.prs ?? [];
+      const existing = prs.find((linked) => sameUrl(linked.url, pr.url));
+      const result = { branch: binding.branch, pr };
+      if (existing && !samePullRequest(existing, pr)) {
+        throw new WorkspaceError(`Pull request #${pr.number} does not match its saved link`);
       }
-      const existing = current.record.pr;
       if (
         existing &&
-        samePullRequest(existing, pr) &&
         existing.url === pr.url &&
         existing.baseRepository === pr.baseRepository &&
         existing.headRepository === pr.headRepository &&
-        existing.headRef === pr.headRef &&
         existing.headOid === pr.headOid
       ) {
-        return current.record;
+        return result;
       }
 
-      const metadata = workspaceMetadata(state.commonDir, binding.branch, current.cwd, pr);
+      const updated = existing ? prs.map((linked) => (linked === existing ? pr : linked)) : [...prs, pr];
+      const metadata = workspaceMetadata(state.commonDir, binding.branch, current.cwd, updated);
       const prKey = state.prKey(binding.branch);
       const config = await state.snapshot([prKey]);
       try {
-        await state.setConfig(prKey, pr.url);
+        await state.setConfigValues(
+          prKey,
+          updated.map((linked) => linked.url),
+        );
         appendMetadata(metadata);
       } catch (error) {
         try {
@@ -418,7 +427,7 @@ export class WorkspaceService {
         }
         throw error;
       }
-      return { ...current.record, pr, prUrl: pr.url, updatedAt: now() };
+      return result;
     });
   }
 
@@ -455,8 +464,13 @@ export class WorkspaceService {
     snapshot?: WorkspaceRecordSnapshot,
   ): Promise<boolean> {
     if (!(await this.recordMatchesRepository(record, state))) return false;
-    if (record.pr && !isPullRequest(record.pr)) return false;
-    if (record.prUrl && (!record.pr || !sameUrl(record.pr.url, record.prUrl))) return false;
+    const prs = record.prs ?? [];
+    const prUrls = record.prUrls ?? [];
+    if (
+      prs.length !== prUrls.length ||
+      !prs.every((pr) => isPullRequest(pr) && prUrls.some((url) => sameUrl(pr.url, url)))
+    )
+      return false;
     if (!(await pathExists(record.cwd)) || !(await this.git.localBranchOid(record.branch))) return false;
     try {
       const primary = await samePath(record.cwd, state.primaryCwd);
@@ -465,7 +479,7 @@ export class WorkspaceService {
     } catch {
       return false;
     }
-    const metadata = workspaceMetadata(record.repository, record.branch, record.cwd, record.pr);
+    const metadata = workspaceMetadata(record.repository, record.branch, record.cwd, prs);
     const validSession =
       snapshot && this.sessions.validateSnapshot
         ? await this.sessions.validateSnapshot(snapshot.session, metadata)
@@ -487,7 +501,7 @@ export class WorkspaceService {
       metadata.branch === record.branch ||
       (await canonicalPath(metadata.repository)) !== state.commonDir ||
       !(await samePath(metadata.cwd, record.cwd)) ||
-      !samePullRequest(metadata.pr, record.pr) ||
+      !samePullRequests(metadata.prs, record.prs) ||
       (await this.git.localBranchOid(metadata.branch)) ||
       !(await this.git.localBranchOid(record.branch))
     )
@@ -516,7 +530,7 @@ export class WorkspaceService {
     ) {
       throw new WorkspaceError(`Expected session does not match the local ${branch} workspace binding`);
     }
-    const metadata = workspaceMetadata(record.repository, record.branch, record.cwd, record.pr);
+    const metadata = workspaceMetadata(record.repository, record.branch, record.cwd, record.prs);
     if (!(await this.sessions.validate(record.session, metadata))) {
       throw new WorkspaceError(`Expected session is not valid for the local ${branch} workspace binding`);
     }
@@ -622,7 +636,7 @@ export class WorkspaceService {
   ): Promise<WorkspaceRecord | undefined> {
     const stored = await state.getWorkspace(branch);
     if (!stored) return undefined;
-    const metadata = workspaceMetadata(stored.repository, stored.branch, stored.cwd, stored.pr);
+    const metadata = workspaceMetadata(stored.repository, stored.branch, stored.cwd, stored.prs);
     if (
       !(await this.recordMatchesRepository(stored, state)) ||
       !(await samePath(stored.cwd, cwd)) ||
@@ -1137,16 +1151,15 @@ export class WorkspaceService {
     const branch = await this.git.branch(paths.currentCwd);
     const current = await canonicalPath(paths.currentCwd);
     const existing = await state.getWorkspace(branch);
-    const pr =
+    const prs =
       existing &&
       session &&
       (await this.recordMatchesRepository(existing, state)) &&
-      isPullRequest(existing.pr) &&
       (await samePath(existing.cwd, current)) &&
       resolve(existing.session) === resolve(session)
-        ? existing.pr
+        ? existing.prs?.filter(isPullRequest)
         : undefined;
-    return workspaceMetadata(state.commonDir, branch, current, pr);
+    return workspaceMetadata(state.commonDir, branch, current, prs);
   }
 
   async registerCurrent(
@@ -1163,7 +1176,7 @@ export class WorkspaceService {
       ...(await state.getWorkspaceLabels(currentMetadata.branch)),
       session: resolve(session),
       cwd: currentMetadata.cwd,
-      ...(currentMetadata.pr ? { pr: currentMetadata.pr, prUrl: currentMetadata.pr.url } : {}),
+      ...workspacePullRequestFields(currentMetadata.prs),
       updatedAt: now(),
     };
     const existingLease = await state.readLease(currentRecord.session);
@@ -1181,7 +1194,7 @@ export class WorkspaceService {
         ...(await state.getWorkspaceLabels(metadata.branch)),
         session: resolve(session),
         cwd: metadata.cwd,
-        ...(metadata.pr ? { pr: metadata.pr, prUrl: metadata.pr.url } : {}),
+        ...workspacePullRequestFields(metadata.prs),
         updatedAt: now(),
       };
       if (!metadataAlreadyBound && !(await this.sessions.bind(record.session, metadata))) {
@@ -1212,11 +1225,10 @@ export class WorkspaceService {
       const stored = await state.getWorkspace(branch);
       const existing =
         stored?.branch === branch && (await this.recordMatchesRepository(stored, state)) ? stored : undefined;
-      const pr =
-        existing && (await samePath(existing.cwd, cwd)) && isPullRequest(existing.pr) ? existing.pr : undefined;
+      const prs = existing && (await samePath(existing.cwd, cwd)) ? existing.prs?.filter(isPullRequest) : undefined;
       const rollback: Rollback = {};
       try {
-        const record = await this.createRecord(state, branch, cwd, pr);
+        const record = await this.createRecord(state, branch, cwd, prs);
         rollback.record = record;
         rollback.createdSession = record.session;
         rollback.config = await state.snapshot([state.sessionKey(branch), state.prKey(branch), state.lastKey]);
@@ -1255,15 +1267,15 @@ export class WorkspaceService {
         throw new WorkspaceError(`Workspace ${branch} has no usable checkout`);
       }
       await this.assertCheckoutAvailable(state, existing.cwd, process.pid);
-      const pr = isPullRequest(existing.pr) ? existing.pr : undefined;
+      const prs = existing.prs?.filter(isPullRequest);
       const record: WorkspaceRecord = {
         version: 2,
         repository: state.commonDir,
         branch,
         cwd: await canonicalPath(existing.cwd),
         ...(await state.getWorkspaceLabels(branch)),
-        session: await this.sessions.create(workspaceMetadata(state.commonDir, branch, existing.cwd, pr)),
-        ...(pr ? { pr, prUrl: pr.url } : {}),
+        session: await this.sessions.create(workspaceMetadata(state.commonDir, branch, existing.cwd, prs)),
+        ...workspacePullRequestFields(prs),
         updatedAt: now(),
       };
       await state.putWorkspace(record);
@@ -1297,23 +1309,10 @@ export class WorkspaceService {
         : stored?.branch === branch && (await this.recordMatchesRepository(stored, state))
           ? stored
           : undefined;
-      if (
-        pr &&
-        existing &&
-        (!existing.prUrl ||
-          !sameUrl(existing.prUrl, pr.url) ||
-          !isPullRequest(existing.pr) ||
-          !samePullRequest(existing.pr, pr))
-      ) {
-        throw new WorkspaceError(`Branch ${branch} is already bound to a different pull request`);
+      if (pr && existing && !existing.prs?.some((linked) => isPullRequest(linked) && samePullRequest(linked, pr))) {
+        throw new WorkspaceError(`Pull request #${pr.number} is not linked to workspace ${branch}`);
       }
-      const trustedPullRequest = Boolean(
-        pr &&
-          existing &&
-          isPullRequest(existing.pr) &&
-          samePullRequest(existing.pr, pr) &&
-          (await this.recordIsValid(existing, state)),
-      );
+      const trustedPullRequest = Boolean(pr && existing && (await this.recordIsValid(existing, state)));
       const ownerPid = options.leasePid ?? process.pid;
       const lease = existing ? await state.readLease(existing.session) : undefined;
       const ownLease = lease?.pid === ownerPid && lease.hostname === hostname() && lease.session === existing?.session;
@@ -1402,6 +1401,7 @@ export class WorkspaceService {
         rollback.createdSession = record.session;
         rollback.config = await state.snapshot([
           state.sessionKey(options.branch),
+          state.prKey(options.branch),
           state.nameKey(options.branch),
           state.descriptionKey(options.branch),
           state.baseKey(options.branch),
@@ -1500,10 +1500,11 @@ export class WorkspaceService {
     pr: PullRequest | undefined,
     existing: WorkspaceRecord | undefined,
   ): Promise<{ metadata: WorkspaceMetadata; session: string; created: boolean }> {
-    const workspacePr = pr ?? (isPullRequest(existing?.pr) ? existing.pr : undefined);
-    const metadata = workspaceMetadata(state.commonDir, branch, cwd, workspacePr);
+    const saved = existing?.prs?.filter(isPullRequest);
+    const prs = pr ? (saved?.map((linked) => (samePullRequest(linked, pr) ? pr : linked)) ?? [pr]) : saved;
+    const metadata = workspaceMetadata(state.commonDir, branch, cwd, prs);
     if (existing && !(await samePath(existing.cwd, cwd))) {
-      const sourceMetadata = workspaceMetadata(state.commonDir, branch, existing.cwd, workspacePr);
+      const sourceMetadata = workspaceMetadata(state.commonDir, branch, existing.cwd, prs);
       if (await this.sessionMatches(existing, sourceMetadata, state)) {
         return { metadata, session: await this.sessions.fork(existing.session, metadata), created: true };
       }
@@ -1585,7 +1586,7 @@ export class WorkspaceService {
       ...(await state.getWorkspaceLabels(branch)),
       session,
       cwd: await canonicalPath(cwd),
-      ...(metadata.pr ? { pr: metadata.pr, prUrl: metadata.pr.url } : {}),
+      ...workspacePullRequestFields(metadata.prs),
       updatedAt: now(),
     };
     rollback.record = record;
@@ -1627,7 +1628,7 @@ export class WorkspaceService {
       ...(await state.getWorkspaceLabels(branch)),
       session,
       cwd,
-      ...(metadata.pr ? { pr: metadata.pr, prUrl: metadata.pr.url } : {}),
+      ...workspacePullRequestFields(metadata.prs),
       updatedAt: now(),
     };
     rollback.record = record;
@@ -1674,13 +1675,13 @@ export class WorkspaceService {
     state: WorkspaceState,
     branch: string,
     cwd: string,
-    pr: PullRequest | undefined,
+    prs: PullRequest[] | undefined,
     baseBranch?: string,
     baseOid?: string,
   ): Promise<WorkspaceRecord> {
     const labels = await state.getWorkspaceLabels(branch);
     const canonicalCwd = await canonicalPath(cwd);
-    const session = await this.sessions.create(workspaceMetadata(state.commonDir, branch, canonicalCwd, pr));
+    const session = await this.sessions.create(workspaceMetadata(state.commonDir, branch, canonicalCwd, prs));
     return {
       version: 2,
       repository: state.commonDir,
@@ -1690,7 +1691,7 @@ export class WorkspaceService {
       ...labels,
       session,
       cwd: canonicalCwd,
-      ...(pr ? { pr, prUrl: pr.url } : {}),
+      ...workspacePullRequestFields(prs),
       updatedAt: now(),
     };
   }

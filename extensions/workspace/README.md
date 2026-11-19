@@ -1,6 +1,6 @@
 # Workspace extension
 
-Use this extension to bind a Git branch to one Pi session. A workspace can also have a pull request and a managed Git worktree.
+Use this extension to bind a Git branch to one Pi session. A workspace can also have pull request links and a managed Git worktree.
 
 Install this package as a global Pi package. Put `bin/piw` on your `PATH`. The launcher requires the workspace extension.
 
@@ -39,7 +39,7 @@ Without `--from`, `/ws new <branch>` and `piw new <branch>` use only `refs/heads
 
 `/ws merge` is an agent workflow. Pi reviews the source work and commits it in logical groups. For the default mode, Pi rebases the source when necessary and the finalizer uses a fast-forward merge. With `--squash`, the finalizer creates the squash commit in a temporary worktree. Before it merges, the finalizer asks for confirmation. Pi saves recovery refs and cleanup state, merges the base, and requests shutdown. During shutdown, it removes the source worktree, PM directory or symlink, workspace binding, lease, local source branch, and recovery state. It preserves the Pi session file and an external PM worktree. If Pi exits before cleanup starts, run `/ws merge <base-branch>` again from the source workspace to resume it. The base branch must be clean and checked out in the primary checkout.
 
-The picker reads local Git, session, and lease state only. It does not call `gh`. Active workspaces are shown in a status message and are not choices. A stale pull request row tells you to run `/ws #N`. That explicit command can contact GitHub to repair the workspace.
+The picker reads local Git, session, and lease state only. It does not call `gh`. Active workspaces appear in a status message and are not choices. Picker rows and `piw` lists show all linked PR numbers. When you select a stale workspace with PR links, the picker shows a `/ws #N` repair command for each link. These explicit commands can contact GitHub.
 
 ## Tools
 
@@ -61,7 +61,9 @@ It limits combined AppleScript output to 16 KiB. If output exceeds this
 limit, Pi terminates the command and reports an unknown tab state. Check Ghostty
 before you retry; the tab can already be open.
 
-`workspace_link_pr` links an existing GitHub PR to the active workspace. Its `pr` parameter accepts a PR URL or number. The tool is available only when Pi owns the workspace. The `publish-pr` skill calls it after PR creation. The PR must use the same repository and head branch. Linking preserves the checkout, session, labels, and lease. A different existing PR link is not replaced.
+`workspace_link_pr` adds one GitHub PR link to the active workspace per call. Its `pr` parameter accepts a PR URL or number. The tool is available only when Pi owns the workspace. The `publish-pr` skill calls it after PR creation. The PR head must be the workspace branch in the same repository as the PR base. You can link more PRs with that same head, even if they target different base branches. Linking preserves the other PR links, checkout, session, labels, and lease. Linking the same PR again does not add a duplicate.
+
+To open the workspace by PR, use `/ws` or `piw` with the number or URL of any linked PR.
 
 ## Prompt guidance
 
@@ -134,7 +136,7 @@ The extension stores workspace bindings and labels in shared local Git config:
 - `branch.<branch>.pi-workspace-session` is the central session path.
 - `branch.<branch>.pi-workspace-name` is the optional workspace name.
 - `branch.<branch>.pi-workspace-description` is the optional workspace description.
-- `branch.<branch>.pi-workspace-pr` is the canonical PR URL when the branch is bound.
+- `branch.<branch>.pi-workspace-pr` is a list of canonical PR URLs. The extension stores one value per link in local Git config only.
 - `branch.<branch>.pi-workspace-base` is the local base branch when it is known.
 - `branch.<branch>.pi-workspace-base-oid` is the base commit at workspace creation.
 - `branch.<branch>.pi-workspace-merge-cleanup` is temporary recovery state after a workspace merge.

@@ -177,7 +177,7 @@ test("piw --current uses the primary checkout branch", async () => {
   }
 });
 
-test("an explicit branch launcher reuses a trusted pull request workspace locally without gh", async () => {
+test("the branch launcher reuses a legacy single-PR workspace without gh", async () => {
   const root = await repository();
   try {
     const pullRequestHead = git(root, "rev-parse", "main");
@@ -197,7 +197,19 @@ test("an explicit branch launcher reuses a trusted pull request workspace locall
       headRef: "pr-branch",
       headOid: pullRequestHead,
     };
-    const { record } = await mapWorkspace(service, sessions, "pr-branch", root, pr);
+    const { state, record } = await mapWorkspace(service, sessions, "pr-branch", root);
+    await writeFile(record.session, `${JSON.stringify({
+      type: "custom",
+      id: "legacy-pr",
+      parentId: null,
+      timestamp: new Date().toISOString(),
+      customType: "pi-workspace",
+      data: { repository: record.repository, branch: record.branch, cwd: record.cwd, pr },
+    })}\n`, { flag: "a" });
+    git(root, "config", "--local", state.prKey(record.branch), pr.url);
+    const stored = await state.getWorkspace(record.branch);
+    assert.deepEqual(stored.prs, [pr]);
+    assert.deepEqual(stored.prUrls, [pr.url]);
     const fakeBin = join(root, ".git", "fake-bin");
     await mkdir(fakeBin, { recursive: true });
     await writeFile(join(fakeBin, "gh"), "#!/bin/sh\necho gh-called >&2\nexit 91\n");
@@ -382,8 +394,8 @@ test("pull request activation uses gh view and gh checkout without a network", a
     const result = await service.activate({ type: "pr", number: 42 }, { parallel: false, switchSession: switcher([]) });
 
     assert.equal(result.record.branch, "pr-branch");
-    assert.equal(result.record.pr?.number, 42);
-    assert.equal(result.record.pr?.headRepository, "forker/project");
+    assert.equal(result.record.prs?.[0].number, 42);
+    assert.equal(result.record.prs?.[0].headRepository, "forker/project");
     const state = await service.state();
     assert.equal(git(root, "config", "--get", state.prKey("pr-branch")), "https://github.com/a/b/pull/42");
     assert.deepEqual(calls[0], ["repo", "view", "--json", "nameWithOwner"]);
@@ -415,7 +427,7 @@ test("a stale pull request mapping verifies the checked out commit before it rep
       headRef: "pr-branch",
       headOid: pullRequestHead,
     };
-    const { record } = await mapWorkspace(baseService, sessions, "pr-branch", root, pr);
+    const { record } = await mapWorkspace(baseService, sessions, "pr-branch", root, [pr]);
     sessions.entries.delete(record.session);
     const stale = (await baseService.list()).find((status) => status.record.branch === "pr-branch");
     assert.equal(stale?.stale, true);
@@ -457,7 +469,7 @@ test("a stale pull request mapping verifies the checked out commit before it rep
     assert.equal(git(root, "branch", "--show-current"), "pr-branch");
     assert.equal(git(root, "rev-parse", "HEAD"), pullRequestHead);
     assert.notEqual(result.record.session, record.session);
-    assert.equal(await sessions.validate(result.record.session, workspaceMetadata((await service.git.paths()).commonDir, "pr-branch", await realpath(root), pr)), true);
+    assert.equal(await sessions.validate(result.record.session, workspaceMetadata((await service.git.paths()).commonDir, "pr-branch", await realpath(root), [pr])), true);
   } finally {
     await removeRepository(root);
   }
@@ -478,7 +490,7 @@ test("a trusted pull request workspace does not reset local commits", async () =
       headRef: "pr-branch",
       headOid: pullRequestHead,
     };
-    const { record } = await mapWorkspace(baseService, sessions, "pr-branch", root, pr);
+    const { record } = await mapWorkspace(baseService, sessions, "pr-branch", root, [pr]);
     await writeFile(join(root, "local.txt"), "local\n");
     git(root, "add", "local.txt");
     git(root, "commit", "-m", "local");
