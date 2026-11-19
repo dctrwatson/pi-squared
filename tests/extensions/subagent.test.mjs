@@ -77,6 +77,45 @@ test("one Pi lifecycle tool exposes ordered actions without runtime or result al
   for (const name of Object.keys(await import("../../extensions/subagents/index.ts"))) assert.doesNotMatch(name, /Cursor|CURSOR|SubagentRuntime/);
 });
 
+test("opt-in live-call allocation reaches the host for initial and retained prompts only", async (t) => {
+  const prepared = [];
+  const h = await harness(t, {
+    backendFactory: () => { throw new Error("Offline fixture stops before process launch"); },
+    liveCallAllocation: { maximum: 8, preparePrompt(input) { prepared.push(input); return input.text; } },
+  });
+  const declared = h.tool.parameters.properties.live_call_allocation;
+  assert.equal(declared.type, "integer");
+  assert.equal(declared.minimum, 0);
+  assert.equal(declared.maximum, 8);
+  for (const input of [
+    { action: "create", persona: "scout", live_call_allocation: 0 },
+    { action: "send", id: "scout", prompt: "Steer", live_call_allocation: 1 },
+    { action: "create", persona: "scout", prompt: "Look", live_call_allocation: 9 },
+    { action: "create", persona: "scout", prompt: "Look", live_call_allocation: 1.5 },
+  ]) {
+    const result = await h.call(input);
+    assert.equal(result.details.error.code, "INVALID_INPUT", JSON.stringify(result));
+  }
+  assert.deepEqual(prepared, []);
+  const initial = await h.call({ action: "create", persona: "scout", context: "Exact scope", prompt: "Inspect", live_call_allocation: 0 });
+  const id = initial.details.child_id;
+  assert.ok(id);
+  await h.call({ action: "wait", run_ids: [initial.details.run_id] });
+  const followUp = await h.call({ action: "prompt", id, context: "Exact scope", prompt: "Recheck", live_call_allocation: 2 });
+  assert.ok(followUp.details.run_id, JSON.stringify(followUp));
+  await h.call({ action: "wait", run_ids: [followUp.details.run_id] });
+  const omitted = await h.call({ action: "prompt", id, context: "Exact scope", prompt: "Use saved evidence" });
+  assert.ok(omitted.details.run_id, JSON.stringify(omitted));
+  await h.call({ action: "wait", run_ids: [omitted.details.run_id] });
+  assert.deepEqual(prepared, [
+    { childId: id, text: formatSubagentRequest("Inspect", "Exact scope"), allocation: 0 },
+    { childId: id, text: formatSubagentRequest("Recheck", "Exact scope"), allocation: 2 },
+  ]);
+  const unconfigured = await harness(t);
+  assert.equal(Object.hasOwn(unconfigured.tool.parameters.properties, "live_call_allocation"), false);
+  assert.equal((await unconfigured.call({ action: "create", persona: "scout", prompt: "Look", live_call_allocation: 1 })).details.error.code, "INVALID_INPUT");
+});
+
 test("tool descriptions show loaded persona context requirements before dispatch", async (t) => {
   const h = await harness(t);
   const persona = loadSubagentPersonas(join(h.root, "personas")).personas[0];

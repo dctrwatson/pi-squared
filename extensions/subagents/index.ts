@@ -202,7 +202,7 @@ const SubagentParameters = Type.Object({
   after: Type.Optional(Type.String({ maxLength: 256, description: "inspect: returned event cursor" })),
   tool_call_id: Type.Optional(Type.String({ maxLength: 256, description: "inspect: bounded arguments/output" })),
 });
-type SubagentToolInput = Static<typeof SubagentParameters>;
+type SubagentToolInput = Static<typeof SubagentParameters> & { live_call_allocation?: number };
 
 const ACTION_FIELDS: Record<string, readonly string[]> = {
   create: [
@@ -229,13 +229,32 @@ const ACTION_FIELDS: Record<string, readonly string[]> = {
 };
 class SubagentInputError extends Error {}
 
-function validateInput(params: SubagentToolInput): void {
+function validateInput(params: SubagentToolInput, maximumLiveCalls?: number): void {
   if (!params || typeof params !== "object" || !ACTIONS.includes(params.action)) {
     throw new SubagentInputError(`action must be ${ACTIONS.join(", ")}`);
   }
   const allowed = ACTION_FIELDS[params.action] ?? [];
+  if (params.live_call_allocation !== undefined) {
+    if (maximumLiveCalls === undefined || (params.action !== "create" && params.action !== "prompt")) {
+      throw new SubagentInputError(`live_call_allocation is not valid for ${params.action}`);
+    }
+    if (
+      !Number.isSafeInteger(params.live_call_allocation) ||
+      params.live_call_allocation < 0 ||
+      params.live_call_allocation > maximumLiveCalls
+    ) {
+      throw new SubagentInputError(`live_call_allocation must be an integer from 0 to ${maximumLiveCalls}`);
+    }
+    if (typeof params.prompt !== "string" || !params.prompt.trim()) {
+      throw new SubagentInputError("live_call_allocation requires a prompt");
+    }
+  }
   for (const [field, value] of Object.entries(params)) {
-    if (field !== "action" && !allowed.includes(field)) {
+    if (
+      field !== "action" &&
+      !(field === "live_call_allocation" && maximumLiveCalls !== undefined) &&
+      !allowed.includes(field)
+    ) {
       throw new SubagentInputError(
         field === "purpose" && params.action === "prompt"
           ? "purpose is valid only for create; prompt keeps the child's stored purpose. Use a distinct purpose when you create parallel children."
@@ -610,12 +629,21 @@ function targetCompletions(prefix: string, subagents: readonly PersistentSubagen
   return options.length ? options : null;
 }
 
-export const SUBAGENT_EXTENSION_CAPABILITIES = { validateRestoredSubagent: true, piLaunchPolicy: true } as const;
+export const SUBAGENT_EXTENSION_CAPABILITIES = {
+  validateRestoredSubagent: true,
+  piLaunchPolicy: true,
+  liveCallAllocation: true,
+} as const;
 export interface SubagentExtensionOptions {
   readonly personaDirectory?: string;
   /** Reject restored records before installation or process effects. */
   readonly validateRestoredSubagent?: (stored: Readonly<StoredSubagent>) => void;
   readonly piLaunchPolicy?: SubagentPiLaunchPolicy;
+  /** Opt in to a typed run allocation. The host binds and enforces it in the child. */
+  readonly liveCallAllocation?: {
+    readonly maximum: number;
+    readonly preparePrompt: (input: { childId: string; text: string; allocation: number }) => string;
+  };
 }
 export interface SubagentExtensionTestSeam {
   readonly backendFactory?: SubagentBackendFactory;
@@ -623,6 +651,18 @@ export interface SubagentExtensionTestSeam {
 
 export default function (host: ExtensionAPI, options: SubagentExtensionOptions & SubagentExtensionTestSeam = {}) {
   const pi = withWorkingDirectory(host);
+  const allocation = options.liveCallAllocation;
+  if (allocation && (!Number.isSafeInteger(allocation.maximum) || allocation.maximum < 0)) {
+    throw new Error("Invalid host live-call allocation maximum");
+  }
+  const parameters = Type.Object({
+    ...SubagentParameters.properties,
+    live_call_allocation: Type.Optional(
+      Type.Integer({ minimum: 0, maximum: allocation?.maximum, description: "Run read limit; create/prompt only" }),
+    ),
+  });
+  const preparePrompt = (childId: string, text: string, count?: number) =>
+    allocation && count !== undefined ? allocation.preparePrompt({ childId, text, allocation: count }) : text;
   const discovery = options.personaDirectory
     ? loadSubagentPersonas(options.personaDirectory)
     : loadSubagentPersonasFromDirectories([BUNDLED_PERSONA_DIRECTORY, path.join(getAgentDir(), "personas")]);
@@ -885,8 +925,8 @@ export default function (host: ExtensionAPI, options: SubagentExtensionOptions &
       "Default to task/fresh. Put required first-prompt background in context, not prompt; omit both for dormant create. Fork only when parent history matters.",
       "Reuse children for follow-up, integration, and validation. For DETAILS_AVAILABLE request an index or named sections, not a rerun. Stop only on request, when context is no longer useful, or to free capacity.",
     ],
-    parameters: SubagentParameters,
-    async execute(toolCallId, params, signal, onUpdate, ctx) {
+    parameters: allocation ? parameters : SubagentParameters,
+    async execute(toolCallId, params: SubagentToolInput, signal, onUpdate, ctx) {
       let finishPersistence: (() => unknown) | undefined;
       let mutation: unknown;
       let childId: string | undefined;
@@ -894,7 +934,7 @@ export default function (host: ExtensionAPI, options: SubagentExtensionOptions &
       let prefix = "";
       let forkDetails: Record<string, unknown> = {};
       try {
-        validateInput(params);
+        validateInput(params, allocation?.maximum);
         const requestContext =
           params.action === "create" || params.action === "prompt"
             ? Object.freeze({ action: params.action, context: params.context, toolCallId })
@@ -978,10 +1018,12 @@ export default function (host: ExtensionAPI, options: SubagentExtensionOptions &
                 details: { ok: true, tool: "subagent", action: "create", subagent: summary, ...persistenceDetails },
               };
             signal?.throwIfAborted();
-            const run = registry.startPrompt(ctx, summary.id, formatSubagentRequest(prompt, context), {
-              parentContextProvided: Boolean(context),
-              requestContext,
-            });
+            const run = registry.startPrompt(
+              ctx,
+              summary.id,
+              preparePrompt(summary.id, formatSubagentRequest(prompt, context), params.live_call_allocation),
+              { parentContextProvided: Boolean(context), requestContext },
+            );
             runId = run.id;
             const text = [prefix, runHeader(run)].filter(Boolean).join("\n");
             onUpdate?.({ content: [{ type: "text", text }], details: { child_id: childId, run_id: run.id } });
@@ -1133,7 +1175,11 @@ export default function (host: ExtensionAPI, options: SubagentExtensionOptions &
             const run = registry.startPrompt(
               ctx,
               childId,
-              formatSubagentRequest(requireText(params.prompt, "prompt"), params.context),
+              preparePrompt(
+                childId,
+                formatSubagentRequest(requireText(params.prompt, "prompt"), params.context),
+                params.live_call_allocation,
+              ),
               { parentContextProvided: Boolean(params.context?.trim()), requestContext },
             );
             runId = run.id;

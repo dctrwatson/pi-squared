@@ -110,6 +110,8 @@ Before a fork launch, the extension checks source availability, stable metadata,
 
 Optional `target_contract: { targets: string[] }` has at most 20 entries of 1 through 128 characters. The registry stores a frozen copy. A host can enforce a stricter contract. This field does not grant tools, skills, filesystem access, or other authority.
 
+A host can opt in to `live_call_allocation` with `SubagentExtensionOptions.liveCallAllocation`. The field accepts an integer from zero to the host maximum on `create` and `prompt` with a task. Before dispatch, `preparePrompt` receives the exact child ID, formatted prompt, and supplied allocation, including zero. The extension does not set a default, carry the field to `send`, or enforce the count in the child. The host binds the allocation to the run and enforces it.
+
 Both list kinds accept `limit` from 1 through 50 (default 20) and `offset` from 0 through 10,000 (default 0). Pages contain complete compact entries. Use the returned next offset when more entries remain. Child lists exclude stopped children. Persona lists expose descriptions, first-context requirements, and optional host display metadata, not full prompts or model policy.
 
 ## Lifetimes and limits
