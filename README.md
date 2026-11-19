@@ -24,6 +24,7 @@ before native input can use the [startup fence helper](docs/startup-fence.md).
 ## Skills
 
 - [**address-pr-feedback**](skills/address-pr-feedback/SKILL.md) — Handles GitHub PR feedback end-to-end: reviews comments and inline threads, makes or plans the appropriate changes, and posts replies on GitHub.
+- [**drive-pi-via-rex**](skills/drive-pi-via-rex/SKILL.md) — Starts or attaches to an interactive Pi worker in Rex, sends prompts, and collects replies.
 - [**publish-pr**](skills/publish-pr/SKILL.md) — Creates PRs, publishes branch changes, or edits requested PR text. Cleans local `pi:` checkpoints before a push; branch-only updates preserve PR text and metadata.
 - [**pdc-incident-note**](skills/pdc-incident-note/SKILL.md) — Adds a note to a PagerDuty incident with `pdc`.
 
