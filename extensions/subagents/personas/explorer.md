@@ -1,7 +1,7 @@
 ---
 name: explorer
 description: Find and organize evidence with citations; no diagnosis, comparisons, recommendations, or changes
-model: openai-codex/gpt-6.1-sol
+model: openai-codex/gpt-6.2-sol
 thinking: low
 context-requirements: Provide the objective, questions, scope, and constraints.
 ---

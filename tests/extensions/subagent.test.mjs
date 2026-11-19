@@ -307,16 +307,16 @@ test("persona discovery rejects runtime fields and keeps model defaults and role
   assert.deepEqual(bundled.diagnostics, []);
   assert.deepEqual(bundled.personas.map(({ name, model, thinking }) => ({ name, model, thinking })), [
     { name: "doc-auditor", model: "anthropic/claude-haiku-5-5", thinking: "xhigh" },
-    { name: "explorer", model: "openai-codex/gpt-6.1-sol", thinking: "low" },
+    { name: "explorer", model: "openai-codex/gpt-6.2-sol", thinking: "low" },
     { name: "reviewer", model: "anthropic/claude-opus-5-5", thinking: "high" },
     { name: "test-analyst", model: "anthropic/claude-opus-5-5", thinking: "high" },
-    { name: "worker", model: "openai-codex/gpt-6.1-sol", thinking: "medium" },
+    { name: "worker", model: "openai-codex/gpt-6.2-sol", thinking: "medium" },
   ]);
   for (const persona of bundled.personas) {
     assert.equal(Object.hasOwn(persona, "runtime"), false);
     assert.ok(formatPersonaForModel(persona).includes(persona.description));
   }
-  assert.deepEqual(resolveSubagentCreationSettings(), { model: "openai-codex/gpt-6.1-sol", thinking: "xhigh" });
+  assert.deepEqual(resolveSubagentCreationSettings(), { model: "openai-codex/gpt-6.2-sol", thinking: "xhigh" });
   const h = await harness(t);
   const directory = join(h.root, "invalid"); await mkdir(directory);
   for (const [index, field] of ["runtime: pi", "runtime: cursor-cloud", "cursor-mcps: [evidence]", "cursor-repos: []"].entries()) {

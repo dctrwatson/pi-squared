@@ -145,7 +145,7 @@ export function resolveSubagentCreationSettings(persona?: SubagentPersona): {
   model: string;
   thinking: SubagentThinkingLevel;
 } {
-  return { model: persona?.model ?? "openai-codex/gpt-6.1-sol", thinking: persona?.thinking ?? "xhigh" };
+  return { model: persona?.model ?? "openai-codex/gpt-6.2-sol", thinking: persona?.thinking ?? "xhigh" };
 }
 
 const ACTIONS = ["create", "list", "prompt", "wait", "send", "cancel", "status", "inspect", "stop", "report"] as const;

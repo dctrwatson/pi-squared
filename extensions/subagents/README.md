@@ -26,8 +26,8 @@ Bundled initial settings:
 
 | Persona | Model | Thinking |
 | --- | --- | --- |
-| `explorer` | `openai-codex/gpt-6.1-sol` | `low` |
-| `worker` | `openai-codex/gpt-6.1-sol` | `medium` |
+| `explorer` | `openai-codex/gpt-6.2-sol` | `low` |
+| `worker` | `openai-codex/gpt-6.2-sol` | `medium` |
 | `reviewer` | `anthropic/claude-opus-5-5` | `high` |
 | `test-analyst` | `anthropic/claude-opus-5-5` | `high` |
 | `doc-auditor` | `anthropic/claude-haiku-5-5` | `xhigh` |
@@ -263,7 +263,7 @@ Bundled personas load from `extensions/subagents/personas/`. User personas in `~
 name: product-manager
 description: Investigate product requirements
 context-requirements: Provide the desired outcome, users, scope, and constraints.
-model: openai-codex/gpt-6.1-sol
+model: openai-codex/gpt-6.2-sol
 thinking: xhigh
 extensions:
   - builtin:codemode
@@ -275,7 +275,7 @@ Clarify the requested outcomes and constraints. Do not apply changes.
 
 Frontmatter supports `name`, `description`, `context-requirements`, `model`, `thinking`, `extension`/`extensions`, and `skill`/`skills`. Resource paths are relative to the persona. Lists and comma-separated resource strings are supported. Runtime selectors and remote configuration fields are rejected. `preferred-profile` and `preferred-lifetime` are also rejected.
 
-A model is a provider-qualified Pi ID. Without persona defaults, model-tool creation uses `openai-codex/gpt-6.1-sol` and `xhigh`. A human persona-less child uses parent settings. Restored sessions keep their model/thinking history. Supported thinking values are `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, and `max`.
+A model is a provider-qualified Pi ID. Without persona defaults, model-tool creation uses `openai-codex/gpt-6.2-sol` and `xhigh`. A human persona-less child uses parent settings. Restored sessions keep their model/thinking history. Supported thinking values are `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, and `max`.
 
 Children disable ambient extension, skill, prompt-template, and theme discovery. They explicitly load `agent-tools`, `prevent-idle`, and `child-support`, plus selected persona resources. This prevents nested subagent loading. `--tools` stays unset to preserve Pi's normal configured tools. Supported built-in references are `builtin:codemode`, `builtin:tool-search`, `builtin:mcp`, and `builtin:llama.cpp`.
 
