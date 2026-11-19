@@ -4,7 +4,7 @@ import { chmod, mkdtemp, mkdir, open, readFile, realpath, rm, stat, symlink, wri
 import { tmpdir } from "node:os";
 import { delimiter, dirname, join } from "node:path";
 import { accessSync, constants } from "node:fs";
-import { spawnSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { validateToolArguments } from "@earendil-works/pi-ai";
 import { Check } from "typebox/value";
 
@@ -14,6 +14,7 @@ import {
   isComposableFindPathRecord,
   toSessionReadPath,
 } from "../../extensions/agent-tools/search.ts";
+import { createAgentReadTool } from "../../extensions/agent-tools/read.ts";
 
 
 function nativeExecutable(names) {
@@ -320,6 +321,45 @@ nativeTest("grep normalizes directory, file, and outside paths", async () => {
   });
 });
 
+nativeTest("grep searches a file named dash in every mode, not standard input", async () => {
+  await withDirectory(async (directory) => {
+    await mkdir(join(directory, "sub"));
+    const file = join(directory, "sub", "-");
+    await writeFile(file, "needle\n");
+    const tool = grepTool();
+    for (const path of ["sub/-", file]) {
+      for (const mode of ["content", "files", "count", "exists"]) {
+        const result = await execute(tool, { pattern: "needle", path, mode }, directory);
+        assertStructured(tool, result);
+        assert.equal(result.details.ok, true);
+        assert.equal(result.details.result_count, 1, `${mode}: ${path}`);
+        if (mode === "exists") assert.equal(result.details.exists, true);
+        else assert.deepEqual(result.details.read_paths, ["sub/-"]);
+      }
+    }
+  });
+});
+
+test("grep rejects explicit FIFOs and their symlinks before starting a search", async () => {
+  await withDirectory(async (directory) => {
+    await mkdir(join(directory, "artifacts"));
+    execFileSync("mkfifo", [join(directory, "artifacts", "fifo")]);
+    await symlink("artifacts/fifo", join(directory, "link"));
+    // A sentinel executable makes this test independent of rg availability.
+    const executable = await writeExecutable(directory, "unexpected-rg", "touch started\nexit 1\n");
+    const tool = grepTool({ executable });
+    for (const path of ["artifacts/fifo", "link"]) {
+      for (const mode of ["content", "files", "count", "exists"]) {
+        const result = await execute(tool, { pattern: "needle", path, mode }, directory);
+        assertStructured(tool, result);
+        assert.equal(result.details.ok, false, `${mode}: ${path}`);
+        assert.equal(result.details.error.code, "SEARCH_FAILED");
+      }
+    }
+    await assert.rejects(stat(join(directory, "started")), { code: "ENOENT" });
+  });
+});
+
 nativeTest("grep globs use the supplied directory and ignore leading dot-slash", async () => {
   await withDirectory(async (directory) => {
     const root = join(directory, "repo");
@@ -544,6 +584,41 @@ nativeTest("grep long-line truncation exposes the complete line artifact", async
   });
 });
 
+nativeTest("grep preserves matches and context with lone carriage returns", async () => {
+  await withDirectory(async (directory) => {
+    await writeFile(join(directory, "source.ts"), "before\rcontext\nneedle\rmatch\nafter\r\nneedle\r\n");
+    const tool = grepTool();
+    const result = await execute(tool, { pattern: "needle", context: 1, limit: 1 }, directory);
+    try {
+      assertStructured(tool, result);
+      assert.equal(result.details.capture, "complete");
+      assert.equal(result.details.result_count, 2);
+      assert.equal(result.details.shown_count, 1);
+      assert.deepEqual(result.structuredContent.records, [
+        { path: "source.ts", line_number: 1, text: "before\rcontext", match: false },
+        { path: "source.ts", line_number: 2, text: "needle\rmatch", match: true },
+        { path: "source.ts", line_number: 3, text: "after", match: false },
+      ]);
+      // Direct text escapes CR; the LF-delimited artifact keeps the source bytes.
+      assert.ok(result.content[0].text.startsWith("source.ts\n1- before␍context\n2: needle␍match\n3- after\n"));
+      assert.equal(
+        await readFile(result.details.artifact.path, "utf8"),
+        "source.ts-1- before\rcontext\nsource.ts:2: needle\rmatch\nsource.ts-3- after\nsource.ts:4: needle",
+      );
+    } finally { await removeArtifact(result.details); }
+
+    const atLimit = `needle\r${"x".repeat(493)}`;
+    await writeFile(join(directory, "source.ts"), `${atLimit}\n`);
+    const complete = await execute(tool, { pattern: "needle" }, directory);
+    try {
+      assert.equal(complete.details.preview, "complete");
+      assert.equal(complete.structuredContent.lines_truncated, undefined);
+      assert.equal(complete.structuredContent.records[0].text, atLimit);
+      assert.equal(complete.details.artifact, undefined);
+    } finally { await removeArtifact(complete.details); }
+  });
+});
+
 nativeTest("grep byte truncation retains every captured match", async () => {
   await withDirectory(async (directory) => {
     const lines = Array.from({ length: 200 }, (_, index) => `needle-${String(index).padStart(3, "0")}-${"x".repeat(350)}`);
@@ -583,6 +658,36 @@ test("find retains records captured before an fd failure", async () => {
       assert.match(metadata.capture_error, /walk failed/);
     } finally {
       await removeArtifact(result.details);
+    }
+  });
+});
+
+test("find does not report complete results when fd reports a walk error with exit zero", async () => {
+  await withDirectory(async (directory) => {
+    for (const useful of [true, false]) {
+      const record = useful ? "printf 'visible.ts\\0'\n" : "";
+      const executable = await writeExecutable(directory, "warn-fd", `${record}
+case " $* " in
+  *' --show-errors '*) printf '[fd error]: build/artifacts: Permission denied (os error 13)\\n' >&2 ;;
+esac
+exit 0
+`);
+      const tool = createAgentFindTool({ executable });
+      const result = await execute(tool, { pattern: "*.ts" }, directory);
+      try {
+        assertStructured(tool, result);
+        assert.equal(result.details.ok, useful);
+        if (useful) {
+          assert.equal(result.details.capture, "incomplete");
+          assert.equal(result.structuredContent.capture, "incomplete");
+          assert.equal(await readFile(result.details.artifact.path, "utf8"), "visible.ts");
+          const metadata = JSON.parse(await readFile(result.details.artifact.metadata_path, "utf8"));
+          assert.match(metadata.capture_error, /Permission denied/);
+        } else {
+          assert.equal(result.details.error.code, "SEARCH_FAILED");
+          assert.match(result.details.error.message, /Permission denied/);
+        }
+      } finally { await removeArtifact(result.details); }
     }
   });
 });
@@ -1035,6 +1140,37 @@ async function withEnvironment(values, callback) {
   }
 }
 
+nativeTest("search accepts home paths and returns unambiguous paths for read", async () => {
+  await withDirectory(async (directory) => {
+    const cwd = join(directory, "work");
+    const home = join(directory, "home");
+    const file = join(home, "source.ts");
+    await mkdir(join(cwd, "~"), { recursive: true });
+    await mkdir(home);
+    await writeFile(file, "needle home\n");
+    await writeFile(join(cwd, "~", "source.ts"), "needle local\n");
+    await withEnvironment({ HOME: home }, async () => {
+      const find = findTool((root) => [join(root, "source.ts")]);
+      const grep = grepTool();
+      const read = createAgentReadTool();
+      for (const path of ["~/source.ts", "@~/source.ts", "~//source.ts"]) {
+        const page = await execute(read, { path }, cwd);
+        assert.equal(page.details.path, await realpath(file));
+        assert.ok(page.content[0].text.startsWith("1 │ needle home\n"));
+      }
+      for (const [path, expected] of [["~", file], ["@~/", file], ["./~", "./~/source.ts"]]) {
+        for (const [tool, pattern] of [[find, "*.ts"], [grep, "needle"]]) {
+          const result = await execute(tool, { pattern, path }, cwd);
+          assert.deepEqual(result.details.read_paths, [expected]);
+          const page = await execute(read, { path: result.details.read_paths[0] }, cwd);
+          const source = path === "./~" ? join(cwd, "~", "source.ts") : file;
+          assert.equal(page.details.path, await realpath(source));
+        }
+      }
+    });
+  });
+});
+
 test("real fd and every rg mode follow the ignore-rule table", { skip: (!nativeRg || !nativeFd) && "fd and rg must be installed" }, async () => {
   await withDirectory(async (directory) => {
     const root = join(directory, "repo");
@@ -1346,7 +1482,7 @@ test("native fd keeps basename, relative, and absolute glob semantics", { skip: 
     await mkdir(join(directory, "src"));
     await writeFile(join(directory, "src", "a.ts"), "target\n");
     await writeFile(join(directory, "src", "a.txt"), "target\n");
-    for (const pattern of ["*.ts", "src/*.ts", "**/*.ts", join(directory, "src", "*.ts")]) {
+    for (const pattern of ["*.ts", "./*.ts", "src/*.ts", "./src/*.ts", "././src/*.ts", "**/*.ts", join(directory, "src", "*.ts")]) {
       const result = await execute(createAgentFindTool({ executable: nativeFd }), { pattern }, directory);
       assert.equal(result.details.ok, true, result.content[0].text);
       assert.deepEqual(result.details.read_paths, ["src/a.ts"], pattern);

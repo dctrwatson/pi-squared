@@ -16,6 +16,7 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
 import { type Static, Type } from "typebox";
+import { resolveWorkingPath } from "../shared/working-directory.ts";
 import { omitNullOptionalFields, prepareInputArguments } from "./optional-input.ts";
 import {
   createProcessArtifact,
@@ -53,7 +54,7 @@ const findParameters = Type.Object(
 const grepParameters = Type.Object(
   {
     pattern: Type.String({ description: "Regex by default; set literal=true for exact text" }),
-    path: Type.Optional(Type.String({ description: "Search file or directory (default: current directory)" })),
+    path: Type.Optional(Type.String({ description: "Regular file or directory (default: current directory)" })),
     glob: Type.Optional(Type.String({ description: "File glob, for example '*.ts' or '**/*.spec.ts'" })),
     ignore_case: Type.Optional(Type.Boolean({ description: "Case-insensitive search (default false)" })),
     literal: Type.Optional(Type.Boolean({ description: "Exact text instead of regex (default false)" })),
@@ -123,6 +124,15 @@ export type SearchErrorCode =
   | "SEARCH_FAILED"
   | "ARTIFACT_FAILED"
   | "INTERNAL_ERROR";
+
+class SearchToolError extends Error {
+  readonly code: SearchErrorCode;
+
+  constructor(code: SearchErrorCode, message: string) {
+    super(message);
+    this.code = code;
+  }
+}
 
 interface SearchSuccessDetails<ToolName extends SearchToolName> extends ToolSuccessDetails<ToolName> {
   result_count: number;
@@ -475,15 +485,17 @@ function searchFailure<ToolName extends SearchToolName>(
   const code: SearchErrorCode =
     signal?.aborted || message === "Operation aborted"
       ? "CANCELLED"
-      : /^(Input must|Unknown input field|Invalid regular expression|pattern must|path must|glob must|ignore_case must|literal must|context must|limit must|mode must|include_ignored must)/.test(
-            message,
-          )
-        ? "INVALID_INPUT"
-        : /Cannot find/.test(message)
-          ? "EXECUTABLE_NOT_FOUND"
-          : /artifact/i.test(message)
-            ? "ARTIFACT_FAILED"
-            : "SEARCH_FAILED";
+      : error instanceof SearchToolError
+        ? error.code
+        : /^(Input must|Unknown input field|Invalid regular expression|pattern must|path must|glob must|ignore_case must|literal must|context must|limit must|mode must|include_ignored must)/.test(
+              message,
+            )
+          ? "INVALID_INPUT"
+          : /Cannot find/.test(message)
+            ? "EXECUTABLE_NOT_FOUND"
+            : /artifact/i.test(message)
+              ? "ARTIFACT_FAILED"
+              : "SEARCH_FAILED";
   const bounded = boundedErrorMessage(message);
   return {
     content: [{ type: "text", text: `[${tool} error: ${code}; ${singleLineErrorMessage(bounded)}]` }],
@@ -497,9 +509,8 @@ function normalizeSearchRoot(value: unknown, cwd: string): string {
   if (typeof value !== "string" || value.length === 0 || value.includes("\0")) {
     throw new Error("path must be a nonempty string without NUL");
   }
-  const normalized = value.startsWith("@") ? value.slice(1) : value;
-  if (normalized.length === 0) throw new Error("path must not be @ only");
-  return path.resolve(cwd, normalized);
+  if (value === "@") throw new Error("path must not be @ only");
+  return resolveWorkingPath(cwd, value);
 }
 
 function normalizeLimit(value: unknown, fallback: number): number {
@@ -523,7 +534,9 @@ export function toSessionReadPath(resultPath: string, searchRoot: string, cwd: s
   const insideSession = relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative);
   let selected = insideSession ? relative || "." : absolute;
   selected = slashPath(selected);
-  if (insideSession && selected.startsWith("@")) selected = `./${selected}`;
+  if (insideSession && (selected.startsWith("@") || selected === "~" || selected.startsWith("~/"))) {
+    selected = `./${selected}`;
+  }
   return trailingSeparator && !selected.endsWith("/") ? `${selected}/` : selected;
 }
 
@@ -551,7 +564,7 @@ function createSearchCapture(): SearchCapture {
 }
 
 function appendSearchRecord(capture: SearchCapture, record: SearchRecord): boolean {
-  if (!isComposableFindPathRecord(record.readPath) || record.text.includes("\n") || record.text.includes("\r")) {
+  if (!isComposableFindPathRecord(record.readPath) || record.text.includes("\n")) {
     capture.complete = false;
     capture.unsupportedRecords += 1;
     return true;
@@ -703,7 +716,8 @@ function buildPreview(
     if (record.sourceText === undefined || record.lineNumber === undefined || record.separator === undefined) {
       return { text: record.text, record };
     }
-    const truncated = truncateLine(record.sourceText);
+    // Replace CR with one visible character so both previews use the same line limit.
+    const truncated = truncateLine(record.sourceText.replaceAll("\r", "␍"));
     if (truncated.wasTruncated) lineTruncated = true;
     const line = `${record.lineNumber}${record.separator} ${truncated.text}`;
     const heading =
@@ -984,12 +998,18 @@ async function runSearchCapture(
       if (spawnError) return rejectRun(spawnError);
       protocol?.finish();
       const validCode = code === 0 || (nativeTool === "ripgrep" && code === 1);
-      if (!stoppedForLimit && (childSignal !== null || !validCode)) {
+      const diagnosticText = stderr.toString("utf8").trim();
+      // fd can report a walk error and still exit with code 0.
+      const fdWalkError = nativeTool === "fd" && diagnosticText !== "";
+      if (!stoppedForLimit && (childSignal !== null || !validCode || fdWalkError)) {
         const message =
-          stderr.toString("utf8").trim() ||
+          diagnosticText ||
           (childSignal ? `${nativeTool} terminated by ${childSignal}` : `${nativeTool} exited with code ${code}`);
-        const diagnostic = nativeTool === "ripgrep" ? (regexParseError(message) ?? message) : message;
-        if (!protocol || capture.records.length === 0) return rejectRun(new Error(diagnostic));
+        const regexError = nativeTool === "ripgrep" ? regexParseError(message) : undefined;
+        const diagnostic = regexError ?? message;
+        if (!protocol || capture.records.length === 0) {
+          return rejectRun(new SearchToolError(regexError ? "INVALID_INPUT" : "SEARCH_FAILED", diagnostic));
+        }
         capture.complete = false;
         capture.captureError = diagnostic;
       }
@@ -1012,15 +1032,16 @@ async function captureFindWithFd(
 ): Promise<void> {
   const info = await stat(searchRoot).catch(() => undefined);
   if (!info?.isDirectory()) throw new Error(`Path not found: ${searchRoot}`);
-  const args = ["--glob", "--color=never", "--hidden", "--print0", "--exclude", ".git"];
+  const args = ["--glob", "--color=never", "--hidden", "--print0", "--show-errors", "--exclude", ".git"];
   if (includeIgnored) args.push("--no-ignore");
   else args.push("--exclude", "node_modules");
   if (!(await isInsideGitRepository(searchRoot))) args.push("--no-require-git");
-  let effectivePattern = pattern;
-  if (pattern.includes("/")) {
+  const normalized = pattern.replace(/^(?:\.\/)+/, "") || pattern;
+  let effectivePattern = normalized;
+  if (normalized.includes("/")) {
     args.push("--full-path");
-    if (!pattern.startsWith("/") && !pattern.startsWith("**/") && pattern !== "**") {
-      effectivePattern = `**/${pattern}`;
+    if (!normalized.startsWith("/") && !normalized.startsWith("**/")) {
+      effectivePattern = `**/${normalized}`;
     }
   }
   args.push("--", effectivePattern, searchRoot);
@@ -1252,18 +1273,16 @@ async function captureGrepExists(
 async function captureGrep(
   input: AgentGrepInput,
   searchRoot: string,
+  directory: boolean,
   cwd: string,
   executable: string,
   capture: SearchCapture,
   signal: AbortSignal | undefined,
 ): Promise<boolean | undefined> {
-  const info = await stat(searchRoot).catch(() => {
-    throw new Error(`Path not found: ${searchRoot}`);
-  });
-  const directory = info.isDirectory();
   const executionCwd = directory ? searchRoot : path.dirname(searchRoot);
   const target = directory ? "." : path.basename(searchRoot);
-  const args = buildGrepArgs(input, directory, target);
+  // rg interprets a bare dash as stdin, even after --.
+  const args = buildGrepArgs(input, directory, target === "-" ? "./-" : target);
   if (input.mode === "exists") return captureGrepExists(executable, args, executionCwd, signal);
   const protocol =
     input.mode === "files"
@@ -1453,6 +1472,13 @@ export function createAgentGrepTool(
         const mode = input.mode ?? "content";
         const searchRoot = normalizeSearchRoot(input.path, ctx.cwd);
         if (signal?.aborted) throw new Error("Operation aborted");
+        const info = await stat(searchRoot).catch(() => {
+          throw new Error(`Path not found: ${searchRoot}`);
+        });
+        const directory = info.isDirectory();
+        if (!(directory || info.isFile())) {
+          throw new SearchToolError("SEARCH_FAILED", `Search target is not a regular file or directory: ${searchRoot}`);
+        }
         if (mode !== "exists") artifact = await createSearchArtifact(options?.onArtifactCreated);
         const capture = createSearchCapture();
         const { ignore_case, mode: _mode, include_ignored: _includeIgnored, ...baseInput } = input;
@@ -1473,7 +1499,7 @@ export function createAgentGrepTool(
                 signal,
               )
             : await resolveSearchExecutable(options?.executable, ["rg"], ctx.cwd);
-        const exists = await captureGrep(input, searchRoot, ctx.cwd, executable, capture, signal);
+        const exists = await captureGrep(input, searchRoot, directory, ctx.cwd, executable, capture, signal);
         if (mode === "exists") {
           const witness = exists === true;
           const termination = witness ? "match" : "eof";

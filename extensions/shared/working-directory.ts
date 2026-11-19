@@ -1,5 +1,5 @@
 import { homedir } from "node:os";
-import { resolve } from "node:path";
+import { join, resolve } from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 
 export const WORKING_DIRECTORY_ENTRY = "session-working-directory";
@@ -19,7 +19,7 @@ export function getWorkingDirectory(ctx: Pick<ExtensionContext, "cwd" | "session
 export function resolveWorkingPath(base: string, value: string): string {
   const path = value.startsWith("@") ? value.slice(1) : value;
   if (path === "~") return homedir();
-  return resolve(base, path.startsWith("~/") ? resolve(homedir(), path.slice(2)) : path);
+  return resolve(base, path.startsWith("~/") ? join(homedir(), path.slice(2)) : path);
 }
 
 function withWorkingContext<T extends ExtensionContext>(ctx: T): T {

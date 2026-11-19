@@ -20,7 +20,7 @@ createAgentToolsExtension(["read", "find", "grep", "web_search", "ask_user"])(pi
 
 Availability checks run only for selected optional tools. The Bash owner, job registry, and their lifecycle hooks are created only when `bash` or `bash_job` is selected.
 
-`edit` is unchanged. The extension corrects the built-in `write` success message to report UTF-8 byte count. The custom `read` and `bash` tools use Pi's preferred strict JSON-schema sampling when the provider supports it. It does not add a patch tool.
+Pi supplies `edit`, `write`, and `ls`. The extension adjusts a `write` confirmation only if it uses the older byte-count format. Pi 1.5 does not report a byte count. The custom `read` and `bash` tools use Pi's preferred strict JSON-schema sampling when the provider supports it. The extension does not add a patch tool.
 
 `web_search` sends only its query to a separate Codex request with native web search required. It does not send project files or the current conversation. Success requires a completed native search and a successful final answer. Native citations are counted separately; zero citations are allowed with a warning. An answer or URL alone is not retrieval proof. Billed usage remains in the result if a later check fails.
 
@@ -71,10 +71,13 @@ For literal/regex hostnames, positive controls, and narrow source paths, use the
 
 - `read` supports inclusive 1-based line ranges and zero-based, half-open byte ranges. Defaults are 200 numbered lines and 16384 source bytes. Use `show_line_numbers=false` for raw line text. A too-long line returns `byte_offset`; retry in byte mode from that offset.
 - Reads use bounded scans and positioned byte pages, not whole-file loads. There is no 64-MiB file-size ceiling. `start_byte` accepts safe integers through 9007199254740991. `has_more` reports continuation; `total_lines` is null until the scan reaches logical EOF. A changed file snapshot returns `FILE_CHANGED`. Only regular files are supported.
+- `read`, `find`, and `grep` accept `~` and `~/` for the home directory. Use `./~` or `./~/…` for a literal `~` path in the session directory.
 - `find` and non-existence grep modes return paths that `read` can use directly. They capture before they format previews, so explicit result limits do not limit normal artifact capture. Defaults are 100 find paths, 50 grep content matches, and 100 files/count records. Complete files-mode output contains paths only.
+- Native `find` ignores leading `./` in glob patterns. If fd reports a traversal error, `find` marks retained records as incomplete. If no records remain, it returns a search error rather than an empty result.
 - Outside a Git repository, native find requires fd with `--no-require-git` support. Tested versions are fd 10.5.0 and rg 13.0.0/15.2.0. fd 8.6.0 lacks this flag.
 - Search includes hidden files and uses native ignore rules by default. `include_ignored=true` permits ignored files and `node_modules` descendants; descendant `.git` directories remain excluded. Explicit files or search roots in these directories remain searchable. A positive `grep.glob` can override native ignore files, but not the automatic directory exclusions.
-- File names with line breaks, CR, non-UTF-8 data, or leading or trailing whitespace cannot use the search line protocol. The tools omit them and set `capture=incomplete`. An incomplete artifact is a subset, not necessarily a prefix. Use `bash` for these names.
+- `grep` accepts regular files and directories, including symlinks to them. It rejects explicit targets such as named pipes. A `-` file path names the file, not standard input.
+- File names with line breaks, CR, non-UTF-8 data, or leading or trailing whitespace cannot use the search line protocol. The tools omit them and set `capture=incomplete`. An incomplete artifact is a subset, not necessarily a prefix. Use `bash` for these names. For grep content, the text preview shows a lone carriage return as `␍`. The structured records and LF-delimited artifact keep the original character.
 
 ### Processes
 

@@ -1,8 +1,8 @@
 import { constants } from "node:fs";
 import { open, realpath, stat } from "node:fs/promises";
-import { resolve } from "node:path";
 import type { ExtensionAPI, ExtensionContext, ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { type Static, Type } from "typebox";
+import { resolveWorkingPath } from "../shared/working-directory.ts";
 import { omitNullOptionalFields, prepareInputArguments } from "./optional-input.ts";
 import type { ToolFailureDetails, ToolSuccessDetails } from "./tool-result.ts";
 
@@ -271,8 +271,8 @@ function normalizeInput(rawInput: unknown): NormalizedReadInput {
     throw new ReadToolError("INVALID_INPUT", "path must be a nonempty string without NUL");
   }
 
-  const path = rawInput.path.startsWith("@") ? rawInput.path.slice(1) : rawInput.path;
-  if (path.length === 0) {
+  const path = rawInput.path;
+  if (path === "@") {
     throw new ReadToolError("INVALID_INPUT", "path must not be only @");
   }
 
@@ -377,13 +377,11 @@ function checkCancelled(signal: AbortSignal | undefined): void {
 }
 
 async function openPagedFile(
-  input: NormalizedReadInput,
-  cwd: string,
+  requestedPath: string,
   signal: AbortSignal | undefined,
   openFile: NonNullable<AgentReadToolOptions["openFile"]>,
 ): Promise<PagedFile> {
   checkCancelled(signal);
-  const requestedPath = resolve(cwd, input.path);
   let canonicalPath: string;
   try {
     canonicalPath = await realpath(requestedPath);
@@ -811,9 +809,9 @@ async function executeRead(
     return fail("INVALID_INPUT", error instanceof Error ? error.message : String(error));
   }
 
-  let errorPath = resolve(ctx.cwd, input.path);
+  let errorPath = resolveWorkingPath(ctx.cwd, input.path);
   try {
-    const file = await openPagedFile(input, ctx.cwd, signal, options.openFile ?? open);
+    const file = await openPagedFile(errorPath, signal, options.openFile ?? open);
     errorPath = file.path;
     let result: ReadLinesResult | ReadBytesResult;
     try {
