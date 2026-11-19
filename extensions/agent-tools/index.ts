@@ -6,6 +6,7 @@ import { createAgentBashTool } from "./bash.ts";
 import { createAgentBashJobTool } from "./bash-job.ts";
 import { BashJobRegistry } from "./bash-jobs.ts";
 import { BashProcessOwner } from "./bash-process.ts";
+import { createAgentEditTool, createAgentWriteTool } from "./file-tools.ts";
 import { createAgentGhTool } from "./gh.ts";
 import { createAgentGitTool, gitExitIsExpected } from "./git.ts";
 import { registerAgentReadTool } from "./read.ts";
@@ -16,6 +17,8 @@ import { createAgentWebSearchTool } from "./web-search.ts";
 
 export const AGENT_TOOL_NAMES = [
   "read",
+  "write",
+  "edit",
   "find",
   "grep",
   "bash",
@@ -64,6 +67,8 @@ export function createAgentToolsExtension(selectedTools: readonly AgentToolName[
       );
 
     if (has("read")) registerAgentReadTool(pi);
+    if (has("write")) pi.registerTool(createAgentWriteTool());
+    if (has("edit")) pi.registerTool(createAgentEditTool());
     if (has("find")) pi.registerTool(createAgentFindTool());
     if (has("grep")) pi.registerTool(createAgentGrepTool());
     if (has("bash"))

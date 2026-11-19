@@ -107,6 +107,7 @@ function cases({ rg, onArtifactCreated }) {
         ["start_line", 1, "10"],
         ["max_lines", 1, "10"],
         ["show_line_numbers", true, 1],
+        ["structured", true, "true"],
         ["max_bytes", 10, "10"],
         ["start_byte", 0, "10", { path: "source", mode: "bytes" }],
         ["encoding", "base64", "invalid", { path: "source", mode: "bytes" }],

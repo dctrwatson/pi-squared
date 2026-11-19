@@ -6,6 +6,7 @@ import { execFileSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { validateToolArguments } from "@earendil-works/pi-ai";
+import { Check } from "typebox/value";
 import { createAgentReadTool, decodeBytePage, readBytePage } from "../../extensions/agent-tools/read.ts";
 
 const text = (result) => result.content[0].text;
@@ -130,6 +131,187 @@ test("read counts logical LF lines only after logical EOF", async () => {
     }
     const crlf = (await runFake(cwd, Buffer.from(" \t\r\nx\r\n"), { show_line_numbers: false })).result;
     assert.equal(text(crlf), " \t\r\nx\r\n\n[lines 1-2; next_start_line=null; eof=true]");
+  });
+});
+
+test("structured line pages reconstruct the source and keep the existing display and details", async () => {
+  await withDirectory(async (cwd) => {
+    const lines = ["\uFEFFé\r\n", "\r\n", "😀\t\n", "last"];
+    const source = lines.join("");
+    const file = join(cwd, "source");
+    await writeFile(file, source);
+    await symlink("source", join(cwd, "alias"));
+    const path = await realpath(file);
+    const tool = createAgentReadTool();
+    for (const display of [{}, { show_line_numbers: false }]) {
+      const pages = [];
+      let start_line = 1;
+      while (start_line !== null) {
+        assert.ok(start_line <= lines.length);
+        const input = { path: "alias", start_line, max_lines: 1, ...display };
+        const legacy = await execute(tool, input, cwd);
+        const result = await execute(tool, { ...input, structured: true }, cwd);
+        const page = result.structuredContent;
+        assert.deepEqual(result.content, legacy.content);
+        assert.deepEqual(result.details, legacy.details);
+        assert.equal(legacy.structuredContent, text(legacy));
+        assert.ok(Check(tool.outputSchema, page));
+        assert.deepEqual(page, {
+          ok: true,
+          path,
+          start_line,
+          line_count: 1,
+          text: lines[start_line - 1],
+          next_line: start_line < lines.length ? start_line + 1 : null,
+        });
+        pages.push(page.text);
+        start_line = page.next_line;
+      }
+      assert.deepEqual(Buffer.from(pages.join("")), await readFile(file));
+    }
+  });
+});
+
+test("structured empty line pages keep the requested start and existing empty display", async () => {
+  await withDirectory(async (cwd) => {
+    const tool = createAgentReadTool();
+    const file = join(cwd, "source");
+    const path = await realpath(file);
+    for (const [source, start_line] of [["", 1], ["a\n", 10]]) {
+      await writeFile(file, source);
+      const input = { path: "source", start_line };
+      const legacy = await execute(tool, input, cwd);
+      const result = await execute(tool, { ...input, structured: true }, cwd);
+      assert.deepEqual(result.content, legacy.content);
+      assert.deepEqual(result.details, legacy.details);
+      assert.equal(result.details.start_line, null);
+      assert.deepEqual(result.structuredContent, { ok: true, path, start_line, line_count: 0, text: "", next_line: null });
+    }
+  });
+});
+
+test("read treats null and undefined structured flags as absent and rejects invalid flags", async () => {
+  await withDirectory(async (cwd) => {
+    const tool = createAgentReadTool();
+    for (const mode of ["lines", "bytes"]) {
+      const input = { path: "source", mode };
+      const legacy = await execute(tool, input, cwd);
+      for (const structured of [undefined, null, false]) {
+        const args = { ...input, structured };
+        const prepared = tool.prepareArguments(args);
+        const expected = structured === false ? args : input;
+        assert.deepEqual(prepared, expected);
+        assert.deepEqual(args, { ...input, structured });
+        assert.deepEqual(await execute(tool, args, cwd), legacy);
+      }
+    }
+    const call = { id: "read", name: "read" };
+    const enabled = { path: "source", structured: true };
+    assert.deepEqual(validateToolArguments(tool, { ...call, arguments: tool.prepareArguments(enabled) }), enabled);
+    for (const input of [
+      { ...enabled, mode: "bytes" },
+      { ...enabled, structured: "true" },
+      { ...enabled, structured: 1 },
+    ]) {
+      assert.throws(() => tool.prepareArguments(input));
+      const result = await execute(tool, input, cwd);
+      assert.equal(result.details.error.code, "INVALID_INPUT");
+      assert.equal(result.structuredContent, text(result));
+    }
+  });
+});
+
+test("read bounds structured JSON by shortening its page at complete lines", async () => {
+  await withDirectory(async (cwd) => {
+    const line = `${"\u0000\"\\é".repeat(1_000)}\r\n`;
+    const source = line.repeat(8);
+    await writeFile(join(cwd, "source"), source);
+    const input = { path: "source", max_bytes: 40_960 };
+    const tool = createAgentReadTool();
+    const cap = 48 * 1024;
+    const legacy = await execute(tool, input, cwd);
+    assert.equal(legacy.details.end_line, 8);
+    assert.ok(Buffer.byteLength(text(legacy)) <= cap);
+
+    const pages = [];
+    let start_line = 1;
+    while (start_line !== null) {
+      assert.ok(start_line <= 8);
+      const result = await execute(tool, { ...input, structured: true, start_line }, cwd);
+      assert.equal(result.details.ok, true);
+      const page = result.structuredContent;
+      assert.ok(page.line_count > 0);
+      assert.equal(page.start_line, start_line);
+      assert.equal(page.text, line.repeat(page.line_count));
+      assert.equal(page.next_line, result.details.next_start_line);
+      assert.equal(result.details.source_bytes, Buffer.byteLength(page.text));
+      assert.ok(Buffer.byteLength(text(result)) <= cap);
+      assert.ok(Buffer.byteLength(JSON.stringify(page)) <= cap);
+      if (page.next_line !== null) {
+        assert.equal(result.details.limited_by, "structured_bytes");
+        assert.equal(page.next_line, start_line + page.line_count);
+        const withNext = {
+          ...page,
+          text: page.text + line,
+          line_count: page.line_count + 1,
+          next_line: page.next_line < 8 ? page.next_line + 1 : null,
+        };
+        assert.ok(Buffer.byteLength(JSON.stringify(withNext)) > cap);
+      }
+      pages.push(page.text);
+      start_line = page.next_line;
+    }
+    assert.ok(pages.length > 1);
+    assert.equal(pages.join(""), source);
+  });
+});
+
+test("read accepts an exact structured JSON fit and reports the raw offset if one byte over", async () => {
+  await withDirectory(async (cwd) => {
+    const name = "é \"escaped\"";
+    const file = join(cwd, name);
+    const prefix = "é\r\n";
+    await writeFile(file, prefix);
+    const path = await realpath(file);
+    const cap = 48 * 1024;
+    const page = { ok: true, path, start_line: 2, line_count: 1, text: "\u0000".repeat(8_000), next_line: null };
+    page.text += "x".repeat(cap - Buffer.byteLength(JSON.stringify(page)));
+    await writeFile(file, prefix + page.text);
+    const input = { path: name, start_line: 2 };
+    const tool = createAgentReadTool();
+    const exact = await execute(tool, { ...input, structured: true }, cwd);
+    assert.deepEqual(exact.structuredContent, page);
+    assert.equal(Buffer.byteLength(JSON.stringify(exact.structuredContent)), cap);
+
+    await writeFile(file, prefix + page.text + "x");
+    assert.equal((await execute(tool, input, cwd)).details.end_line, 2);
+    const result = await execute(tool, { ...input, structured: true }, cwd);
+    assert.equal(result.details.error.code, "LINE_TOO_LONG");
+    assert.equal(result.details.error.line, 2);
+    assert.equal(result.details.error.byte_offset, Buffer.byteLength(prefix));
+    assert.equal(result.isError, true);
+    assert.deepEqual(result.structuredContent, { ok: false, ...result.details.error });
+    assert.ok(Check(tool.outputSchema, result.structuredContent));
+    assert.match(text(result), /; line=2; byte_offset=4\]$/);
+  });
+});
+
+test("structured read failures keep legacy details and model-facing output", async () => {
+  await withDirectory(async (cwd) => {
+    const tool = createAgentReadTool();
+    await writeFile(join(cwd, "source"), Buffer.from([0xff]));
+    for (const [path, code] of [["missing", "NOT_FOUND"], ["source", "INVALID_ENCODING"]]) {
+      const legacy = await execute(tool, { path }, cwd);
+      const result = await execute(tool, { path, structured: true }, cwd);
+      assert.equal(legacy.structuredContent, text(legacy));
+      assert.notEqual(legacy.isError, true);
+      assert.equal(result.isError, true);
+      assert.deepEqual(result.details, legacy.details);
+      assert.deepEqual(result.content, legacy.content);
+      assert.equal(result.structuredContent.code, code);
+      assert.deepEqual(result.structuredContent, { ok: false, ...legacy.details.error });
+      assert.ok(Check(tool.outputSchema, result.structuredContent));
+    }
   });
 });
 
@@ -274,6 +456,12 @@ test("read validates only formatted-cap selected lines", async () => {
     assert.equal(result.details.has_more, true);
     assert.equal(result.details.formatted_bytes, Buffer.byteLength(text(result)));
     assert.ok(result.details.formatted_bytes <= 49_152);
+    const structured = (await runFake(cwd, source, { max_lines: 2_000, max_bytes: 40_960, structured: true })).result;
+    assert.deepEqual(structured.details, result.details);
+    assert.deepEqual(structured.content, result.content);
+    assert.equal(structured.structuredContent.line_count, result.details.end_line);
+    assert.equal(structured.structuredContent.next_line, result.details.next_start_line);
+    assert.ok(Buffer.byteLength(JSON.stringify(structured.structuredContent)) <= 49_152);
     const emitted = (await runFake(cwd, source, { start_line: 2_000 })).result;
     assert.equal(emitted.details.error.code, "INVALID_ENCODING");
   });

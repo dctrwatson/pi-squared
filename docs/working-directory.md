@@ -13,11 +13,13 @@ current session. Worktree creation does not change this selection.
   quotes for normal paths. Paths with control characters use JSON escaping.
 
 The selection applies to `read`, `write`, `edit`, `find`, `grep`, `ls`, `bash`,
-`git`, `gh`, `launch_pi`, and `create_workspace`. Explicit absolute paths and
-`cwd` arguments remain valid overrides. Relative paths and `cwd` arguments use
-the selection. The agent-tools extension also uses the selection to generate
-search result paths. New subagents use the selection. Retained subagents keep
-their own directories.
+`git`, `gh`, `launch_pi`, and `create_workspace`. Relative paths and `cwd`
+arguments use the selection. Existing tool forms still accept absolute path
+and `cwd` overrides. The [workspace batch forms](file-tools.md) of `write` and
+`edit` accept only relative paths and use the selected directory as their root.
+The agent-tools extension also uses the selection to generate search result
+paths. New subagents use the selection. Retained subagents keep their own
+directories.
 
 Both `!` and `!!` use the selection. In TUI mode, `!!` retains direct terminal
 access. This works with either extension load order for `interactive-shell.ts`

@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import {
@@ -500,13 +500,22 @@ test("codemode needs an explicit built-in resource and normal tool activation", 
   assert.ok(active.session.getActiveToolNames().includes("codemode"));
 });
 
-test("native read byte pages keep content and continuation separate without changing line reads", async (t) => {
+test("native read keeps byte and opt-in line pages structured and default line pages textual", async (t) => {
   const f = await fixture(t);
   const result = await f.run(`
     const bytes = await tools.read({ path: "bin/rg", mode: "bytes", max_bytes: 20,
       start_line: 1, max_lines: 200, show_line_numbers: false });
     const lines = await tools.read({ path: "bin/rg", max_lines: 1 });
-    return { bytes, line_type: typeof lines };
+    const structured = await tools.read({ path: "bin/rg", max_lines: 1, structured: true });
+    const missing = await tools.read({ path: "absent", structured: true });
+    const legacyMissing = await tools.read({ path: "absent" });
+    const invalid = await Promise.allSettled([
+      tools.read({ path: "bin/rg", mode: "bytes", structured: true }),
+      tools.read({ path: "bin/rg", structured: "true" }),
+    ]);
+    return { bytes, line_type: typeof lines, structured,
+      missing: { ok: missing.ok, code: missing.code }, legacy_error_type: typeof legacyMissing,
+      invalid: invalid.map(({ status }) => status) };
   `);
   const value = parseCodemodeOutput(result);
   assert.equal(value.bytes.content, "#!/usr/bin/env bash\n");
@@ -515,6 +524,17 @@ test("native read byte pages keep content and continuation separate without chan
   assert.equal(value.bytes.page.next_start_byte, 20);
   assert.equal(value.bytes.page.has_more, true);
   assert.equal(value.line_type, "string");
+  assert.deepEqual(value.structured, {
+    ok: true,
+    path: await realpath(join(f.root, "bin", "rg")),
+    start_line: 1,
+    line_count: 1,
+    text: value.bytes.content,
+    next_line: 2,
+  });
+  assert.deepEqual(value.missing, { ok: false, code: "NOT_FOUND" });
+  assert.equal(value.legacy_error_type, "string");
+  assert.deepEqual(value.invalid, ["rejected", "rejected"]);
 });
 
 test("provider-visible direct byte reads include separate continuation and EOF metadata", async (t) => {

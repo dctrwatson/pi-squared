@@ -6,7 +6,7 @@ Image support is out of scope.
 
 ## Activation
 
-The extension registers `read`, `find`, `grep`, `bash`, `bash_job`, `git`, `gh`, `web_search`, and `ask_user` when it loads. Registration requests the normal active defaults; explicit user or CLI selection takes precedence. Session, model, and job changes preserve the user's active tool selection; the extension does not add disabled names.
+The extension registers `read`, `write`, `edit`, `find`, `grep`, `bash`, `bash_job`, `git`, `gh`, `web_search`, and `ask_user` when it loads. Registration requests the normal active defaults; explicit user or CLI selection takes precedence. Session, model, and job changes preserve the user's active tool selection; the extension does not add disabled names.
 
 Unavailable optional tools have no model declaration or tool-specific prompt metadata. `gh` requires a local executable regular file; its declaration check is cached by PATH and session cwd. `web_search` requires an available compatible Codex model. `ask_user` is available only in TUI mode and is `model-only`, so nested calls cannot open its UI. `bash_job` is available while any job handle is retained, including terminal handles. These checks do not run authentication or network probes.
 
@@ -20,7 +20,7 @@ createAgentToolsExtension(["read", "find", "grep", "web_search", "ask_user"])(pi
 
 Availability checks run only for selected optional tools. The Bash owner, job registry, and their lifecycle hooks are created only when `bash` or `bash_job` is selected.
 
-The extension does not change Pi's `edit`, `write`, or `ls` tools. The custom `read` and `bash` tools use Pi's preferred strict JSON-schema sampling when the provider supports it. The extension does not add a patch tool.
+The extension delegates existing `write` and `edit` calls to Pi. It adds workspace batch forms for [writing and editing files](../../docs/file-tools.md), including exact match coordinates for repeated text. It does not change `ls` or add a patch tool. The custom `read` and `bash` tools use Pi's preferred strict JSON-schema sampling when the provider supports it.
 
 `web_search` sends only its query to a separate Codex request with native web search required. It does not send project files or the current conversation. Success requires a completed native search and a successful final answer. Native citations are counted separately; zero citations are allowed with a warning. An answer or URL alone is not retrieval proof. Billed usage remains in the result if a later check fails.
 
@@ -30,11 +30,11 @@ If the selected Codex model supports native tools, `web_search` uses it. Otherwi
 
 ## Result contract
 
-All tool inputs use `snake_case`. The process tools use `timeout_seconds` for their optional time limit. For every tool, `null` or `undefined` in an optional field has the same effect as omission. This includes option descriptions in `ask_user`. Required values, unknown fields, and invalid supplied types fail before Pi can convert them. Caller objects and source strings are unchanged.
+Extension inputs use `snake_case`. The existing single-file `edit` form keeps `oldText` and `newText` and uses Pi's argument validation. The process tools use `timeout_seconds` for their optional time limit. For extension inputs, `null` or `undefined` in an optional field has the same effect as omission. This includes option descriptions in `ask_user`. The extension checks required fields, unknown fields, and invalid types before Pi can convert them. It does not change caller objects or source strings.
 
 Search `limit` must be an integer from 1 through 2147483647. Grep `context` must be an integer from 0 through 200. Fractional values fail; they are not rounded down. Seconds can be finite fractions within the process tool's range.
 
-Each tool result has `details.ok` and `details.tool`. A recoverable failure has `details.ok=false` and `details.error.code` plus `details.error.message`. A process can have `ok=true` with a nonzero exit code, signal, or timeout. Check its process status before you use its output. A started-process wrapper failure also retains a nested `details.process` snapshot. Pre-spawn failures have no process snapshot. `stop_reason` records the first stop request; `cleanup` reports whether process-group cleanup is verified.
+Results from this extension have `details.ok` and `details.tool`. Existing single-file `write` and `edit` calls keep Pi's original details. A recoverable extension failure has `details.ok=false` and `details.error.code` plus `details.error.message`. A process can have `ok=true` with a nonzero exit code, signal, or timeout. Check its process status before you use its output. A started-process wrapper failure also retains a nested `details.process` snapshot. Pre-spawn failures have no process snapshot. `stop_reason` records the first stop request; `cleanup` reports whether process-group cleanup is verified.
 
 Search results report `result_count`, `shown_count`, `preview`, `capture`, and `read_paths`. `grep.mode` supports `content` (default), `files`, `count`, and `exists`. Counts mean matching lines, not occurrences. Incomplete count capture has `total_matching_lines=null`. `exists` uses a native boolean witness, has no artifact, and rejects a supplied `limit`. Positive `context` is valid only in content mode.
 
@@ -69,7 +69,7 @@ return {
 For literal/regex hostnames, positive controls, and narrow source paths, use the
 [focused source-search examples](../../skills/codemode/references/source-search.md).
 
-- `read` supports inclusive 1-based line ranges and zero-based, half-open byte ranges. Defaults are 200 numbered lines and 16384 source bytes. Use `show_line_numbers=false` for raw line text. A too-long line returns `byte_offset`; retry in byte mode from that offset.
+- `read` supports inclusive 1-based line ranges and zero-based, half-open byte ranges. Defaults are 200 numbered lines and 16384 source bytes. Use `show_line_numbers=false` to omit the gutter. In Codemode, use `structured: true` for a [raw line page](../../docs/file-tools.md#read) with no footer. A too-long line returns `byte_offset`; retry in byte mode from that offset.
 - Reads use bounded scans and positioned byte pages, not whole-file loads. There is no 64-MiB file-size ceiling. `start_byte` accepts safe integers through 9007199254740991. `has_more` reports continuation; `total_lines` is null until the scan reaches logical EOF. A changed file snapshot returns `FILE_CHANGED`. Only regular files are supported.
 - `read`, `find`, and `grep` accept `~` and `~/` for the home directory. Use `./~` or `./~/…` for a literal `~` path in the session directory.
 - `find` and non-existence grep modes return paths that `read` can use directly. They capture before they format previews, so explicit result limits do not limit normal artifact capture. Defaults are 100 find paths, 50 grep content matches, and 100 files/count records. Complete files-mode output contains paths only.

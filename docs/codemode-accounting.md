@@ -62,7 +62,9 @@ Codemode receives `{ content, page }`; `page` has `encoding`, `total_bytes`,
 the model has raw bytes in one content block and a separate JSON text block
 with `page`, including `next_start_byte` and `eof`. The same page fields remain in
 result details. Codemode still receives only `{ content, page }`, not the display
-metadata block. Line reads and errors keep their text contract, including line footers.
+metadata block. Byte read errors and default line reads keep their text contract.
+Use [`structured: true`](file-tools.md#read) for line results with `ok` and no
+source formatting.
 
 `capture_read` retains host-provided `details.source_entry_id` and
 `details.observed_at` under `capture_ref` for inline and artifact captures. Each
@@ -71,6 +73,6 @@ an explicit omission reference. Missing or invalid identity stays absent. This
 does not create an artifact grant or invent a source record.
 
 Optional null values mean absent. In bytes mode, inert line defaults
-`start_line=1`, `max_lines=200`, and either boolean `show_line_numbers` are
-ignored. In line mode, `start_byte=0` and `encoding="utf8"` are ignored. Other
-mode-mismatched values are still refused. Source and output limits are unchanged.
+`start_line=1`, `max_lines=200`, either boolean `show_line_numbers`, and
+`structured=false` are ignored. In line mode, `start_byte=0` and
+`encoding="utf8"` are ignored. Other mode-mismatched values are refused.

@@ -1,0 +1,399 @@
+import { relative } from "node:path";
+import {
+  type AgentToolResult,
+  createEditToolDefinition,
+  createWriteToolDefinition,
+  type EditToolDetails,
+  generateUnifiedPatch,
+  type Theme,
+  type ToolDefinition,
+  truncateHead,
+} from "@earendil-works/pi-coding-agent";
+import { Box, Text } from "@earendil-works/pi-tui";
+import { type Static, Type } from "typebox";
+import { Check } from "typebox/value";
+import { applyExactEdits, type ExactEditEntry } from "./exact-edit.ts";
+import {
+  type FileBatchError,
+  FileMutationError,
+  type FileTarget,
+  type PlannedFile,
+  readFileSnapshot,
+  runFileMutationBatch,
+} from "./file-mutations.ts";
+import { omitNullOptionalFields } from "./optional-input.ts";
+import { safeRenderText, textContent } from "./tool-render.ts";
+
+const coreWrite = createWriteToolDefinition(process.cwd());
+const coreEdit = createEditToolDefinition(process.cwd());
+
+const workspaceWriteEntry = Type.Object(
+  {
+    path: Type.String(),
+    content: Type.String(),
+    overwrite: Type.Optional(Type.Boolean()),
+  },
+  { additionalProperties: false },
+);
+const workspaceEditEntry = Type.Object(
+  {
+    path: Type.String(),
+    old_text: Type.String(),
+    new_text: Type.String({ description: "Empty deletes the match" }),
+    match_at: Type.Optional(
+      Type.Object(
+        {
+          line: Type.Integer({ minimum: 1, maximum: Number.MAX_SAFE_INTEGER }),
+          column: Type.Optional(
+            Type.Integer({ minimum: 1, maximum: Number.MAX_SAFE_INTEGER, description: "Count Unicode code points" }),
+          ),
+        },
+        { additionalProperties: false },
+      ),
+    ),
+  },
+  { additionalProperties: false },
+);
+const writeBatch = Type.Object({ files: Type.Array(workspaceWriteEntry) }, { additionalProperties: false });
+const editBatch = Type.Object({ edits: Type.Array(workspaceEditEntry) }, { additionalProperties: false });
+// Pi's strict sampling does not accept unions of object types.
+const writeParameters = Type.Object({
+  path: Type.Optional(Type.String()),
+  content: Type.Optional(Type.String()),
+  files: Type.Optional(Type.Array(workspaceWriteEntry)),
+});
+const editParameters = Type.Object({
+  path: Type.Optional(Type.String()),
+  edits: Type.Array(
+    Type.Object({
+      oldText: Type.Optional(Type.String()),
+      newText: Type.Optional(Type.String()),
+      path: Type.Optional(workspaceEditEntry.properties.path),
+      old_text: Type.Optional(workspaceEditEntry.properties.old_text),
+      new_text: Type.Optional(workspaceEditEntry.properties.new_text),
+      match_at: workspaceEditEntry.properties.match_at,
+    }),
+  ),
+});
+
+type CoreEditInput = Static<typeof coreEdit.parameters>;
+
+const writeResult = Type.Object({
+  ok: Type.Literal(true),
+  files: Type.Array(
+    Type.Object({
+      path: Type.String(),
+      action: Type.Union([Type.Literal("created"), Type.Literal("replaced")]),
+    }),
+  ),
+});
+const editResult = Type.Object({
+  ok: Type.Literal(true),
+  files: Type.Array(
+    Type.Object({
+      path: Type.String(),
+      diff: Type.String(),
+      truncated: Type.Boolean(),
+    }),
+  ),
+});
+const writeError = Type.Object({
+  ok: Type.Literal(false),
+  code: Type.String(),
+  message: Type.String(),
+  path: Type.Optional(Type.String()),
+  index: Type.Optional(Type.Integer()),
+  committed: Type.Optional(Type.Array(Type.String())),
+});
+const editError = Type.Object({
+  ...writeError.properties,
+  match_count: Type.Optional(Type.Integer()),
+  candidates: Type.Optional(
+    Type.Array(
+      Type.Object({
+        match_at: Type.Object({ line: Type.Integer(), column: Type.Integer() }),
+        nearby: Type.Object({ start_line: Type.Integer(), text: Type.String() }),
+      }),
+    ),
+  ),
+});
+
+type WriteResult = Omit<Static<typeof writeResult>, "ok">;
+type EditResult = Omit<Static<typeof editResult>, "ok">;
+type BatchDetails<Name extends string, Result> =
+  | ({ ok: true; tool: Name } & Result)
+  | {
+      ok: false;
+      tool: Name;
+      error: FileBatchError;
+    };
+
+const MAX_TOTAL_DIFF_BYTES = 16 * 1024;
+const MAX_FILE_DIFF_BYTES = 8 * 1024;
+const MAX_DIFF_LINES = 200;
+const MAX_CHANGED_LINES = 4096;
+
+function formatDiff(file: PlannedFile, maxBytes: number): EditResult["files"][number] {
+  const original = file.original?.text ?? "";
+  const path = file.target.path;
+  // The SDK's diff does not have a time limit. Skip it when the changed span has too many lines.
+  const before = original.split("\n");
+  const after = file.text.split("\n");
+  const common = Math.min(before.length, after.length);
+  let head = 0;
+  while (head < common && before[head] === after[head]) head++;
+  let tail = 0;
+  while (head + tail < common && before[before.length - tail - 1] === after[after.length - tail - 1]) tail++;
+  if (before.length + after.length - 2 * (head + tail) > MAX_CHANGED_LINES) {
+    return { path, diff: "", truncated: true };
+  }
+  const patch = generateUnifiedPatch(relative(file.target.root, file.target.absolutePath), original, file.text);
+  const { content, truncated } = truncateHead(patch, { maxBytes, maxLines: MAX_DIFF_LINES });
+  return { path, diff: truncated ? content : patch, truncated };
+}
+
+function failure<Name extends string>(tool: Name, error: FileMutationError) {
+  const detail = { ...error.detail };
+  return {
+    content: [{ type: "text" as const, text: JSON.stringify(detail) }],
+    details: { ok: false as const, tool, error: detail },
+    structuredContent: { ok: false as const, ...detail },
+    isError: true,
+  };
+}
+
+function batchOutput<Name extends string, Result extends WriteResult | EditResult>(
+  tool: Name,
+  result: Result,
+  text: string,
+) {
+  return {
+    content: [{ type: "text" as const, text }],
+    details: { ok: true as const, tool, ...result },
+    structuredContent: { ok: true as const, ...result },
+  };
+}
+
+function keepLegacyOutput<T>(result: AgentToolResult<T>): AgentToolResult<T> {
+  // Codemode received core write/edit's text before the batch output schemas were added.
+  return { ...result, structuredContent: textContent(result) };
+}
+
+function usesWorkspaceEditFields(args: CoreEditInput): boolean {
+  // Core Pi ignores extra fields. Do not let it ignore a batch path or selector.
+  return (
+    "match_at" in args ||
+    "old_text" in args ||
+    "new_text" in args ||
+    args.edits.some((entry) => "path" in entry || "match_at" in entry || "old_text" in entry || "new_text" in entry)
+  );
+}
+
+function prepareLegacyEdit(args: unknown): unknown {
+  const input = omitNullOptionalFields(args, []);
+  const prepared: unknown = coreEdit.prepareArguments?.(input) ?? input;
+  if (!prepared || typeof prepared !== "object" || !("edits" in prepared) || !Array.isArray(prepared.edits)) {
+    return prepared;
+  }
+  const edits = prepared.edits.map((entry) =>
+    omitNullOptionalFields(entry, ["path", "match_at", "old_text", "new_text"]),
+  );
+  return { ...prepared, edits };
+}
+
+function legacyEditForRender(input: unknown, argsComplete: boolean): CoreEditInput | undefined {
+  if (!input || typeof input !== "object" || !("path" in input) || typeof input.path !== "string") return undefined;
+  const prepared = argsComplete ? prepareLegacyEdit(input) : input;
+  if (Check(coreEdit.parameters, prepared) && !usesWorkspaceEditFields(prepared)) return prepared;
+  return { path: input.path, edits: [] };
+}
+
+function batchHeader(name: string, theme: Theme, count?: number): string {
+  return `${theme.fg("toolTitle", theme.bold(name))} ${count === undefined ? "workspace batch" : `${count} batch entries`}`;
+}
+
+function batchResultText(result: AgentToolResult<unknown>, expanded: boolean, isError: boolean): string {
+  const text = textContent(result);
+  return safeRenderText(expanded || isError ? text : (text.split("\n", 1)[0] ?? ""));
+}
+
+export function createAgentWriteTool(): ToolDefinition<
+  typeof writeParameters,
+  BatchDetails<"write", WriteResult> | undefined
+> {
+  return {
+    ...coreWrite,
+    // These overrides follow Pi's built-in selection. Do not activate a disabled tool.
+    defaultActive: false,
+    description:
+      "Write path and content (can overwrite), or use only files with workspace-relative paths. Batch entries require overwrite: true to replace a file. In Codemode, check batch ok.",
+    parameters: writeParameters,
+    outputSchema: Type.Union([Type.String(), writeResult, writeError]),
+    prepareArguments(args) {
+      const input = omitNullOptionalFields(args, ["path", "content", "files"]);
+      if (input && typeof input === "object" && "overwrite" in input) {
+        throw new Error("Set overwrite inside a files entry, not at the top level.");
+      }
+      if (input && typeof input === "object" && "files" in input) {
+        const files = Array.isArray(input.files)
+          ? input.files.map((entry) => omitNullOptionalFields(entry, ["overwrite"]))
+          : input.files;
+        const prepared = { ...input, files };
+        if (!Check(writeBatch, prepared)) throw new Error("Use files alone for a workspace write batch.");
+        return prepared;
+      }
+      return input as Static<typeof writeParameters>;
+    },
+    async execute(id, args, signal, _onUpdate, ctx) {
+      if (args.files === undefined && !("overwrite" in args) && Check(coreWrite.parameters, args)) {
+        return keepLegacyOutput(await coreWrite.execute(id, args, signal, undefined, ctx));
+      }
+      if (!Check(writeBatch, args))
+        return failure("write", new FileMutationError("invalid_input", "Use path and content, or files alone."));
+      const entries = args.files.map((file, index) => ({ ...file, index }));
+      try {
+        const result = await runFileMutationBatch(ctx.cwd, entries, signal, async (targets) => {
+          const files: PlannedFile[] = [];
+          const summaries: WriteResult["files"] = [];
+          const paths = new Set<string>();
+          for (const target of targets) {
+            if (paths.has(target.absolutePath))
+              throw new FileMutationError("duplicate_target", "File occurs twice in this batch.", target);
+            paths.add(target.absolutePath);
+            const entry = entries[target.index];
+            if (!entry) throw new Error("File target has no input entry.");
+            const overwrite = entry.overwrite === true;
+            const original = await readFileSnapshot(target, signal, overwrite);
+            files.push({ target, original, text: entry.content, noClobber: !overwrite });
+            summaries.push({ path: target.path, action: original ? "replaced" : "created" });
+          }
+          return { files, result: { files: summaries } };
+        });
+        return batchOutput("write", result, `Wrote ${result.files.length} files.\n${JSON.stringify(result)}`);
+      } catch (error) {
+        if (error instanceof FileMutationError) return failure("write", error);
+        throw error;
+      }
+    },
+    renderCall(args, theme, ctx) {
+      if (args && args.files == null && coreWrite.renderCall) {
+        const legacy = { path: args.path ?? "", content: args.content ?? "" };
+        return coreWrite.renderCall(legacy, theme, { ...ctx, args: legacy });
+      }
+      return new Text(batchHeader("write", theme, Array.isArray(args?.files) ? args.files.length : undefined), 0, 0);
+    },
+    renderResult(result, options, theme, ctx) {
+      if (!ctx.args?.files && coreWrite.renderResult) {
+        const legacy = { path: ctx.args?.path ?? "", content: ctx.args?.content ?? "" };
+        return coreWrite.renderResult({ ...result, details: undefined }, options, theme, { ...ctx, args: legacy });
+      }
+      return new Text(batchResultText(result, options.expanded, ctx.isError), 0, 0);
+    },
+  };
+}
+
+export function createAgentEditTool(): ToolDefinition<
+  typeof editParameters,
+  BatchDetails<"edit", EditResult> | EditToolDetails | undefined
+> {
+  return {
+    ...coreEdit,
+    defaultActive: false,
+    description:
+      "Use top-level path with oldText/newText for one file. For a batch, omit top-level path and use literal old_text/new_text. Set each entry's path to the original workspace-relative path, not the absolute path from read. In Codemode, check batch ok.",
+    promptGuidelines: [
+      "Use disjoint matches in edit. Each match must be unique unless a batch entry selects it with match_at.",
+    ],
+    parameters: editParameters,
+    outputSchema: Type.Union([Type.String(), editResult, editError]),
+    prepareArguments(args) {
+      const input = omitNullOptionalFields(args, ["path"]);
+      if (input && typeof input === "object" && !("path" in input) && "edits" in input && Array.isArray(input.edits)) {
+        const edits = input.edits.map((entry) => {
+          const prepared = omitNullOptionalFields(entry, ["oldText", "newText", "match_at"]);
+          if (prepared && typeof prepared === "object" && "match_at" in prepared) {
+            return { ...prepared, match_at: omitNullOptionalFields(prepared.match_at, ["column"]) };
+          }
+          return prepared;
+        });
+        const prepared = { ...input, edits };
+        if (!Check(editBatch, prepared))
+          throw new Error("Workspace edits require per-entry path, old_text, and new_text.");
+        return prepared;
+      }
+      const prepared = prepareLegacyEdit(input);
+      if (Check(coreEdit.parameters, prepared) && usesWorkspaceEditFields(prepared)) {
+        throw new Error("Use top-level path with oldText/newText, or per-entry paths with old_text/new_text.");
+      }
+      // Pi validates and coerces legacy arguments after preparation.
+      return prepared as Static<typeof editParameters>;
+    },
+    async execute(id, args, signal, _onUpdate, ctx) {
+      if (Check(coreEdit.parameters, args) && !usesWorkspaceEditFields(args)) {
+        return keepLegacyOutput(await coreEdit.execute(id, args, signal, undefined, ctx));
+      }
+      if (!Check(editBatch, args))
+        return failure(
+          "edit",
+          new FileMutationError(
+            "invalid_input",
+            "Use a top-level path with oldText/newText, or per-entry paths with old_text/new_text.",
+          ),
+        );
+      const entries: ExactEditEntry[] = args.edits.map((entry, index) => ({ ...entry, index }));
+      try {
+        const result = await runFileMutationBatch(ctx.cwd, entries, signal, async (targets) => {
+          const groups = new Map<string, { target: FileTarget; edits: ExactEditEntry[] }>();
+          for (const target of targets) {
+            const entry = entries[target.index];
+            if (!entry) throw new Error("File target has no input entry.");
+            const group = groups.get(target.absolutePath);
+            if (group) group.edits.push(entry);
+            else groups.set(target.absolutePath, { target, edits: [entry] });
+          }
+          const files: PlannedFile[] = [];
+          for (const { target, edits } of groups.values()) {
+            const original = await readFileSnapshot(target, signal);
+            if (!original) throw new FileMutationError("not_found", "File does not exist.", target);
+            const text = applyExactEdits(original.text, edits);
+            if (text !== original.text) files.push({ target, original, text });
+          }
+          const budget = Math.min(MAX_FILE_DIFF_BYTES, Math.floor(MAX_TOTAL_DIFF_BYTES / Math.max(1, files.length)));
+          return { files, result: { files: files.map((file) => formatDiff(file, budget)) } };
+        });
+        const text = [
+          `Edited ${result.files.length} files.`,
+          ...result.files.map((file) =>
+            [JSON.stringify(file.path), file.diff, file.truncated ? "[Diff shortened. Use git diff or read.]" : ""]
+              .filter(Boolean)
+              .join("\n"),
+          ),
+        ].join("\n");
+        return batchOutput("edit", result, text);
+      } catch (error) {
+        if (error instanceof FileMutationError) return failure("edit", error);
+        throw error;
+      }
+    },
+    renderCall(args, theme, ctx) {
+      const legacy = legacyEditForRender(args, ctx.argsComplete);
+      if (legacy && coreEdit.renderCall) {
+        return coreEdit.renderCall(legacy, theme, { ...ctx, args: legacy });
+      }
+      const background = ctx.isPartial ? "toolPendingBg" : ctx.isError ? "toolErrorBg" : "toolSuccessBg";
+      const header = new Box(ctx.outputPad, 1, (text) => theme.bg(background, text));
+      header.addChild(
+        new Text(batchHeader("edit", theme, Array.isArray(args?.edits) ? args.edits.length : undefined), 0, 0),
+      );
+      return header;
+    },
+    renderResult(result, options, theme, ctx) {
+      const legacy = legacyEditForRender(ctx.args, ctx.argsComplete);
+      if (legacy && coreEdit.renderResult) {
+        const details = result.details && "diff" in result.details ? result.details : undefined;
+        return coreEdit.renderResult({ ...result, details }, options, theme, { ...ctx, args: legacy });
+      }
+      return new Text(batchResultText(result, options.expanded, ctx.isError), ctx.outputPad, 0);
+    },
+  };
+}

@@ -56,7 +56,7 @@ test("agent-tools register once and preserve selections for every provider", asy
       setActiveTools: (names) => { activeTools = names; },
     });
 
-    const expected = ["ask_user", "bash", "bash_job", "find", "gh", "git", "grep", "read", "web_search"];
+    const expected = ["ask_user", "bash", "bash_job", "edit", "find", "gh", "git", "grep", "read", "web_search", "write"];
     assert.deepEqual(tools.map((tool) => tool.name).sort(), expected);
     for (const name of ["read", "bash"]) {
       assert.deepEqual(tools.find((tool) => tool.name === name).constrainedSampling,
@@ -107,9 +107,7 @@ test("agent-tools mark process and wrapper failures", async () => {
   const ctx = { ...context(process.cwd()), model: { provider: "anthropic" } };
   await handlers.get("session_start")({}, ctx);
   await handlers.get("session_start")({}, ctx);
-  assert.deepEqual(tools.map((tool) => tool.name).sort(), ["ask_user", "bash", "bash_job", "find", "gh", "git", "grep", "read", "web_search"]);
   assert.equal(tools.some((tool) => tool.name === "apply_diff" || tool.name === "patch"), false);
-  assert.equal(tools.some((tool) => tool.name === "edit" || tool.name === "write"), false);
   assert.deepEqual(activeTools, ["read", "bash", "edit", "write"]);
 
   const processResult = (toolName, exitCode, stderr = "") => ({
