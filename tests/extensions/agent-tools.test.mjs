@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { mkdtemp, mkdir, realpath, rm, truncate, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createExtensionRuntime, ExtensionRunner } from "@earendil-works/pi-coding-agent";
+import { createExtensionRuntime, createWriteToolDefinition, ExtensionRunner } from "@earendil-works/pi-coding-agent";
 import { validateToolArguments } from "@earendil-works/pi-ai";
 
 const readModule = await import("../../extensions/agent-tools/read.ts");
@@ -83,17 +83,10 @@ test("agent-tools register once and preserve selections for every provider", asy
       assert.deepEqual(tools.map((tool) => tool.name).sort(), expected);
     }
     assert.deepEqual(notifications, []);
-    const correction = await handlers.get("tool_result")({
-      toolName: "write",
-      input: { path: "utf8.txt", content: "é" },
-      isError: false,
-      content: [{ type: "text", text: "Successfully wrote 1 bytes to utf8.txt" }],
-    });
-    assert.equal(correction.content[0].text, "Successfully wrote 2 bytes to utf8.txt");
   }
 });
 
-test("agent-tools correct write byte counts and process errors", async () => {
+test("agent-tools mark process and wrapper failures", async () => {
   const handlers = new Map();
   const tools = [];
   let activeTools = ["read", "bash", "edit", "write"];
@@ -118,32 +111,6 @@ test("agent-tools correct write byte counts and process errors", async () => {
   assert.equal(tools.some((tool) => tool.name === "apply_diff" || tool.name === "patch"), false);
   assert.equal(tools.some((tool) => tool.name === "edit" || tool.name === "write"), false);
   assert.deepEqual(activeTools, ["read", "bash", "edit", "write"]);
-
-  const writeResult = (path, content, isError = false) => ({
-    toolName: "write",
-    input: { path, content },
-    isError,
-    content: [
-      { type: "text", text: `Successfully wrote ${content.length} bytes to ${path}` },
-      { type: "image", data: "image-data", mimeType: "image/png" },
-    ],
-    details: { retained: true },
-    usage: { input: 1, output: 2 },
-  });
-  const asciiWrite = writeResult("ascii.txt", "abc");
-  const asciiCorrection = await handlers.get("tool_result")(asciiWrite, ctx);
-  assert.equal(asciiCorrection.content[0].text, "Successfully wrote 3 bytes to ascii.txt");
-  assert.strictEqual(asciiCorrection.content[1], asciiWrite.content[1]);
-  assert.deepEqual(asciiWrite.details, { retained: true });
-  assert.deepEqual(asciiWrite.usage, { input: 1, output: 2 });
-
-  const utf8Correction = await handlers.get("tool_result")(writeResult("utf8.txt", "é😀"), ctx);
-  assert.equal(utf8Correction.content[0].text, "Successfully wrote 6 bytes to utf8.txt");
-  assert.equal(await handlers.get("tool_result")({
-    ...writeResult("custom.txt", "é"),
-    content: [{ type: "text", text: "Custom write completed with a revision" }],
-  }, ctx), undefined);
-  assert.equal(await handlers.get("tool_result")(writeResult("failed.txt", "é", true), ctx), undefined);
 
   const processResult = (toolName, exitCode, stderr = "") => ({
     toolName,
@@ -240,24 +207,18 @@ test("tool-result middleware preserves content, structured content, details, and
     usage,
   });
 
-  const writeDetails = { retained: true };
-  const writeUsage = { retained: "usage" };
-  const image = { type: "image", data: "image-data", mimeType: "image/png" };
-  const writeResult = await runner.emitToolResult({
-    type: "tool_result",
-    toolCallId: "write-call",
-    toolName: "write",
-    input: { path: "utf8.txt", content: "é" },
-    content: [{ type: "text", text: "Successfully wrote 1 bytes to utf8.txt" }, image],
-    details: writeDetails,
-    isError: false,
-    usage: writeUsage,
+  await withDirectory(async (cwd) => {
+    const input = { path: "utf8.txt", content: "é" };
+    const writeResult = await execute(createWriteToolDefinition(cwd), input, cwd);
+    assert.equal(await runner.emitToolResult({
+      ...writeResult,
+      type: "tool_result",
+      toolCallId: "write-call",
+      toolName: "write",
+      input,
+      isError: false,
+    }), undefined);
   });
-  assert.equal(writeResult.content[0].text, "Successfully wrote 2 bytes to utf8.txt");
-  assert.strictEqual(writeResult.content[1], image);
-  assert.strictEqual(writeResult.details, writeDetails);
-  assert.strictEqual(writeResult.usage, writeUsage);
-  assert.equal(writeResult.isError, false);
 
   assert.equal(await runner.emitToolResult({
     type: "tool_result",

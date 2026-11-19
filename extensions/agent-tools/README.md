@@ -20,7 +20,7 @@ createAgentToolsExtension(["read", "find", "grep", "web_search", "ask_user"])(pi
 
 Availability checks run only for selected optional tools. The Bash owner, job registry, and their lifecycle hooks are created only when `bash` or `bash_job` is selected.
 
-Pi supplies `edit`, `write`, and `ls`. The extension adjusts a `write` confirmation only if it uses the older byte-count format. Pi 1.5 does not report a byte count. The custom `read` and `bash` tools use Pi's preferred strict JSON-schema sampling when the provider supports it. The extension does not add a patch tool.
+The extension does not change Pi's `edit`, `write`, or `ls` tools. The custom `read` and `bash` tools use Pi's preferred strict JSON-schema sampling when the provider supports it. The extension does not add a patch tool.
 
 `web_search` sends only its query to a separate Codex request with native web search required. It does not send project files or the current conversation. Success requires a completed native search and a successful final answer. Native citations are counted separately; zero citations are allowed with a warning. An answer or URL alone is not retrieval proof. Billed usage remains in the result if a later check fails.
 

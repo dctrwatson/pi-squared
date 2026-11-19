@@ -1,4 +1,3 @@
-import type { ImageContent, TextContent } from "@earendil-works/pi-ai";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { withWorkingDirectory } from "../shared/working-directory.ts";
 import { registerAskUserTool } from "./ask-user.ts";
@@ -26,26 +25,6 @@ export const AGENT_TOOL_NAMES = [
   "ask_user",
   "bash_job",
 ] as const;
-function correctWriteByteCount(
-  content: readonly (TextContent | ImageContent)[],
-  input: Record<string, unknown>,
-): (TextContent | ImageContent)[] | undefined {
-  if (typeof input.path !== "string" || typeof input.content !== "string") return undefined;
-  const targetPath = input.path;
-  const source = input.content;
-  const expectedText = `Successfully wrote ${source.length} bytes to ${targetPath}`;
-  const textIndex = content.findIndex((item) => item.type === "text" && item.text === expectedText);
-  if (textIndex < 0) return undefined;
-
-  return content.map((item, index) =>
-    index === textIndex
-      ? {
-          ...item,
-          text: `Successfully wrote ${Buffer.byteLength(source, "utf8")} bytes to ${targetPath}`,
-        }
-      : item,
-  );
-}
 
 export type AgentToolName = (typeof AGENT_TOOL_NAMES)[number];
 
@@ -60,7 +39,6 @@ export function createAgentToolsExtension(selectedTools: readonly AgentToolName[
   const selectedOptional = OPTIONAL_AGENT_TOOL_NAMES.filter((name) => selected.has(name));
   const needsAvailability = selectedOptional.length > 0;
   const needsRuntime = has("bash") || has("bash_job");
-  const registersAllTools = AGENT_TOOL_NAMES.every((name) => selected.has(name));
 
   return function agentTools(host: ExtensionAPI): void {
     const pi = withWorkingDirectory(host);
@@ -170,10 +148,6 @@ export function createAgentToolsExtension(selectedTools: readonly AgentToolName[
     if (selected.size > 0)
       pi.on("tool_result", (event) => {
         if (event.isError) return;
-        if (registersAllTools && event.toolName === "write") {
-          const content = correctWriteByteCount(event.content, event.input);
-          return content ? { content } : undefined;
-        }
         if (
           has("git") &&
           event.toolName === "git" &&
