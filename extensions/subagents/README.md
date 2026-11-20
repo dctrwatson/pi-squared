@@ -63,7 +63,7 @@ subagent({
   prompt: "Implement the assigned fix and run its focused test.",
 })
 // The result text includes child_id and run_id.
-subagent({ action: "wait", run_ids: ["<run-id>"], wait_for: "all", timeout_ms: 1000 })
+subagent({ action: "wait", run_ids: ["<run-id>"], wait_for: "all" })
 subagent({ action: "inspect", id: "auth-fix", max_bytes: 3500 })
 subagent({ action: "send", id: "<run-id>", prompt: "Use the newly supplied test evidence." })
 subagent({ action: "status", id: "auth-fix" })
