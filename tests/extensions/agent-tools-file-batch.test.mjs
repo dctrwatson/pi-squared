@@ -108,6 +108,50 @@ test("batch write creates parents and replaces only with permission, in the sele
   assert.deepEqual((await readdir(cwd)).sort(), ["existing.txt", "nested"]);
 });
 
+test("batch write lists file actions and expands to bounded diffs without changing the structured result", async (t) => {
+  const { ctx, put, read, tool } = await setup(t);
+  const writer = tool("write");
+  await put("replaced.txt", "old line\n");
+  const large = "x".repeat(20_000);
+  const args = {
+    files: [
+      { path: "new.txt", content: "new file\n" },
+      { path: "replaced.txt", content: "new line\n", overwrite: true },
+      { path: "empty.txt", content: "" },
+      { path: "large.txt", content: large },
+      { path: "fifth.txt", content: "fifth\n" },
+      { path: "last.txt", content: "last\n" },
+    ],
+  };
+  const result = await execute(writer, args, ctx);
+  assert.deepEqual(success(result), args.files.map(({ path, overwrite }) => ({
+    path,
+    action: overwrite ? "replaced" : "created",
+  })));
+  assert.equal(await read("large.txt"), large);
+  assert.equal(result.details.files[3].truncated, true);
+  assert.ok(Buffer.byteLength(result.details.files[3].diff) <= 8 * 1024);
+
+  const theme = { fg: (_color, text) => text, bold: (text) => text };
+  const render = (expanded) => writer.renderResult(
+    result,
+    { expanded, isPartial: false },
+    theme,
+    { args, isError: false, keyText: (id) => id === "app.tools.expand" ? "f8" : "" },
+  ).render(100).join("\n");
+  const collapsed = render(false);
+  assert.match(collapsed, /\b6\b.*\bf8\b/);
+  assert.match(collapsed, /new\.txt +created +\+1 -0/);
+  assert.match(collapsed, /replaced\.txt +replaced +\+1 -1/);
+  assert.match(collapsed, /empty\.txt +created +\+0 -0/);
+  assert.doesNotMatch(collapsed, /last\.txt|@@/);
+  const expanded = render(true);
+  assert.match(expanded, /\+new file/);
+  assert.match(expanded, /-old line[^\S\n]*\n\s*\+new line/);
+  assert.match(expanded, /last\.txt/);
+  assert.doesNotMatch(expanded, /\bf8\b/);
+});
+
 test("legacy write and edit remain compatible with stock arguments, results, and absolute paths", async (t) => {
   const { root, cwd, ctx, tool, read } = await setup(t);
   const writer = tool("write");

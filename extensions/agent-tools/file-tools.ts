@@ -121,6 +121,9 @@ const editError = Type.Object({
 
 type WriteResult = Omit<Static<typeof writeResult>, "ok">;
 type EditResult = Omit<Static<typeof editResult>, "ok">;
+type WriteFile = WriteResult["files"][number];
+type FileDiff = EditResult["files"][number];
+type WriteDetails = { files: (WriteFile & Partial<FileDiff>)[] };
 type BatchDetails<Name extends string, Result> =
   | ({ ok: true; tool: Name } & Result)
   | {
@@ -133,7 +136,11 @@ const MAX_TOTAL_DIFF_BYTES = 16 * 1024;
 const MAX_FILE_DIFF_BYTES = 8 * 1024;
 const MAX_DIFF_LINES = 200;
 const MAX_CHANGED_LINES = 4096;
-const MAX_COLLAPSED_EDIT_FILES = 5;
+const MAX_COLLAPSED_FILES = 5;
+
+function diffBudget(fileCount: number): number {
+  return Math.min(MAX_FILE_DIFF_BYTES, Math.floor(MAX_TOTAL_DIFF_BYTES / Math.max(1, fileCount)));
+}
 
 function formatDiff(file: PlannedFile, maxBytes: number): EditResult["files"][number] {
   const original = file.original?.text ?? "";
@@ -226,34 +233,45 @@ function batchEditBackground(theme: Theme, isPartial: boolean, isError: boolean)
       .join(reset);
 }
 
-function renderBatchEditResult(
-  files: EditResult["files"],
+function renderBatchFileResult(
+  files: readonly (Pick<FileDiff, "path"> & Partial<FileDiff & WriteFile>)[],
+  verb: "changed" | "written",
   theme: Theme,
   expanded: boolean,
   outputPad: number,
   expandKey: string,
-  paintBackground: (text: string) => string,
+  paintBackground?: (text: string) => string,
 ): Component {
-  if (files.length === 0) return new Text(theme.fg("muted", "No files changed"), outputPad, 0, paintBackground);
+  if (files.length === 0) return new Text(theme.fg("muted", `No files ${verb}`), outputPad, 0, paintBackground);
 
-  const summary = theme.fg("toolOutput", `${files.length} ${files.length === 1 ? "file" : "files"} changed`);
-  const hint = expandKey ? theme.fg("muted", ` · ${expandKey} to show diffs`) : "";
+  const summary = theme.fg("toolOutput", `${files.length} ${files.length === 1 ? "file" : "files"} ${verb}`);
+  const hasDiffs = files.some((file) => file.truncated || file.diff?.includes("\n@@ "));
+  const hint =
+    expandKey && (hasDiffs || files.length > MAX_COLLAPSED_FILES)
+      ? theme.fg("muted", ` · ${expandKey} to show ${hasDiffs ? "diffs" : "all files"}`)
+      : "";
   const lines = [summary + hint];
-  const shown = expanded ? files : files.slice(0, MAX_COLLAPSED_EDIT_FILES);
+  const shown = expanded ? files : files.slice(0, MAX_COLLAPSED_FILES);
   for (const file of shown) {
-    const patch = file.diff.split("\n");
+    const patch = file.diff?.split("\n") ?? [];
     if (patch.at(-1) === "") patch.pop();
     // The file row replaces the patch headers. Count only lines in the hunks.
     const firstHunk = patch.findIndex((line) => line.startsWith("@@ "));
     const hunks = firstHunk >= 0 && firstHunk < patch.length - 1 ? patch.slice(firstHunk) : [];
-    const stats = file.truncated
-      ? theme.fg("warning", hunks.length > 0 ? "diff shortened" : "diff omitted")
-      : [
+    const row = [theme.fg("accent", safeRenderArgument(file.path))];
+    if (file.action) row.push(theme.fg("muted", file.action));
+    if (file.truncated) {
+      row.push(theme.fg("warning", hunks.length > 0 ? "diff shortened" : "diff omitted"));
+    } else if (file.diff !== undefined) {
+      row.push(
+        [
           theme.fg("toolDiffAdded", `+${hunks.filter((line) => line.startsWith("+")).length}`),
           theme.fg("toolDiffRemoved", `-${hunks.filter((line) => line.startsWith("-")).length}`),
-        ].join(" ");
-    if (expanded) lines.push("");
-    lines.push(`  ${theme.fg("accent", safeRenderArgument(file.path))}  ${stats}`);
+        ].join(" "),
+      );
+    }
+    if (expanded && (hunks.length > 0 || file.truncated)) lines.push("");
+    lines.push(`  ${row.join("  ")}`);
     if (!expanded) continue;
 
     for (const line of hunks) {
@@ -275,7 +293,10 @@ function renderBatchEditResult(
     render(width) {
       const pad = " ".repeat(Math.min(outputPad, Math.max(0, Math.floor((width - 1) / 2))));
       const contentWidth = width - pad.length * 2;
-      return lines.map((line) => paintBackground(`${pad}${truncateToWidth(line, contentWidth, "…", true)}${pad}`));
+      return lines.map((line) => {
+        const text = `${pad}${truncateToWidth(line, contentWidth, "…", !!paintBackground)}${pad}`;
+        return paintBackground ? paintBackground(text) : text;
+      });
     },
     invalidate() {},
   };
@@ -283,7 +304,7 @@ function renderBatchEditResult(
 
 export function createAgentWriteTool(): ToolDefinition<
   typeof writeParameters,
-  BatchDetails<"write", WriteResult> | undefined
+  BatchDetails<"write", WriteDetails> | undefined
 > {
   return {
     ...coreWrite,
@@ -316,9 +337,8 @@ export function createAgentWriteTool(): ToolDefinition<
         return failure("write", new FileMutationError("invalid_input", "Use path and content, or files alone."));
       const entries = args.files.map((file, index) => ({ ...file, index }));
       try {
-        const result = await runFileMutationBatch(ctx.cwd, entries, signal, async (targets) => {
+        const written = await runFileMutationBatch(ctx.cwd, entries, signal, async (targets) => {
           const files: PlannedFile[] = [];
-          const summaries: WriteResult["files"] = [];
           const paths = new Set<string>();
           for (const target of targets) {
             if (paths.has(target.absolutePath))
@@ -329,11 +349,18 @@ export function createAgentWriteTool(): ToolDefinition<
             const overwrite = entry.overwrite === true;
             const original = await readFileSnapshot(target, signal, overwrite);
             files.push({ target, original, text: entry.content, noClobber: !overwrite });
-            summaries.push({ path: target.path, action: original ? "replaced" : "created" });
           }
-          return { files, result: { files: summaries } };
+          return { files, result: files };
         });
-        return batchOutput("write", result, `Wrote ${result.files.length} files.\n${JSON.stringify(result)}`);
+        const budget = diffBudget(written.length);
+        const files = written.map((file): FileDiff & WriteFile => ({
+          ...formatDiff(file, budget),
+          action: file.original ? "replaced" : "created",
+        }));
+        // Keep the preview out of the model-facing result.
+        const result = { files: files.map(({ path, action }) => ({ path, action })) };
+        const output = batchOutput("write", result, `Wrote ${files.length} files.\n${JSON.stringify(result)}`);
+        return { ...output, details: { ...output.details, files } };
       } catch (error) {
         if (error instanceof FileMutationError) return failure("write", error);
         throw error;
@@ -345,13 +372,18 @@ export function createAgentWriteTool(): ToolDefinition<
         return coreWrite.renderCall(legacy, theme, { ...ctx, args: legacy });
       }
       const title = theme.fg("toolTitle", theme.bold("write"));
-      const summary = Array.isArray(args?.files) ? `${args.files.length} batch entries` : "workspace batch";
-      return new Text(`${title} ${summary}`, 0, 0);
+      const count = Array.isArray(args?.files) ? args.files.length : 0;
+      const summary = count > 0 ? `${count} ${count === 1 ? "file" : "files"}` : "batch";
+      return new Text(`${title} ${theme.fg("muted", summary)}`, 0, 0);
     },
     renderResult(result, options, theme, ctx) {
       if (!ctx.args?.files && coreWrite.renderResult) {
         const legacy = { path: ctx.args?.path ?? "", content: ctx.args?.content ?? "" };
         return coreWrite.renderResult({ ...result, details: undefined }, options, theme, { ...ctx, args: legacy });
+      }
+      if (!options.isPartial && !ctx.isError && result.details?.ok) {
+        const expandKey = options.expanded ? "" : ctx.keyText("app.tools.expand");
+        return renderBatchFileResult(result.details.files, "written", theme, options.expanded, 0, expandKey);
       }
       return new Text(batchResultText(result, options.expanded, ctx.isError), 0, 0);
     },
@@ -424,7 +456,7 @@ export function createAgentEditTool(): ToolDefinition<
             const text = applyExactEdits(original.text, edits);
             if (text !== original.text) files.push({ target, original, text });
           }
-          const budget = Math.min(MAX_FILE_DIFF_BYTES, Math.floor(MAX_TOTAL_DIFF_BYTES / Math.max(1, files.length)));
+          const budget = diffBudget(files.length);
           return { files, result: { files: files.map((file) => formatDiff(file, budget)) } };
         });
         const text = [
@@ -461,7 +493,15 @@ export function createAgentEditTool(): ToolDefinition<
       const details = result.details;
       if (!options.isPartial && !ctx.isError && details && "ok" in details && details.ok) {
         const expandKey = options.expanded ? "" : ctx.keyText("app.tools.expand");
-        return renderBatchEditResult(details.files, theme, options.expanded, ctx.outputPad, expandKey, paintBackground);
+        return renderBatchFileResult(
+          details.files,
+          "changed",
+          theme,
+          options.expanded,
+          ctx.outputPad,
+          expandKey,
+          paintBackground,
+        );
       }
       return new Text(batchResultText(result, options.expanded, ctx.isError), ctx.outputPad, 0, paintBackground);
     },
