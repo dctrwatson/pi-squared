@@ -9,7 +9,8 @@ import {
   type ToolDefinition,
   truncateHead,
 } from "@earendil-works/pi-coding-agent";
-import { Box, Text } from "@earendil-works/pi-tui";
+import type { Component } from "@earendil-works/pi-tui";
+import { Text, truncateToWidth } from "@earendil-works/pi-tui";
 import { type Static, Type } from "typebox";
 import { Check } from "typebox/value";
 import { applyExactEdits, type ExactEditEntry } from "./exact-edit.ts";
@@ -22,7 +23,7 @@ import {
   runFileMutationBatch,
 } from "./file-mutations.ts";
 import { omitNullOptionalFields } from "./optional-input.ts";
-import { safeRenderText, textContent } from "./tool-render.ts";
+import { safeRenderArgument, safeRenderText, textContent } from "./tool-render.ts";
 
 const coreWrite = createWriteToolDefinition(process.cwd());
 const coreEdit = createEditToolDefinition(process.cwd());
@@ -132,6 +133,7 @@ const MAX_TOTAL_DIFF_BYTES = 16 * 1024;
 const MAX_FILE_DIFF_BYTES = 8 * 1024;
 const MAX_DIFF_LINES = 200;
 const MAX_CHANGED_LINES = 4096;
+const MAX_COLLAPSED_EDIT_FILES = 5;
 
 function formatDiff(file: PlannedFile, maxBytes: number): EditResult["files"][number] {
   const original = file.original?.text ?? "";
@@ -208,13 +210,62 @@ function legacyEditForRender(input: unknown, argsComplete: boolean): CoreEditInp
   return { path: input.path, edits: [] };
 }
 
-function batchHeader(name: string, theme: Theme, count?: number): string {
-  return `${theme.fg("toolTitle", theme.bold(name))} ${count === undefined ? "workspace batch" : `${count} batch entries`}`;
-}
-
 function batchResultText(result: AgentToolResult<unknown>, expanded: boolean, isError: boolean): string {
   const text = textContent(result);
   return safeRenderText(expanded || isError ? text : (text.split("\n", 1)[0] ?? ""));
+}
+
+function renderBatchEditResult(
+  files: EditResult["files"],
+  theme: Theme,
+  expanded: boolean,
+  outputPad: number,
+  expandKey: string,
+): Component {
+  if (files.length === 0) return new Text(theme.fg("muted", "No files changed"), outputPad, 0);
+
+  const summary = theme.fg("toolOutput", `${files.length} ${files.length === 1 ? "file" : "files"} changed`);
+  const hint = expandKey ? theme.fg("muted", ` · ${expandKey} to show diffs`) : "";
+  const lines = [summary + hint];
+  const shown = expanded ? files : files.slice(0, MAX_COLLAPSED_EDIT_FILES);
+  for (const file of shown) {
+    const patch = file.diff.split("\n");
+    if (patch.at(-1) === "") patch.pop();
+    // The file row replaces the patch headers. Count only lines in the hunks.
+    const firstHunk = patch.findIndex((line) => line.startsWith("@@ "));
+    const hunks = firstHunk >= 0 && firstHunk < patch.length - 1 ? patch.slice(firstHunk) : [];
+    const stats = file.truncated
+      ? theme.fg("warning", hunks.length > 0 ? "diff shortened" : "diff omitted")
+      : [
+          theme.fg("toolDiffAdded", `+${hunks.filter((line) => line.startsWith("+")).length}`),
+          theme.fg("toolDiffRemoved", `-${hunks.filter((line) => line.startsWith("-")).length}`),
+        ].join(" ");
+    if (expanded) lines.push("");
+    lines.push(`  ${theme.fg("accent", safeRenderArgument(file.path))}  ${stats}`);
+    if (!expanded) continue;
+
+    for (const line of hunks) {
+      const color = line.startsWith("+")
+        ? "toolDiffAdded"
+        : line.startsWith("-")
+          ? "toolDiffRemoved"
+          : "toolDiffContext";
+      lines.push(`    ${theme.fg(color, safeRenderText(line))}`);
+    }
+    if (file.truncated) lines.push(`    ${theme.fg("muted", "Use git diff or read to see more.")}`);
+  }
+  const remaining = files.length - shown.length;
+  if (remaining > 0) lines.push(theme.fg("muted", `  … ${remaining} more`));
+  if (expanded) return new Text(lines.join("\n"), outputPad, 0);
+
+  // Keep one row per file even when a path is longer than the terminal width.
+  return {
+    render(width) {
+      const pad = " ".repeat(Math.min(outputPad, Math.max(0, Math.floor((width - 1) / 2))));
+      return lines.map((line) => `${pad}${truncateToWidth(line, width - pad.length * 2, "…", true)}${pad}`);
+    },
+    invalidate() {},
+  };
 }
 
 export function createAgentWriteTool(): ToolDefinition<
@@ -280,7 +331,9 @@ export function createAgentWriteTool(): ToolDefinition<
         const legacy = { path: args.path ?? "", content: args.content ?? "" };
         return coreWrite.renderCall(legacy, theme, { ...ctx, args: legacy });
       }
-      return new Text(batchHeader("write", theme, Array.isArray(args?.files) ? args.files.length : undefined), 0, 0);
+      const title = theme.fg("toolTitle", theme.bold("write"));
+      const summary = Array.isArray(args?.files) ? `${args.files.length} batch entries` : "workspace batch";
+      return new Text(`${title} ${summary}`, 0, 0);
     },
     renderResult(result, options, theme, ctx) {
       if (!ctx.args?.files && coreWrite.renderResult) {
@@ -381,17 +434,21 @@ export function createAgentEditTool(): ToolDefinition<
         return coreEdit.renderCall(legacy, theme, { ...ctx, args: legacy });
       }
       const background = ctx.isPartial ? "toolPendingBg" : ctx.isError ? "toolErrorBg" : "toolSuccessBg";
-      const header = new Box(ctx.outputPad, 1, (text) => theme.bg(background, text));
-      header.addChild(
-        new Text(batchHeader("edit", theme, Array.isArray(args?.edits) ? args.edits.length : undefined), 0, 0),
-      );
-      return header;
+      const count = Array.isArray(args?.edits) ? args.edits.length : 0;
+      const summary = count > 0 ? `${count} ${count === 1 ? "replacement" : "replacements"}` : "batch";
+      const title = `${theme.fg("toolTitle", theme.bold("edit"))} ${theme.fg("muted", summary)}`;
+      return new Text(title, ctx.outputPad, 1, (text) => theme.bg(background, text));
     },
     renderResult(result, options, theme, ctx) {
       const legacy = legacyEditForRender(ctx.args, ctx.argsComplete);
       if (legacy && coreEdit.renderResult) {
         const details = result.details && "diff" in result.details ? result.details : undefined;
         return coreEdit.renderResult({ ...result, details }, options, theme, { ...ctx, args: legacy });
+      }
+      const details = result.details;
+      if (!options.isPartial && !ctx.isError && details && "ok" in details && details.ok) {
+        const expandKey = options.expanded ? "" : ctx.keyText("app.tools.expand");
+        return renderBatchEditResult(details.files, theme, options.expanded, ctx.outputPad, expandKey);
       }
       return new Text(batchResultText(result, options.expanded, ctx.isError), ctx.outputPad, 0);
     },

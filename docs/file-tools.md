@@ -77,6 +77,8 @@ All matches use the original text. Inserting lines in one replacement does not c
 
 The tool skips unchanged files. For each changed file, it returns a unified diff from Pi. It limits diffs to 8 KiB and 200 lines per file and 16 KiB per call. A shortened or omitted diff has `truncated: true`. Use `read` or `git diff` to see more. You do not submit patches to this tool.
 
+In the terminal, the collapsed result shows up to five changed files. For complete diffs, it shows counts of added and removed lines. It marks shortened or omitted diffs. Expand the result to see all changed paths and the available diffs in color.
+
 ### Select a repeated match
 
 When the same text occurs more than once, the batch returns `ambiguous_match`, `match_count`, and up to five candidates. Each candidate has a `match_at` value and a short source excerpt in `nearby` (`start_line` and `text`). Choose the intended occurrence and supply its coordinate:

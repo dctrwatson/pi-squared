@@ -1,6 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { generateUnifiedPatch } from "@earendil-works/pi-coding-agent";
 import { stripTerminalSequences, visibleWidth } from "@earendil-works/pi-tui";
+import { createAgentEditTool } from "../../extensions/agent-tools/file-tools.ts";
 
 const gitModule = await import("../../extensions/agent-tools/git.ts");
 const ghModule = await import("../../extensions/agent-tools/gh.ts");
@@ -10,6 +12,110 @@ const plainTheme = {
   bg: (_color, text) => text,
   bold: (text) => text,
 };
+
+const editTool = createAgentEditTool();
+const editRenderContext = { argsComplete: true, isError: false, outputPad: 1, keyText: () => "" };
+
+function renderBatchEdit(files, expanded, theme = plainTheme, context = editRenderContext) {
+  return editTool.renderResult(
+    { content: [], details: { ok: true, tool: "edit", files } },
+    { expanded, isPartial: false },
+    theme,
+    context,
+  );
+}
+
+function editFile(path, before = "old\n", after = "new\n") {
+  return { path, diff: generateUnifiedPatch(path, before, after), truncated: false };
+}
+
+test("batch edit shows per-file stats when collapsed and themed hunks when expanded", () => {
+  const files = [
+    editFile("src/main.ts", "-- old\nkeep\n", "++ new\t\u001b[2J\nmore\nkeep\n"),
+    editFile("src/removed.ts", "gone\n", ""),
+  ];
+  const args = { edits: [files[0], ...files].map(({ path }) => ({ path })) };
+  const context = {
+    ...editRenderContext,
+    args,
+    keyText: (id) => id === "app.tools.expand" ? "f8" : "",
+  };
+  const call = editTool.renderCall(args, plainTheme, context).render(120).join("\n");
+  assert.match(call, /\bedit\b.*\b3\b/);
+  const collapsed = renderBatchEdit(files, false, plainTheme, context).render(120);
+  assert.equal(collapsed.length, 3);
+  assert.match(collapsed[0], /\b2\b.*\bf8\b/);
+  assert.match(collapsed[1], /src\/main\.ts\s+\+2 -1/);
+  assert.match(collapsed[2], /src\/removed\.ts\s+\+0 -1/);
+  assert.doesNotMatch(collapsed.join("\n"), /@@/);
+
+  const colors = [];
+  const theme = {
+    ...plainTheme,
+    fg(color, text) {
+      colors.push([color, text]);
+      return text;
+    },
+  };
+  const expanded = renderBatchEdit(files, true, theme, context).render(120).map((line) => line.trimEnd()).join("\n");
+  assert.match(expanded, /src\/main\.ts[^\n]*\n\s*@@[^\n]*\n\s*--- old\n\s*\+\+\+ new\\t\\u001b\[2J/);
+  assert.match(expanded, /src\/removed\.ts[^\n]*\n\s*@@[^\n]*\n\s*-gone/);
+  assert.doesNotMatch(expanded, /\u001b|\bf8\b|(?:---|\+\+\+) src\//);
+  assert.ok(colors.some(([color, text]) => color === "toolDiffAdded" && text === "+more"));
+  assert.ok(colors.some(([color, text]) => color === "toolDiffRemoved" && text === "--- old"));
+});
+
+test("batch edit limits collapsed file rows, including on narrow terminals", () => {
+  const files = Array.from({ length: 7 }, (_, index) => editFile(`${"界".repeat(18)}/file-${index}.ts`));
+  const component = renderBatchEdit(files, false);
+  const wide = component.render(100);
+  assert.equal(wide.length, 7); // Summary, five file rows, and an overflow row.
+  assert.ok(wide[5].includes(files[4].path));
+  assert.ok(!wide.join("\n").includes(files[5].path));
+  assert.match(wide.at(-1), /\b2\b/);
+  const narrow = component.render(24);
+  assert.equal(narrow.length, wide.length);
+  assert.ok(narrow.every((line) => visibleWidth(line) <= 24));
+  assert.ok(stripTerminalSequences(narrow[1]).trimEnd().endsWith("…"));
+  assert.ok(renderBatchEdit(files, true).render(100).join("\n").includes(files.at(-1).path));
+});
+
+test("batch edit distinguishes omitted or shortened diffs from complete diffs", () => {
+  const partial = editFile("partial.txt");
+  const files = [
+    { ...partial, diff: partial.diff.split("\n").slice(0, 4).join("\n"), truncated: true },
+    { path: "omitted.txt", diff: "", truncated: true },
+  ];
+  const warnings = [];
+  const theme = {
+    ...plainTheme,
+    fg(color, text) {
+      if (color === "warning") warnings.push(text);
+      return text;
+    },
+  };
+  const summary = renderBatchEdit(files, false, theme).render(120).join("\n");
+  assert.match(summary, /partial\.txt/);
+  assert.match(summary, /omitted\.txt/);
+  assert.equal(warnings.length, 2);
+  assert.doesNotMatch(summary, /[+-]\d/);
+  const expanded = renderBatchEdit(files, true).render(120).join("\n");
+  assert.match(expanded, /-old/);
+  assert.doesNotMatch(expanded, /\+new/);
+  assert.match(expanded, /\bgit diff\b/);
+});
+
+test("batch edit does not show a diff shortcut when no files changed", () => {
+  const collapsed = renderBatchEdit([], false, plainTheme, {
+    ...editRenderContext,
+    keyText: () => "f8",
+  }).render(120);
+  const expanded = renderBatchEdit([], true).render(120);
+  assert.equal(collapsed.length, 1);
+  assert.ok(collapsed[0].trim());
+  assert.deepEqual(collapsed, expanded);
+  assert.doesNotMatch(collapsed[0], /\bf8\b|[+-]\d/);
+});
 
 for (const [name, createTool] of [
   ["git", gitModule.createAgentGitTool],
