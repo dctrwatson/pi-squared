@@ -215,14 +215,26 @@ function batchResultText(result: AgentToolResult<unknown>, expanded: boolean, is
   return safeRenderText(expanded || isError ? text : (text.split("\n", 1)[0] ?? ""));
 }
 
+function batchEditBackground(theme: Theme, isPartial: boolean, isError: boolean): (text: string) => string {
+  const color = isPartial ? "toolPendingBg" : isError ? "toolErrorBg" : "toolSuccessBg";
+  // Truncation resets all colors. Apply the background again after each reset.
+  const reset = "\x1b[0m";
+  return (text) =>
+    text
+      .split(reset)
+      .map((part) => theme.bg(color, part))
+      .join(reset);
+}
+
 function renderBatchEditResult(
   files: EditResult["files"],
   theme: Theme,
   expanded: boolean,
   outputPad: number,
   expandKey: string,
+  paintBackground: (text: string) => string,
 ): Component {
-  if (files.length === 0) return new Text(theme.fg("muted", "No files changed"), outputPad, 0);
+  if (files.length === 0) return new Text(theme.fg("muted", "No files changed"), outputPad, 0, paintBackground);
 
   const summary = theme.fg("toolOutput", `${files.length} ${files.length === 1 ? "file" : "files"} changed`);
   const hint = expandKey ? theme.fg("muted", ` · ${expandKey} to show diffs`) : "";
@@ -256,13 +268,14 @@ function renderBatchEditResult(
   }
   const remaining = files.length - shown.length;
   if (remaining > 0) lines.push(theme.fg("muted", `  … ${remaining} more`));
-  if (expanded) return new Text(lines.join("\n"), outputPad, 0);
+  if (expanded) return new Text(lines.join("\n"), outputPad, 0, paintBackground);
 
   // Keep one row per file even when a path is longer than the terminal width.
   return {
     render(width) {
       const pad = " ".repeat(Math.min(outputPad, Math.max(0, Math.floor((width - 1) / 2))));
-      return lines.map((line) => `${pad}${truncateToWidth(line, width - pad.length * 2, "…", true)}${pad}`);
+      const contentWidth = width - pad.length * 2;
+      return lines.map((line) => paintBackground(`${pad}${truncateToWidth(line, contentWidth, "…", true)}${pad}`));
     },
     invalidate() {},
   };
@@ -433,11 +446,10 @@ export function createAgentEditTool(): ToolDefinition<
       if (legacy && coreEdit.renderCall) {
         return coreEdit.renderCall(legacy, theme, { ...ctx, args: legacy });
       }
-      const background = ctx.isPartial ? "toolPendingBg" : ctx.isError ? "toolErrorBg" : "toolSuccessBg";
       const count = Array.isArray(args?.edits) ? args.edits.length : 0;
       const summary = count > 0 ? `${count} ${count === 1 ? "replacement" : "replacements"}` : "batch";
       const title = `${theme.fg("toolTitle", theme.bold("edit"))} ${theme.fg("muted", summary)}`;
-      return new Text(title, ctx.outputPad, 1, (text) => theme.bg(background, text));
+      return new Text(title, ctx.outputPad, 1, batchEditBackground(theme, ctx.isPartial, ctx.isError));
     },
     renderResult(result, options, theme, ctx) {
       const legacy = legacyEditForRender(ctx.args, ctx.argsComplete);
@@ -445,12 +457,13 @@ export function createAgentEditTool(): ToolDefinition<
         const details = result.details && "diff" in result.details ? result.details : undefined;
         return coreEdit.renderResult({ ...result, details }, options, theme, { ...ctx, args: legacy });
       }
+      const paintBackground = batchEditBackground(theme, ctx.isPartial, ctx.isError);
       const details = result.details;
       if (!options.isPartial && !ctx.isError && details && "ok" in details && details.ok) {
         const expandKey = options.expanded ? "" : ctx.keyText("app.tools.expand");
-        return renderBatchEditResult(details.files, theme, options.expanded, ctx.outputPad, expandKey);
+        return renderBatchEditResult(details.files, theme, options.expanded, ctx.outputPad, expandKey, paintBackground);
       }
-      return new Text(batchResultText(result, options.expanded, ctx.isError), ctx.outputPad, 0);
+      return new Text(batchResultText(result, options.expanded, ctx.isError), ctx.outputPad, 0, paintBackground);
     },
   };
 }

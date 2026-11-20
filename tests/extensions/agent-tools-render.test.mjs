@@ -117,6 +117,40 @@ test("batch edit does not show a diff shortcut when no files changed", () => {
   assert.doesNotMatch(collapsed[0], /\bf8\b|[+-]\d/);
 });
 
+test("the batch edit call and result share a full-width background", () => {
+  const colors = { toolPendingBg: "\x1b[43m", toolSuccessBg: "\x1b[42m", toolErrorBg: "\x1b[41m" };
+  const theme = { ...plainTheme, bg: (color, text) => `${colors[color]}${text}\x1b[49m` };
+  const file = editFile(`src/${"界".repeat(18)}/settings.ts`);
+  const args = { edits: [{ path: file.path, old_text: "old", new_text: "new" }] };
+  const width = 24;
+  for (const { color, isPartial, isError, content, details } of [
+    { color: "toolSuccessBg", details: { ok: true, tool: "edit", files: [file] } },
+    { color: "toolSuccessBg", details: { ok: true, tool: "edit", files: [] } },
+    { color: "toolPendingBg", isPartial: true, content: "Applying edits" },
+    { color: "toolErrorBg", isError: true, content: "File does not exist" },
+  ]) {
+    for (const expanded of [false, true]) {
+      const context = { ...editRenderContext, args, expanded, isPartial: !!isPartial, isError: !!isError };
+      const call = editTool.renderCall(args, theme, context).render(width);
+      const result = editTool.renderResult(
+        { content: content ? [{ type: "text", text: content }] : [], details },
+        { expanded, isPartial: !!isPartial },
+        theme,
+        context,
+      ).render(width);
+      assert.ok(result.length > 0);
+      for (const line of [...call, ...result]) {
+        assert.equal(visibleWidth(line), width);
+        let activeBackground = "";
+        for (const [part] of line.matchAll(/\x1b\[[0-9;]*m|[^\x1b]+/g)) {
+          if (part.startsWith("\x1b")) activeBackground = part;
+          else assert.equal(activeBackground, colors[color], `Unpainted text: ${JSON.stringify(part)}`);
+        }
+      }
+    }
+  }
+});
+
 for (const [name, createTool] of [
   ["git", gitModule.createAgentGitTool],
   ["gh", ghModule.createAgentGhTool],
