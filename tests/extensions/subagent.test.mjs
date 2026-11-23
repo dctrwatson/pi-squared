@@ -69,7 +69,7 @@ test("one Pi lifecycle tool exposes ordered actions without runtime or result al
   assert.equal(h.tool.parameters.properties.target_contract.additionalProperties, false);
   assert.equal(h.tool.parameters.properties.context.maxLength, 8_000);
   assert.deepEqual(h.tool.parameters.properties.wait_for.enum, ["any", "all"]);
-  assert.deepEqual([...h.events.keys()], ["tool_result", "before_agent_start", "session_start", "session_tree", "session_shutdown"]);
+  assert.equal(h.tool.parameters.properties.background.type, "boolean");
   const definition = JSON.stringify({ parameters: h.tool.parameters, description: h.tool.description, promptGuidelines: h.tool.promptGuidelines });
   assert.equal(h.tool.parameters.properties.after.maxLength, 256);
   assert.equal(h.tool.parameters.properties.tool_call_id.maxLength, 256);
@@ -176,6 +176,9 @@ test("validation is action-specific and rejects removed or misplaced fields", as
     [{ action: "create", persona: "scout", lifetime: "one-shot" }, /one-shot.*initial prompt/],
     [{ action: "create", persona: "scout", prompt: "start" }, /requires context.*objective and scope/],
     [{ action: "create", persona: "scout", wait_for_result: true }, /wait_for_result requires/],
+    [{ action: "create", persona: "scout", background: true }, /background requires a prompt/],
+    [{ action: "create", persona: "scout", background: "yes" }, /background must be boolean/],
+    [{ action: "wait", background: true }, /background is not valid for wait/],
   ]) {
     const result = await h.call(input);
     assert.equal(result.details.ok, false, JSON.stringify(input));

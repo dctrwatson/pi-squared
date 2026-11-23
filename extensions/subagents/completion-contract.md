@@ -65,7 +65,7 @@ DETAILS_AVAILABLE: 1. Findings; 2. Validation; 3. Failed alternatives
 
 Omit the marker when no sections remain or an exact output format forbids it. Length alone is not a blocker. Do not create artifacts solely to shorten a report.
 
-A parent `wait` has one global 16 KiB and 400-line inline limit, including all requested run metadata. It returns complete reports only. When the aggregate does not fit, it returns IDs, outcomes, and an index request without partial report bodies. The parent prompts the same child for an overview/index, then named or narrower sections. A notice is not evidence that the parent received the report.
+Each parent `wait` response or automatic result batch has a 16 KiB and 400-line inline limit, including run metadata. It contains complete report bodies only. If they do not fit, the parent receives IDs, outcomes, and instructions to read the saved reports without starting another child turn. A notice is not evidence that the parent received the report body.
 
 Blocked, failed, interrupted, incomplete, large, and `DETAILS_AVAILABLE` one-shots retain task context. Keep the child until the parent has the required evidence. A normal task or persistent child does not stop merely because it returned a report. Repeatable waits do not rerun work or charge usage again. Parent details contain bounded run references and summaries, not unlimited report history.
 

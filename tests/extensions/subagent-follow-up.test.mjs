@@ -9,7 +9,7 @@ import { Type } from "typebox";
 import subagents from "../../extensions/subagents/index.ts";
 import { createCodemodeExtension } from "../../node_modules/@earendil-works/pi-coding-agent/dist/extensions/codemode/index.js";
 
-async function harness(t, { holdRun = false, codemode = false, reportResult = "Review findings" } = {}) {
+async function harness(t, { holdRun = false, codemode = false, reportResult = "Review findings", reportOutcome = "completed" } = {}) {
   const cwd = await mkdtemp(join(tmpdir(), "pi-subagent-follow-up-"));
   t.after(() => rm(cwd, { recursive: true, force: true }));
   const personaDirectory = join(cwd, "personas");
@@ -17,7 +17,16 @@ async function harness(t, { holdRun = false, codemode = false, reportResult = "R
   await writeFile(join(personaDirectory, "reviewer.md"), "---\nname: reviewer\ndescription: Review assigned work\n---\nReview only assigned work.\n");
   let sequence = 0;
   let nestedMode = "complete";
-  let settle;
+  const settleRun = new Map();
+  const runStarted = new Map();
+  const started = (index) => {
+    if (!runStarted.has(index)) runStarted.set(index, Promise.withResolvers());
+    return runStarted.get(index);
+  };
+  const joins = [];
+  const joining = Promise.withResolvers();
+  const notifications = [];
+  const notified = Promise.withResolvers();
   const backendFactory = (callbacks) => ({
     runtime: "pi", displayName: "Offline Pi",
     capabilities: { extensionUi: false, steering: true, queuedFollowUp: false, modelControls: false,
@@ -27,12 +36,14 @@ async function harness(t, { holdRun = false, codemode = false, reportResult = "R
     async prompt() {
       const run = { runtime: "pi", id: `offline-${++sequence}` };
       callbacks.onEvent({ type: "run_started", run });
-      settle = () => callbacks.onEvent({ type: "run_settled", run });
+      const settle = () => callbacks.onEvent({ type: "run_settled", run });
+      settleRun.set(sequence, settle);
+      started(sequence).resolve();
       if (!holdRun) settle();
       return { run };
     },
     async steer() {},
-    async getRunCompletion() { return { text: reportResult, report: { outcome: "completed", summary: "Review complete", result: reportResult }, responseProduced: true, stopReason: "toolUse" }; },
+    async getRunCompletion() { return { text: reportResult, report: { outcome: reportOutcome, summary: "Review complete", result: reportResult }, responseProduced: true, stopReason: "toolUse" }; },
   });
   const settingsManager = SettingsManager.inMemory({ compaction: { enabled: false }, retry: { enabled: false }, images: { autoResize: false }, defaultTools: codemode ? ["+codemode"] : [] });
   const resourceLoader = new DefaultResourceLoader({ cwd, agentDir: join(cwd, "agent"), settingsManager,
@@ -76,7 +87,15 @@ async function harness(t, { holdRun = false, codemode = false, reportResult = "R
     modelRuntime, sessionManager: SessionManager.create(cwd, join(cwd, "sessions")), model: provider.getModel() });
   t.after(() => session.dispose());
   const errors = [];
-  await session.bindExtensions({ mode: "print", onError: (error) => errors.push(error) });
+  await session.bindExtensions({ mode: "tui", onError: (error) => errors.push(error), uiContext: {
+    notify(message) { notifications.push(message); notified.resolve(message); },
+    setStatus(key, value) {
+      if (key === "subagent-join") {
+        joins.push(value);
+        if (value) joining.resolve();
+      }
+    },
+  } });
   const call = async (toolName, input, expectedError = false) => {
     provider.setResponses([
       fauxAssistantMessage(fauxToolCall(toolName, input), { stopReason: "toolUse" }),
@@ -88,7 +107,9 @@ async function harness(t, { holdRun = false, codemode = false, reportResult = "R
     assert.equal(result.isError, expectedError, JSON.stringify(result));
     return result;
   };
-  return { session, call, provider, prompts: () => sequence, settle: () => settle(), setNestedMode(value) { nestedMode = value; } };
+  return { session, call, provider, errors, joins, joining: joining.promise, notifications, notified: notified.promise,
+    prompts: () => sequence, started: (index) => started(index).promise, settle: (index = sequence) => settleRun.get(index)(),
+    setNestedMode(value) { nestedMode = value; } };
 }
 
 for (const toolName of ["subagent", "nested_subagent"]) {
@@ -122,7 +143,7 @@ test("offline SDK restores a nested delivery receipt only with its saved outer r
 
 test("offline SDK rejects a wait and follow-up inside one nested call", async (t) => {
   const h = await harness(t);
-  const first = await h.call("subagent", { action: "create", persona: "reviewer", prompt: "Review the work" });
+  const first = await h.call("subagent", { action: "create", persona: "reviewer", prompt: "Review the work", background: true });
   h.setNestedMode("same-turn");
   const result = await h.call("nested_subagent", { action: "wait", run_ids: [first.details.run_id] });
   assert.equal(result.details.ok, false, result.content[0].text);
@@ -151,7 +172,7 @@ test("offline SDK accepts report text when Pi normalizes a sibling image", async
 
 test("offline SDK rejects a direct report removed by a later hook", async (t) => {
   const h = await harness(t);
-  const first = await h.call("subagent", { action: "create", persona: "reviewer", prompt: "Review the work" });
+  const first = await h.call("subagent", { action: "create", persona: "reviewer", prompt: "Review the work", background: true });
   h.setNestedMode("direct-redact");
   await h.call("subagent", { action: "wait", run_ids: [first.details.run_id] });
   h.setNestedMode("complete");
@@ -175,7 +196,7 @@ test("offline SDK accepts a complete report returned as a JSON string", async (t
 for (const mode of ["omit", "throw", "redact"]) {
   test(`offline SDK rejects a nested wait whose outer result uses ${mode}`, async (t) => {
     const h = await harness(t);
-    const first = await h.call("subagent", { action: "create", persona: "reviewer", prompt: "Review the work" });
+    const first = await h.call("subagent", { action: "create", persona: "reviewer", prompt: "Review the work", background: true });
     h.setNestedMode(mode);
     await h.call("nested_subagent", { action: "wait", run_ids: [first.details.run_id] }, mode === "throw");
     const request = { action: "prompt", id: first.details.child_id, prompt: "Review the integration", wait_for_result: true };
@@ -190,7 +211,7 @@ for (const mode of ["omit", "throw", "redact"]) {
 
 test("offline SDK rejects follow-up calls issued with an unread wait result", async (t) => {
   const h = await harness(t);
-  const first = await h.call("subagent", { action: "create", persona: "reviewer", prompt: "Review the assigned work" });
+  const first = await h.call("subagent", { action: "create", persona: "reviewer", prompt: "Review the assigned work", background: true });
   const childId = first.details.child_id;
   const runId = first.details.run_id;
   h.provider.setResponses([
@@ -229,7 +250,7 @@ test("purpose defaults use the initial prompt or persona description and remain 
 
 test("send warns that a correction can replace a report in the same active run", async (t) => {
   const h = await harness(t, { holdRun: true });
-  const first = await h.call("subagent", { action: "create", persona: "reviewer", prompt: "Review the work" });
+  const first = await h.call("subagent", { action: "create", persona: "reviewer", prompt: "Review the work", background: true });
   await new Promise(setImmediate);
   const sent = await h.call("subagent", { action: "send", id: first.details.run_id, prompt: "Return the full corrected report" });
   assert.equal(sent.details.ok, true, sent.content[0].text);
@@ -248,4 +269,158 @@ test("native codemode parses and prints a Unicode report with one output item an
   const outputs = result.content.filter((block) => block.type === "text");
   assert.equal(result.details.calls.length, 1, "one report read and one text call deliver the complete decoded report");
   assert.deepEqual(JSON.parse(outputs.at(-1).text), { outcome: "completed", summary: "Review complete", result: reportResult });
+});
+
+function completionEntries(session) {
+  return session.sessionManager.getBranch().filter((entry) => entry.type === "custom_message" && entry.customType === "subagent-completion");
+}
+
+function createReview(prompt, options = {}) {
+  return fauxToolCall("subagent", { action: "create", persona: "reviewer", prompt, ...options });
+}
+
+test("Pi does independent work, discards an early answer, and joins all required runs without polling", { timeout: 5_000 }, async (t) => {
+  const h = await harness(t, { holdRun: true });
+  const draft = "An answer written before either child finishes";
+  const finished = "An answer that uses the two reports";
+  const ended = [];
+  const settled = [];
+  h.session.subscribe((event) => {
+    if (event.type === "message_end" && event.message.role === "assistant") ended.push(event.message);
+    if (event.type === "agent_settled") settled.push(event);
+  });
+  h.provider.setResponses([
+    fauxAssistantMessage([createReview("Review alpha"), createReview("Review beta")], { stopReason: "toolUse" }),
+    fauxAssistantMessage(fauxToolCall("subagent", { action: "list", kind: "personas" }), { stopReason: "toolUse" }),
+    fauxAssistantMessage(draft),
+    (context) => {
+      const modelInput = JSON.stringify(context.messages);
+      assert.doesNotMatch(modelInput, new RegExp(draft));
+      assert.equal(modelInput.split("Review findings").length - 1, 2);
+      return fauxAssistantMessage(finished);
+    },
+  ]);
+  const parent = h.session.prompt("Review both changes and collect their evidence.");
+  await h.joining;
+  await h.started(2);
+  assert.equal(h.prompts(), 2);
+  assert.equal(h.provider.state.callCount, 3);
+  assert.equal(h.session.isIdle, false);
+  assert.deepEqual(ended.at(-1).content, []);
+  assert.match(h.session.messages.findLast((message) => message.role === "toolResult").content[0].text, /reviewer/);
+  h.settle(1);
+  await new Promise(setImmediate);
+  assert.equal(h.provider.state.callCount, 3);
+  assert.deepEqual(settled, []);
+  h.settle(2);
+  await parent;
+  assert.equal(h.provider.state.callCount, 4);
+  assert.equal(settled.length, 1);
+  assert.equal(completionEntries(h.session).length, 1);
+  assert.equal(completionEntries(h.session)[0].details.runIds.length, 2);
+  assert.equal(h.joins.at(-1), undefined);
+  assert.deepEqual(h.session.messages.at(-1).content, [{ type: "text", text: finished }]);
+  assert.deepEqual(h.errors, []);
+});
+
+test("Pi delivers a finished run on a natural tool boundary and accepts a follow-up", { timeout: 5_000 }, async (t) => {
+  const h = await harness(t, { holdRun: true });
+  const independent = Promise.withResolvers();
+  let childId;
+  h.session.subscribe((event) => {
+    if (event.type === "message_end" && event.message.role === "toolResult" && event.message.details?.action === "create") {
+      childId = event.message.details.child_id;
+    }
+  });
+  h.provider.setResponses([
+    fauxAssistantMessage(createReview("Review the first change"), { stopReason: "toolUse" }),
+    async () => {
+      await independent.promise;
+      return fauxAssistantMessage(fauxToolCall("subagent", { action: "list", kind: "personas" }), { stopReason: "toolUse" });
+    },
+    (context) => {
+      assert.match(JSON.stringify(context.messages), /Review findings/);
+      return fauxAssistantMessage(fauxToolCall("subagent", { action: "prompt", id: childId, prompt: "Review the integration", wait_for_result: true }), { stopReason: "toolUse" });
+    },
+    fauxAssistantMessage("Finished reviews."),
+  ]);
+  const parent = h.session.prompt("Review the change before continuing.");
+  await h.started(1);
+  h.settle(1);
+  await new Promise(setImmediate);
+  independent.resolve();
+  await h.started(2);
+  h.settle(2);
+  await parent;
+  assert.equal(h.provider.state.callCount, 4);
+  assert.equal(h.prompts(), 2);
+  assert.equal(completionEntries(h.session).length, 1, "the explicit wait must not duplicate the automatic report");
+  assert.deepEqual(h.joins, []);
+  assert.deepEqual(h.errors, []);
+});
+
+test("background completion notifies the human without continuing the parent", { timeout: 5_000 }, async (t) => {
+  const h = await harness(t, { holdRun: true });
+  const started = await h.call("subagent", { action: "create", persona: "reviewer", prompt: "Review for later", background: true });
+  assert.ok(started.details.ok);
+  assert.equal(h.session.isIdle, true);
+  await h.started(1);
+  h.settle();
+  assert.ok((await h.notified).includes(started.details.run_id));
+  assert.equal(h.notifications.length, 1);
+  assert.deepEqual(h.joins, []);
+  assert.equal(completionEntries(h.session).length, 0);
+  assert.equal(h.provider.state.callCount, 2);
+  assert.equal(h.session.isIdle, true);
+  const report = await h.call("subagent", { action: "wait", run_ids: [started.details.run_id] });
+  assert.match(report.content[0].text, /Review findings/);
+});
+
+test("Escape stops the automatic join without cancelling the child or waking the parent later", { timeout: 5_000 }, async (t) => {
+  const h = await harness(t, { holdRun: true });
+  h.provider.setResponses([
+    fauxAssistantMessage(createReview("Review prior to interruption"), { stopReason: "toolUse" }),
+    fauxAssistantMessage("A premature answer"),
+  ]);
+  const parent = h.session.prompt("Review this change.");
+  await h.joining;
+  const runId = h.session.messages.findLast((message) => message.role === "toolResult").details.run_id;
+  await h.session.abort();
+  await parent;
+  assert.equal(h.session.isIdle, true);
+  assert.equal(completionEntries(h.session).length, 0);
+  assert.equal(h.joins.at(-1), undefined);
+  await h.started(1);
+  h.settle();
+  await new Promise(setImmediate);
+  assert.equal(h.provider.state.callCount, 2);
+  const report = await h.call("subagent", { action: "wait", run_ids: [runId] });
+  assert.equal(report.details.runs[0].state, "completed");
+  assert.deepEqual(h.errors, []);
+});
+
+test("a large blocked result is delivered as a saved-report notice without a rerun", { timeout: 5_000 }, async (t) => {
+  const reportResult = `BLOCKED: Insufficient data\nNEEDS: More data\n${"large report body\n".repeat(1_000)}`;
+  const h = await harness(t, { holdRun: true, reportResult, reportOutcome: "blocked" });
+  h.provider.setResponses([
+    fauxAssistantMessage(createReview("Review a blocked change", { lifetime: "one-shot" }), { stopReason: "toolUse" }),
+    fauxAssistantMessage("An answer without the required result"),
+    (context) => {
+      const modelInput = JSON.stringify(context.messages);
+      assert.match(modelInput, /state=blocked/);
+      assert.doesNotMatch(modelInput, /large report body/);
+      return fauxAssistantMessage("The review was blocked.");
+    },
+  ]);
+  const parent = h.session.prompt("Review the change.");
+  await h.joining;
+  await h.started(1);
+  h.settle();
+  await parent;
+  assert.equal(h.provider.state.callCount, 3);
+  assert.equal(h.prompts(), 1);
+  const completion = completionEntries(h.session)[0];
+  const report = await h.call("subagent", { action: "report", id: completion.details.runIds[0] });
+  assert.equal(report.details.page.outcome, "blocked");
+  assert.match(report.details.page.data, /large report body/);
 });

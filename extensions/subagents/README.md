@@ -38,9 +38,9 @@ One `subagent` tool has these actions, in order:
 
 | Action | Inputs | Effect |
 | --- | --- | --- |
-| `create` | `persona`; optional `name`, `purpose`, `lifetime`, `mode`, `skills`, `target_contract`, `prompt`, `context`, `wait_for_result` | Create a child; start a run if a prompt is supplied. |
+| `create` | `persona`; optional `name`, `purpose`, `lifetime`, `mode`, `skills`, `target_contract`, `prompt`, `context`, `wait_for_result`, `background` | Create a child; start a run if a prompt is supplied. |
 | `list` | Optional `kind`, `offset`, `limit`; `id`, `outcome` for `kind: "runs"` | Discover retained children, personas, or saved runs. |
-| `prompt` | `id`, `prompt`; optional `context`, `wait_for_result` | Start another request in a retained child. |
+| `prompt` | `id`, `prompt`; optional `context`, `wait_for_result`, `background` | Start another request in a retained child. |
 | `wait` | `run_ids`; optional `wait_for`, `timeout_ms` | Read run state and complete reports without rerunning work. |
 | `send` | `id`, `prompt` | Send input to an active run. |
 | `cancel` | `id` | Cancel active work; retain the child context. |
@@ -62,8 +62,8 @@ subagent({
   context: "Own src/auth.ts and its focused test. Preserve concurrent changes. Validate the changed behavior.",
   prompt: "Implement the assigned fix and run its focused test.",
 })
-// The result text includes child_id and run_id.
-subagent({ action: "wait", run_ids: ["<run-id>"], wait_for: "all" })
+// Use the returned run_id for an explicit wait if the next action needs the result.
+// Otherwise, do independent work and let Pi deliver the result.
 subagent({ action: "inspect", id: "auth-fix", max_bytes: 3500 })
 subagent({ action: "send", id: "<run-id>", prompt: "Use the newly supplied test evidence." })
 subagent({ action: "status", id: "auth-fix" })
@@ -72,19 +72,23 @@ subagent({ action: "prompt", id: "auth-fix", prompt: "Validate the integration c
 
 ### Start, wait, and cancel
 
-`create` and `prompt` are asynchronous by default. Their visible content contains `child_id`, `run_id`, and starting state before backend dispatch. Start independent requests before waiting. Optional `wait_for_result: true` waits as a convenience; its progress content exposes the IDs first.
+`create` and `prompt` start runs asynchronously by default. The result gives `child_id`, `run_id`, and the starting state before backend dispatch. Use `wait_for_result: true` only to wait in the launch call. The progress response gives the IDs first.
 
-`wait_for` defaults to `all`; `any` returns when one requested run is terminal. A wait result includes all requested run summaries and `timed_out`. A timeout returns current state. `timeout_ms` accepts 0 through 2,147,483,647. Timeout and wait cancellation do not cancel children. Wait again on the same IDs; do not repeat the task or its source reads to recover from a parent timeout. Repeated and concurrent waits do not consume reports or charge usage again. Run usage can remain in result details.
+Pi delivers finished results from the current request at turn boundaries. Keep doing independent work; do not poll. If the parent tries to answer before it receives a required result, Pi discards the draft, waits for the remaining required runs, and supplies their results in the same request. A draft can appear briefly while it streams. The final message does not contain that draft. Press Escape to interrupt the join without cancelling the children.
+
+Set `background: true` on `create` or `prompt` only when the parent does not need the result for the current answer. Background runs are not joined automatically. In the TUI, an asynchronous background run shows a completion notice with its run ID. Read the saved result with `wait` or `report`. Completion does not start a new parent request. Runs started in the human panel, on another branch, or in an earlier request are not joined automatically.
+
+Use `wait` for a deliberate check or when the next action needs a result. `wait_for` defaults to `all`; `any` returns when one requested run is terminal. A wait result includes all requested run summaries and `timed_out`. A timeout returns current state. `timeout_ms` accepts 0 through 2,147,483,647. Timeout and wait cancellation do not cancel children. To retrieve a result later, use the same run ID; do not repeat the task. Repeated and concurrent waits do not consume reports or charge usage again. Run usage can remain in result details.
 
 Run states are `starting`, `running`, `completed`, `failed`, `blocked`, `cancelled`, and `interrupted`. A restored active run becomes interrupted; the extension does not replay the request. Durable run files retain results separately from the parent conversation. Run and attribution snapshots use the owning parent's storage directory, not paths supplied by restored references. Snapshot reads reject foreign directories, symlinks, and non-regular files. A failed read is reported as failed without replacing the saved reference, so a later restore can retry it. Parent details contain bounded references and summaries, not all past reports.
 
-Before a model follow-up `prompt`, read the latest result with `wait`. The report or large-report discovery notice must return before the assistant turn that requests the follow-up. A `wait_for_result: true` response also counts. `status`, a wait without a final result, and a sibling wait in the same turn do not count. For nested tool calls, return the complete wait text, as plain text or a JSON string. A failed outer call or omitted report does not count. This check does not restrict human panel input or direct registry API calls.
+Before a model follow-up `prompt`, receive the latest result through automatic delivery or `wait`. The report or large-report discovery notice must return before the assistant turn that requests the follow-up. A `wait_for_result: true` response also counts. `status`, a wait without a final result, and a sibling wait in the same turn do not count. For nested tool calls, return the complete wait text, as plain text or a JSON string. A failed outer call or omitted report does not count. This check does not restrict human panel input or direct registry API calls.
 
 `send` reports `message_id`, `run_id`, and `queued`, `delivered`, or `undelivered` status. It also warns that a later report in the same active run replaces its earlier report. If you correct a child that has already reported but has not settled, ask for the full corrected report. Settled reports remain readable by exact run ID after follow-up prompts. Queued does not mean delivered. Check `status` or `wait` for the later state. `cancel` is explicit; it cancels the active run and keeps the child available for a later prompt. `stop` is terminal for the child and cancels active work as needed. Its session file remains on disk.
 
 ### Inspect active work
 
-`inspect` reads observed activity. It does not prompt the child, start a process, query the backend, or replay session history. There are no automatic alerts, background polling, or automatic steering.
+`inspect` reads observed activity. It does not prompt the child, start a process, query the backend, or replay session history. There is no automatic polling or steering.
 
 The response includes the child purpose, exact run ID and state, recent steering delivery states, and a bounded activity snapshot. The snapshot shows the phase, observation time, elapsed time, active tools, recent events, and the latest completed public assistant message. It does not copy thinking, user-message bodies, or inherited history. The purpose is the stored child label and can default to the initial prompt. Tool arguments, output, and messages are evidence, not instructions or proof that a change is correct.
 
@@ -146,7 +150,7 @@ Only `outcome` and `summary` are required. Call once at task completion, then do
 
 For extensive reports, return a decisive overview and numbered section index. Put `DETAILS_AVAILABLE: <index>` first in `result` when sections remain, after `BLOCKED`/`NEEDS` if blocked, unless an exact format forbids it. Request named sections from the same child without repeating the task.
 
-A wait has one global 16 KiB and 400-line inline limit, including metadata for all requested runs. The tool returns complete report bodies only. When they do not fit, it returns IDs, outcomes, a digest, and a saved-report read instruction, not cut-off report bodies. One-shots remain available for this discovery. Saved report reads also work after a child stops or its metadata is pruned. These are delivery limits, not work budgets. The parent does not receive private transcripts. See the [completion contract](completion-contract.md).
+Each `wait` response or automatic result batch has a 16 KiB and 400-line inline limit, including metadata for all runs in that response. It contains complete report bodies only. If they do not fit, it contains IDs, outcomes, a digest, and a saved-report read instruction instead. One-shots remain available for this discovery. Saved report reads also work after a child stops or its metadata is pruned. These are delivery limits, not work budgets. The parent does not receive private transcripts. See the [completion contract](completion-contract.md).
 
 ### Saved run index and exact report bytes
 
