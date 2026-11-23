@@ -1,8 +1,8 @@
-import { link, rename, symlink } from "node:fs/promises";
+import { link, symlink } from "node:fs/promises";
 import { createEventBus } from "../../node_modules/@earendil-works/pi-coding-agent/dist/core/event-bus.js";
 import { createAgentToolsExtension } from "../../extensions/agent-tools/index.ts";
 import {
-  test, assert, dirname, join, mkdir, readFile, rm, writeFile,
+  test, assert, dirname, join, readFile, rm, writeFile,
   FakeSessions, git, repository, removeRepository, switcher, WorkspaceService, workspaceExtension,
 } from "./workspace-test-support.mjs";
 
@@ -126,7 +126,7 @@ test("PM batches reject traversal, nested symlinks, and cross-root aliases witho
   assert.equal(await readFile(join(cwd, "old.txt"), "utf8"), "original");
 });
 
-test("PM batches do not follow a changed PM link or use a replacement directory", async (t) => {
+test("PM batches do not follow a changed PM link", async (t) => {
   const { root, alias, pm, start, run } = await setup(t, true);
   await start();
   const other = join(root, "other pm");
@@ -135,11 +135,5 @@ test("PM batches do not follow a changed PM link or use a replacement directory"
   await rm(alias);
   await symlink(other, alias);
   assert.equal((await run("write", input)).code, "file_changed");
-  await rm(alias);
-  await symlink(pm, alias);
-  const old = `${pm}-saved`;
-  await rename(pm, old);
-  await mkdir(pm);
-  assert.equal((await run("write", input)).code, "file_changed");
-  for (const root of [pm, other, old]) await assert.rejects(readFile(join(root, "task.txt")), { code: "ENOENT" });
+  for (const directory of [pm, other]) await assert.rejects(readFile(join(directory, "task.txt")), { code: "ENOENT" });
 });

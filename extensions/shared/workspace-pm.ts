@@ -7,8 +7,6 @@ export interface WorkspacePmRoot {
   readonly source: string;
   readonly alias: string;
   readonly root: string;
-  readonly dev: bigint;
-  readonly ino: bigint;
 }
 
 interface WorkspacePmRequest {

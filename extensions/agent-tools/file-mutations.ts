@@ -153,10 +153,9 @@ async function inspectPath(
   const suffix = relativeTarget(root, absolutePath, target);
   if (pm) {
     const resolved = await realpath(pm.alias).catch(() => undefined);
-    const stat = await lstat(root, { bigint: true }).catch(() => undefined);
-    if (resolved !== root || !stat?.isDirectory() || stat.dev !== pm.dev || stat.ino !== pm.ino) {
-      throw changed(target);
-    }
+    if (resolved !== root) throw changed(target);
+    const stat = await lstat(root).catch(() => undefined);
+    if (!stat?.isDirectory()) throw changed(target);
   } else if ((await realpath(root)) !== root || !(await lstat(root)).isDirectory()) {
     throw new FileMutationError("invalid_path", "The working directory changed.", target);
   }

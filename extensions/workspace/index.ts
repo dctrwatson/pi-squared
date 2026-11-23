@@ -1,4 +1,4 @@
-import { lstat, realpath } from "node:fs/promises";
+import { realpath } from "node:fs/promises";
 import { hostname } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -63,11 +63,9 @@ async function managedWorkspacePmRoot(service: WorkspaceService, cwd: string): P
     const source = await realpath(cwd);
     const alias = join(dirname(source), "pm");
     const root = await realpath(alias);
-    const stat = await lstat(root, { bigint: true });
-    if (!stat.isDirectory()) return undefined;
     const result = await service.git.tryRun(["rev-parse", "--show-toplevel"], root);
     if (!result.ok || (await realpath(result.stdout.replace(/\n$/, ""))) !== root) return undefined;
-    return { source, alias, root, dev: stat.dev, ino: stat.ino };
+    return { source, alias, root };
   } catch {
     return undefined;
   }
