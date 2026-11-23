@@ -4,6 +4,7 @@ import { type BigIntStats, constants } from "node:fs";
 import { link, lstat, mkdir, open, realpath, rename, unlink } from "node:fs/promises";
 import { dirname, isAbsolute, join, relative, sep } from "node:path";
 import { withFileMutationQueue } from "@earendil-works/pi-coding-agent";
+import { WORKSPACE_PM_PREFIX, type WorkspacePmRoot } from "../shared/workspace-pm.ts";
 
 export const MAX_FILE_BYTES = 1024 * 1024;
 export const MAX_FILE_BATCH_ENTRIES = 32;
@@ -32,6 +33,7 @@ export interface FileEntry {
 export interface FileTarget extends FileEntry {
   absolutePath: string;
   root: string;
+  pm?: WorkspacePmRoot;
 }
 
 export interface FileSnapshot {
@@ -100,7 +102,7 @@ function alreadyExists(entry: FileEntry): FileMutationError {
   return new FileMutationError("already_exists", "The file already exists.", entry);
 }
 
-function targetPath(root: string, entry: FileEntry): string {
+function resolveTarget(root: string, entry: FileEntry, getPm?: () => WorkspacePmRoot | undefined): FileTarget {
   const path = entry.path.startsWith("@") ? entry.path.slice(1) : entry.path;
   if (Buffer.byteLength(entry.path) > MAX_PATH_BYTES) {
     throw new FileMutationError("limit_exceeded", `The path exceeds ${MAX_PATH_BYTES} bytes.`, entry);
@@ -108,7 +110,9 @@ function targetPath(root: string, entry: FileEntry): string {
   if (path.endsWith(sep) || path.endsWith(`${sep}.`)) {
     throw new FileMutationError("invalid_path", "The path must not end with a directory component.", entry);
   }
-  const parts = path.split(sep).filter((part) => part !== "" && part !== ".");
+  const isPm = path.startsWith(WORKSPACE_PM_PREFIX);
+  const suffix = isPm ? path.slice(WORKSPACE_PM_PREFIX.length) : path;
+  const parts = suffix.split(sep).filter((part) => part !== "" && part !== ".");
   if (isAbsolute(path) || !path.isWellFormed() || parts.length === 0 || parts.includes("..")) {
     throw new FileMutationError(
       "invalid_path",
@@ -119,7 +123,18 @@ function targetPath(root: string, entry: FileEntry): string {
   if (/[\p{Cc}\p{Zl}\p{Zp}]/u.test(path)) {
     throw new FileMutationError("invalid_path", "The path contains a control character or line separator.", entry);
   }
-  return join(root, ...parts);
+  if (isPm) {
+    const pm = getPm?.();
+    if (!pm || pm.source !== root) {
+      throw new FileMutationError(
+        "invalid_path",
+        "Use '../pm/' only from the source directory of an active managed workspace with a PM repository.",
+        entry,
+      );
+    }
+    return { ...entry, root: pm.root, absolutePath: join(pm.root, ...parts), pm };
+  }
+  return { ...entry, root, absolutePath: join(root, ...parts) };
 }
 
 function relativeTarget(root: string, path: string, entry: FileEntry): string {
@@ -134,9 +149,15 @@ async function inspectPath(
   target: FileTarget,
   canonicalize = false,
 ): Promise<{ path: string; stat: BigIntStats | null }> {
-  const { root, absolutePath } = target;
+  const { root, absolutePath, pm } = target;
   const suffix = relativeTarget(root, absolutePath, target);
-  if ((await realpath(root)) !== root || !(await lstat(root)).isDirectory()) {
+  if (pm) {
+    const resolved = await realpath(pm.alias).catch(() => undefined);
+    const stat = await lstat(root, { bigint: true }).catch(() => undefined);
+    if (resolved !== root || !stat?.isDirectory() || stat.dev !== pm.dev || stat.ino !== pm.ino) {
+      throw changed(target);
+    }
+  } else if ((await realpath(root)) !== root || !(await lstat(root)).isDirectory()) {
     throw new FileMutationError("invalid_path", "The working directory changed.", target);
   }
   const parts = suffix.split(sep);
@@ -289,6 +310,7 @@ export async function runFileMutationBatch<T>(
   entries: readonly FileEntry[],
   signal: AbortSignal | undefined,
   plan: (targets: readonly FileTarget[]) => Promise<{ files: readonly PlannedFile[]; result: T }>,
+  getPm?: () => WorkspacePmRoot | undefined,
 ): Promise<T> {
   checkCancelled(signal);
   if (entries.length === 0) throw new FileMutationError("invalid_input", "Supply at least one file entry.");
@@ -315,10 +337,10 @@ export async function runFileMutationBatch<T>(
   const checkMissingAliases = process.platform === "darwin";
   for (const entry of entries) {
     checkCancelled(signal, entry);
-    const target = { ...entry, root: canonicalRoot, absolutePath: targetPath(canonicalRoot, entry) };
+    const target = resolveTarget(canonicalRoot, entry, getPm);
     try {
       const { path, stat } = await inspectPath(target, true);
-      relativeTarget(canonicalRoot, path, target);
+      relativeTarget(target.root, path, target);
       target.absolutePath = path;
       if (stat) {
         // Replacing one hard link changes the snapshot of the other links.
@@ -343,7 +365,7 @@ export async function runFileMutationBatch<T>(
     if (!distinct.has(target.absolutePath)) distinct.set(target.absolutePath, target);
   }
   for (const target of distinct.values()) {
-    for (let parent = dirname(target.absolutePath); parent !== canonicalRoot; parent = dirname(parent)) {
+    for (let parent = dirname(target.absolutePath); parent !== target.root; parent = dirname(parent)) {
       if (distinct.has(parent) || (checkMissingAliases && foldedMissing.has(foldMissingPath(parent)))) {
         throw new FileMutationError("invalid_path", "A target file cannot be a parent of another target.", target);
       }
@@ -365,9 +387,10 @@ export async function runFileMutationBatch<T>(
     const { files, result } = await plan(targets);
     checkCancelled(signal);
     // One bounded original and final per target limits the accepted payload to 64 MiB.
+    const resolvedTargets = new Set(targets);
     const planned = new Set<string>();
     for (const { target, text } of files) {
-      if (target.root !== canonicalRoot || !distinct.has(target.absolutePath)) {
+      if (!resolvedTargets.has(target)) {
         throw new FileMutationError("invalid_input", "The plan contains an unknown file target.", target);
       }
       if (planned.has(target.absolutePath)) {

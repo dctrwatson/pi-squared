@@ -67,8 +67,8 @@ export function createAgentToolsExtension(selectedTools: readonly AgentToolName[
       );
 
     if (has("read")) registerAgentReadTool(pi);
-    if (has("write")) pi.registerTool(createAgentWriteTool());
-    if (has("edit")) pi.registerTool(createAgentEditTool());
+    if (has("write")) pi.registerTool(createAgentWriteTool(pi.events));
+    if (has("edit")) pi.registerTool(createAgentEditTool(pi.events));
     if (has("find")) pi.registerTool(createAgentFindTool());
     if (has("grep")) pi.registerTool(createAgentGrepTool());
     if (has("bash"))

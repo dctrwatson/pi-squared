@@ -4,6 +4,7 @@ import {
   createEditToolDefinition,
   createWriteToolDefinition,
   type EditToolDetails,
+  type ExtensionAPI,
   generateUnifiedPatch,
   type Theme,
   type ToolDefinition,
@@ -13,6 +14,7 @@ import type { Component } from "@earendil-works/pi-tui";
 import { Text, truncateToWidth } from "@earendil-works/pi-tui";
 import { type Static, Type } from "typebox";
 import { Check } from "typebox/value";
+import { requestWorkspacePm, WORKSPACE_PM_PREFIX } from "../shared/workspace-pm.ts";
 import { applyExactEdits, type ExactEditEntry } from "./exact-edit.ts";
 import {
   type FileBatchError,
@@ -156,7 +158,12 @@ function formatDiff(file: PlannedFile, maxBytes: number): EditResult["files"][nu
   if (before.length + after.length - 2 * (head + tail) > MAX_CHANGED_LINES) {
     return { path, diff: "", truncated: true };
   }
-  const patch = generateUnifiedPatch(relative(file.target.root, file.target.absolutePath), original, file.text);
+  const prefix = file.target.pm ? WORKSPACE_PM_PREFIX : "";
+  const patch = generateUnifiedPatch(
+    prefix + relative(file.target.root, file.target.absolutePath),
+    original,
+    file.text,
+  );
   const { content, truncated } = truncateHead(patch, { maxBytes, maxLines: MAX_DIFF_LINES });
   return { path, diff: truncated ? content : patch, truncated };
 }
@@ -302,16 +309,15 @@ function renderBatchFileResult(
   };
 }
 
-export function createAgentWriteTool(): ToolDefinition<
-  typeof writeParameters,
-  BatchDetails<"write", WriteDetails> | undefined
-> {
+export function createAgentWriteTool(
+  events?: ExtensionAPI["events"],
+): ToolDefinition<typeof writeParameters, BatchDetails<"write", WriteDetails> | undefined> {
   return {
     ...coreWrite,
     // These overrides follow Pi's built-in selection. Do not activate a disabled tool.
     defaultActive: false,
     description:
-      "Write path and content (can overwrite), or use only files with workspace-relative paths. Batch entries require overwrite: true to replace a file. In Codemode, check batch ok.",
+      "Write path and content (can overwrite), or use only files with relative paths. In an active managed workspace, use ../pm/ for PM files. Batch entries require overwrite: true to replace a file. In Codemode, check batch ok.",
     parameters: writeParameters,
     outputSchema: Type.Union([Type.String(), writeResult, writeError]),
     prepareArguments(args) {
@@ -337,21 +343,27 @@ export function createAgentWriteTool(): ToolDefinition<
         return failure("write", new FileMutationError("invalid_input", "Use path and content, or files alone."));
       const entries = args.files.map((file, index) => ({ ...file, index }));
       try {
-        const written = await runFileMutationBatch(ctx.cwd, entries, signal, async (targets) => {
-          const files: PlannedFile[] = [];
-          const paths = new Set<string>();
-          for (const target of targets) {
-            if (paths.has(target.absolutePath))
-              throw new FileMutationError("duplicate_target", "File occurs twice in this batch.", target);
-            paths.add(target.absolutePath);
-            const entry = entries[target.index];
-            if (!entry) throw new Error("File target has no input entry.");
-            const overwrite = entry.overwrite === true;
-            const original = await readFileSnapshot(target, signal, overwrite);
-            files.push({ target, original, text: entry.content, noClobber: !overwrite });
-          }
-          return { files, result: files };
-        });
+        const written = await runFileMutationBatch(
+          ctx.cwd,
+          entries,
+          signal,
+          async (targets) => {
+            const files: PlannedFile[] = [];
+            const paths = new Set<string>();
+            for (const target of targets) {
+              if (paths.has(target.absolutePath))
+                throw new FileMutationError("duplicate_target", "File occurs twice in this batch.", target);
+              paths.add(target.absolutePath);
+              const entry = entries[target.index];
+              if (!entry) throw new Error("File target has no input entry.");
+              const overwrite = entry.overwrite === true;
+              const original = await readFileSnapshot(target, signal, overwrite);
+              files.push({ target, original, text: entry.content, noClobber: !overwrite });
+            }
+            return { files, result: files };
+          },
+          () => requestWorkspacePm(events, ctx),
+        );
         const budget = diffBudget(written.length);
         const files = written.map((file): FileDiff & WriteFile => ({
           ...formatDiff(file, budget),
@@ -390,15 +402,14 @@ export function createAgentWriteTool(): ToolDefinition<
   };
 }
 
-export function createAgentEditTool(): ToolDefinition<
-  typeof editParameters,
-  BatchDetails<"edit", EditResult> | EditToolDetails | undefined
-> {
+export function createAgentEditTool(
+  events?: ExtensionAPI["events"],
+): ToolDefinition<typeof editParameters, BatchDetails<"edit", EditResult> | EditToolDetails | undefined> {
   return {
     ...coreEdit,
     defaultActive: false,
     description:
-      "Use top-level path with oldText/newText for one file. For a batch, omit top-level path and use literal old_text/new_text. Set each entry's path to the original workspace-relative path, not the absolute path from read. In Codemode, check batch ok.",
+      "Use top-level path with oldText/newText for one file. For a batch, omit top-level path and use literal old_text/new_text with relative paths, not the absolute path from read. In an active managed workspace, use ../pm/ for PM files. In Codemode, check batch ok.",
     promptGuidelines: [
       "Use disjoint matches in edit. Each match must be unique unless a batch entry selects it with match_at.",
     ],
@@ -440,25 +451,31 @@ export function createAgentEditTool(): ToolDefinition<
         );
       const entries: ExactEditEntry[] = args.edits.map((entry, index) => ({ ...entry, index }));
       try {
-        const result = await runFileMutationBatch(ctx.cwd, entries, signal, async (targets) => {
-          const groups = new Map<string, { target: FileTarget; edits: ExactEditEntry[] }>();
-          for (const target of targets) {
-            const entry = entries[target.index];
-            if (!entry) throw new Error("File target has no input entry.");
-            const group = groups.get(target.absolutePath);
-            if (group) group.edits.push(entry);
-            else groups.set(target.absolutePath, { target, edits: [entry] });
-          }
-          const files: PlannedFile[] = [];
-          for (const { target, edits } of groups.values()) {
-            const original = await readFileSnapshot(target, signal);
-            if (!original) throw new FileMutationError("not_found", "File does not exist.", target);
-            const text = applyExactEdits(original.text, edits);
-            if (text !== original.text) files.push({ target, original, text });
-          }
-          const budget = diffBudget(files.length);
-          return { files, result: { files: files.map((file) => formatDiff(file, budget)) } };
-        });
+        const result = await runFileMutationBatch(
+          ctx.cwd,
+          entries,
+          signal,
+          async (targets) => {
+            const groups = new Map<string, { target: FileTarget; edits: ExactEditEntry[] }>();
+            for (const target of targets) {
+              const entry = entries[target.index];
+              if (!entry) throw new Error("File target has no input entry.");
+              const group = groups.get(target.absolutePath);
+              if (group) group.edits.push(entry);
+              else groups.set(target.absolutePath, { target, edits: [entry] });
+            }
+            const files: PlannedFile[] = [];
+            for (const { target, edits } of groups.values()) {
+              const original = await readFileSnapshot(target, signal);
+              if (!original) throw new FileMutationError("not_found", "File does not exist.", target);
+              const text = applyExactEdits(original.text, edits);
+              if (text !== original.text) files.push({ target, original, text });
+            }
+            const budget = diffBudget(files.length);
+            return { files, result: { files: files.map((file) => formatDiff(file, budget)) } };
+          },
+          () => requestWorkspacePm(events, ctx),
+        );
         const text = [
           `Edited ${result.files.length} files.`,
           ...result.files.map((file) =>

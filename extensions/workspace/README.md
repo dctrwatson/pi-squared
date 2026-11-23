@@ -69,6 +69,8 @@ To open the workspace by PR, use `/ws` or `piw` with the number or URL of any li
 
 When Pi owns a valid workspace, the extension appends stable coding guidance to the incoming system prompt. It limits work to agreed repositories, checkouts, and scope. A prepared workspace or tool access does not expand authority. It requires repository guidance and Git status before edits, protection for unrelated work, focused context retrieval, validation that meets repository requirements and fits the change, and reports of verified results and limits. It does not include a live branch, HEAD, Git status, assignment, time, or PM content. Plain Pi sessions receive no workspace guidance. Managed workspaces still expose the `workspace-pm` skill and the `Active workspace PM` hint.
 
+With `agent-tools` loaded, batch `edit` and `write` accept `../pm/<file>` from the active managed workspace's source directory. See [batch path rules](../../docs/file-tools.md#batch-paths-and-commit-rules).
+
 ## Launcher
 
 Run `piw --help` or `piw -h` for command forms, options, and examples. Help does not start Pi or change workspace state.

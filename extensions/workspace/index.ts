@@ -1,9 +1,11 @@
+import { lstat, realpath } from "node:fs/promises";
 import { hostname } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { ExtensionAPI, ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
 import type { AutocompleteItem } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
+import { registerWorkspacePmProvider, type WorkspacePmRoot } from "../shared/workspace-pm.ts";
 import { registerArgumentCommand } from "../support/command-support.ts";
 import {
   parseCommandWords,
@@ -56,11 +58,16 @@ function errorText(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-async function managedWorkspacePmPath(service: WorkspaceService, cwd: string): Promise<string | undefined> {
-  const path = join(dirname(cwd), "pm");
+async function managedWorkspacePmRoot(service: WorkspaceService, cwd: string): Promise<WorkspacePmRoot | undefined> {
   try {
-    const result = await service.git.tryRun(["rev-parse", "--is-inside-work-tree"], path);
-    return result.ok && result.stdout.trim() === "true" ? path : undefined;
+    const source = await realpath(cwd);
+    const alias = join(dirname(source), "pm");
+    const root = await realpath(alias);
+    const stat = await lstat(root, { bigint: true });
+    if (!stat.isDirectory()) return undefined;
+    const result = await service.git.tryRun(["rev-parse", "--show-toplevel"], root);
+    if (!result.ok || (await realpath(result.stdout.replace(/\n$/, ""))) !== root) return undefined;
+    return { source, alias, root, dev: stat.dev, ino: stat.ino };
   } catch {
     return undefined;
   }
@@ -674,7 +681,8 @@ export default function workspaceExtension(pi: ExtensionAPI, options: WorkspaceE
   let owned: { branch: string; session: string } | undefined;
   let pendingMerge: WorkspaceMergePlan | undefined;
   let pendingMergeCleanup: WorkspaceMergeCleanup | undefined;
-  let pmPath: string | undefined;
+  let pmRoot: WorkspacePmRoot | undefined;
+  registerWorkspacePmProvider(pi.events, (session) => (owned?.session === session ? pmRoot : undefined));
 
   const registerPrLinkTool = (active: boolean): void => {
     if (typeof pi.registerTool !== "function") return;
@@ -884,10 +892,10 @@ export default function workspaceExtension(pi: ExtensionAPI, options: WorkspaceE
     getArgumentCompletions,
     handler: handleCommand,
   });
-  pi.on("resources_discover", () => (pmPath ? { skillPaths: [WORKSPACE_PM_SKILL_PATH] } : { skillPaths: [] }));
+  pi.on("resources_discover", () => (pmRoot ? { skillPaths: [WORKSPACE_PM_SKILL_PATH] } : { skillPaths: [] }));
   pi.on("before_agent_start", (event) => {
     if (!owned) return;
-    const pmGuidance = pmPath
+    const pmGuidance = pmRoot
       ? "\n\nActive workspace PM: `../pm`. Load `workspace-pm` for durable project records."
       : "";
     event.systemPromptOptions.sections.workspace = `${WORKSPACE_PROMPT_GUIDANCE}${pmGuidance}`;
@@ -899,7 +907,7 @@ export default function workspaceExtension(pi: ExtensionAPI, options: WorkspaceE
     pendingMerge = undefined;
     pendingMergeCleanup = undefined;
     deactivateMergeFinalizer();
-    pmPath = undefined;
+    pmRoot = undefined;
     const service = createService(ctx.cwd);
     try {
       const session = ctx.sessionManager.getSessionFile();
@@ -929,8 +937,8 @@ export default function workspaceExtension(pi: ExtensionAPI, options: WorkspaceE
       owned = { branch: record.branch, session: record.session };
       registerPrLinkTool(true);
       if (await service.git.isManagedWorktree(record.cwd)) {
-        pmPath = await managedWorkspacePmPath(service, record.cwd);
-        if (!pmPath) ctx.ui.notify("Workspace PM repository is unavailable; PM guidance is disabled.", "warning");
+        pmRoot = await managedWorkspacePmRoot(service, record.cwd);
+        if (!pmRoot) ctx.ui.notify("Workspace PM repository is unavailable; PM guidance is disabled.", "warning");
       }
     } catch (error) {
       ctx.ui.notify(`Workspace unavailable: ${errorText(error)}`, "error");
@@ -938,6 +946,7 @@ export default function workspaceExtension(pi: ExtensionAPI, options: WorkspaceE
     }
   });
   pi.on("session_shutdown", async (event, ctx) => {
+    pmRoot = undefined;
     registerPrLinkTool(false);
     if (pendingMergeCleanup) {
       const cleanup = pendingMergeCleanup;
@@ -949,7 +958,6 @@ export default function workspaceExtension(pi: ExtensionAPI, options: WorkspaceE
         ctx.ui.notify(`Workspace merged, but cleanup failed: ${errorText(error)}`, "error");
       } finally {
         owned = undefined;
-        pmPath = undefined;
       }
       return;
     }
@@ -961,7 +969,6 @@ export default function workspaceExtension(pi: ExtensionAPI, options: WorkspaceE
       }
     } finally {
       owned = undefined;
-      pmPath = undefined;
     }
   });
 }

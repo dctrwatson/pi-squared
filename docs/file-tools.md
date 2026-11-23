@@ -98,7 +98,8 @@ When the same text occurs more than once, the batch returns `ambiguous_match`, `
 
 ## Batch paths and commit rules
 
-- Use paths relative to the [session working directory](working-directory.md). Absolute paths, `..` components, symbolic links, and control characters are not permitted. Targets must be regular UTF-8 text files. A path can have up to 512 UTF-8 bytes. On macOS, the tool also rejects missing paths that could name the same file on a case-insensitive volume.
+- Use paths relative to the [session working directory](working-directory.md). From the source directory of an active managed workspace, use `../pm/<file>` for files in its PM repository. One batch can include both source and PM files. The workspace can link `../pm` to an external PM worktree. If the PM root changes, reload the session before trying again.
+- Apart from the `../pm/` prefix and the workspace's PM link, absolute paths, `..` components, symbolic links, and control characters are not permitted. Targets must be regular UTF-8 text files. A path can have up to 512 UTF-8 bytes. On macOS, the tool also rejects missing paths that could name the same file on a case-insensitive volume.
 - A batch can have up to 32 entries. Each original and resulting file can have up to 1 MiB of UTF-8 text. A batch cannot target one existing file by two hard-linked paths.
 - The tool validates the full batch and computes the final text before it writes targets or creates parent directories. A validation failure changes no targets.
 - Each file is published atomically. If `overwrite` is false, a file that appears before publication is not overwritten. The tool checks that existing files still match their snapshots before replacement.
