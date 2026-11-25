@@ -38,7 +38,7 @@ async function fixture(t) {
   const tool = () => {
     const events = new Map();
     let definition;
-    subagents({ ...api, registerTool(value) { definition = value; }, registerCommand() {}, registerShortcut() {},
+    subagents({ ...api, registerTool(value) { definition = value; }, registerCommand() {}, registerShortcut() {}, registerEntryRenderer() {},
       on(name, handler) { events.set(name, handler); } }, { backendFactory: noBackend });
     events.get("session_start")({}, ctx);
     return (params) => definition.execute("read-report", params, undefined, undefined, ctx);

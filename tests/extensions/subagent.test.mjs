@@ -38,6 +38,7 @@ Inspect only the assigned scope.
     registerTool(tool) { tools.set(tool.name, tool); },
     registerCommand(name, command) { commands.set(name, command); },
     registerShortcut() {},
+    registerEntryRenderer() {},
     on(name, handler) { events.set(name, handler); },
     getThinkingLevel() { return "off"; },
     getActiveTools() { return active; },

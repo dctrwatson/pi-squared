@@ -59,7 +59,7 @@ async function harness(t, responseFor = (text) => report(`Complete ${text}`), op
     };
   };
   subagents({
-    registerTool(value) { tool = value; }, registerCommand() {}, registerShortcut() {},
+    registerTool(value) { tool = value; }, registerCommand() {}, registerShortcut() {}, registerEntryRenderer() {},
     on(name, handler) { events.set(name, handler); }, getThinkingLevel() { return "off"; },
     appendEntry(customType, data) { branch.push({ type: "custom", customType, data }); },
   }, { personaDirectory, backendFactory });

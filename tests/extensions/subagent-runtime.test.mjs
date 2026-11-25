@@ -107,7 +107,7 @@ test("the lifecycle tool has no runtime selection and rejects removed action fie
   subagentsModule.default({
     appendEntry() {}, getThinkingLevel() { return "off"; },
     on(name, handler) { events.set(name, handler); },
-    registerCommand() {}, registerShortcut() {}, registerTool(tool) { tools.set(tool.name, tool); },
+    registerCommand() {}, registerShortcut() {}, registerEntryRenderer() {}, registerTool(tool) { tools.set(tool.name, tool); },
   }, { personaDirectory: personas });
   const context = {
     cwd: root, scopedModels: [], sessionManager: {

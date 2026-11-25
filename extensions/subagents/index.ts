@@ -13,7 +13,7 @@ import {
   type SessionBoundaryDraft,
   truncateHead,
 } from "@earendil-works/pi-coding-agent";
-import type { AutocompleteItem } from "@earendil-works/pi-tui";
+import { type AutocompleteItem, Text } from "@earendil-works/pi-tui";
 import { type Static, Type } from "typebox";
 import { withWorkingDirectory } from "../shared/working-directory.ts";
 import { registerArgumentCommand } from "../support/command-support.ts";
@@ -132,6 +132,7 @@ const MAX_STATUS_MESSAGES = 10;
 const MAX_WAIT_RUNS = 20;
 const RESULT_DELIVERY_ENTRY_TYPE = "subagent-result-delivery";
 const COMPLETION_MESSAGE_TYPE = "subagent-completion";
+const BACKGROUND_COMPLETION_ENTRY_TYPE = "subagent-background-completion";
 const JOIN_STATUS_KEY = "subagent-join";
 const REPORT_REPLACEMENT_WARNING =
   "If this run has already reported, a later report replaces its earlier report. Ask for the full corrected report. Settled runs remain readable by run ID.";
@@ -829,6 +830,10 @@ export default function (host: ExtensionAPI, options: SubagentExtensionOptions &
     handler: manage,
   });
   pi.registerShortcut("ctrl+shift+a", { description: "Show subagents", handler: (ctx) => manage("", ctx) });
+  pi.registerEntryRenderer(BACKGROUND_COMPLETION_ENTRY_TYPE, ({ data }, _options, theme) => {
+    if (typeof data !== "string" || !data || /\p{Cc}/u.test(data)) return;
+    return new Text(theme.fg("dim", data), 1, 0);
+  });
 
   const formatResultText = async (runs: readonly SubagentRunRecord[], prefix = "", timedOut?: boolean) => {
     const waitStatus = timedOut === undefined ? "" : `timed_out=${timedOut}`;
@@ -979,13 +984,16 @@ export default function (host: ExtensionAPI, options: SubagentExtensionOptions &
         if (params.background !== true) {
           if (requestRuns === requiredRuns) requestRuns?.add(run.id);
         } else if (ctx.mode === "tui" && ctx.hasUI && params.wait_for_result !== true) {
-          // Background results never enqueue model work.
+          // Transcript entries do not replace adjacent notices or reach the model.
           void registry
             .wait([run.id], "all", undefined, sessionSignal)
             .then(({ runs }) => {
               const result = runs[0];
               if (result && !sessionSignal.aborted)
-                ctx.ui.notify(`Subagent ${result.childId}: ${result.state} (${result.id}).`, "info");
+                pi.appendEntry(
+                  BACKGROUND_COMPLETION_ENTRY_TYPE,
+                  `Subagent ${result.childId}: ${result.state} (${result.id}).`,
+                );
             })
             .catch(() => {});
         }

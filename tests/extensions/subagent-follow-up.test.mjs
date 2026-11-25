@@ -25,8 +25,6 @@ async function harness(t, { holdRun = false, codemode = false, reportResult = "R
   };
   const joins = [];
   const joining = Promise.withResolvers();
-  const notifications = [];
-  const notified = Promise.withResolvers();
   const backendFactory = (callbacks) => ({
     runtime: "pi", displayName: "Offline Pi",
     capabilities: { extensionUi: false, steering: true, queuedFollowUp: false, modelControls: false,
@@ -88,7 +86,6 @@ async function harness(t, { holdRun = false, codemode = false, reportResult = "R
   t.after(() => session.dispose());
   const errors = [];
   await session.bindExtensions({ mode: "tui", onError: (error) => errors.push(error), uiContext: {
-    notify(message) { notifications.push(message); notified.resolve(message); },
     setStatus(key, value) {
       if (key === "subagent-join") {
         joins.push(value);
@@ -107,7 +104,7 @@ async function harness(t, { holdRun = false, codemode = false, reportResult = "R
     assert.equal(result.isError, expectedError, JSON.stringify(result));
     return result;
   };
-  return { session, call, provider, errors, joins, joining: joining.promise, notifications, notified: notified.promise,
+  return { session, call, provider, errors, joins, joining: joining.promise,
     prompts: () => sequence, started: (index) => started(index).promise, settle: (index = sequence) => settleRun.get(index)(),
     setNestedMode(value) { nestedMode = value; } };
 }
@@ -359,21 +356,45 @@ test("Pi delivers a finished run on a natural tool boundary and accepts a follow
   assert.deepEqual(h.errors, []);
 });
 
-test("background completion notifies the human without continuing the parent", { timeout: 5_000 }, async (t) => {
+test("consecutive background completions render separately without continuing the parent", { timeout: 5_000 }, async (t) => {
   const h = await harness(t, { holdRun: true });
-  const started = await h.call("subagent", { action: "create", persona: "reviewer", prompt: "Review for later", background: true });
-  assert.ok(started.details.ok);
+  const noticeType = "subagent-background-completion";
+  const notices = [];
+  const received = Promise.withResolvers();
+  t.after(h.session.subscribe((event) => {
+    if (event.type !== "entry_appended" || event.entry.type !== "custom" || event.entry.customType !== noticeType) return;
+    notices.push(event.entry);
+    if (notices.length === 2) received.resolve();
+  }));
+  const runs = [];
+  for (const area of ["alpha", "beta"]) {
+    const launch = await h.call("subagent", { action: "create", persona: "reviewer", prompt: `Review ${area} for later`, background: true });
+    assert.ok(launch.details.ok);
+    runs.push(launch.details.run_id);
+  }
   assert.equal(h.session.isIdle, true);
-  await h.started(1);
-  h.settle();
-  assert.ok((await h.notified).includes(started.details.run_id));
-  assert.equal(h.notifications.length, 1);
+  await h.started(2);
+  assert.deepEqual(notices, []);
+  const modelContext = h.session.sessionManager.buildSessionContext().messages;
+  h.settle(1);
+  h.settle(2);
+  await received.promise;
+  const render = h.session.extensionRunner.getEntryRenderer(noticeType);
+  assert.ok(render, "Pi must have a transcript renderer for the notice");
+  const theme = { fg: (_color, text) => text };
+  const rendered = notices.map((entry) => render(entry, { expanded: false }, theme)?.render(80).join("\n"));
+  for (const runId of runs) {
+    assert.equal(rendered.filter((text) => text?.includes(runId) && text.includes("completed")).length, 1);
+  }
+  const restored = SessionManager.open(h.session.sessionManager.getSessionFile());
+  assert.deepEqual(restored.getBranch().filter((entry) => entry.type === "custom" && entry.customType === noticeType), notices);
+  assert.deepEqual(h.session.sessionManager.buildSessionContext().messages, modelContext);
   assert.deepEqual(h.joins, []);
   assert.equal(completionEntries(h.session).length, 0);
-  assert.equal(h.provider.state.callCount, 2);
+  assert.equal(h.provider.state.callCount, 4);
   assert.equal(h.session.isIdle, true);
-  const report = await h.call("subagent", { action: "wait", run_ids: [started.details.run_id] });
-  assert.match(report.content[0].text, /Review findings/);
+  const report = await h.call("subagent", { action: "wait", run_ids: runs });
+  assert.ok(report.content[0].text.includes("Review findings"));
 });
 
 test("Escape stops the automatic join without cancelling the child or waking the parent later", { timeout: 5_000 }, async (t) => {

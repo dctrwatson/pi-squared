@@ -123,6 +123,7 @@ test("Pi launch policy is wired through the extension and runs for fresh and res
     registerTool(tool) { tools.set(tool.name, tool); },
     registerCommand() {},
     registerShortcut() {},
+    registerEntryRenderer() {},
     on(name, listener) { events.set(name, listener); },
   }, {
     personaDirectory,
@@ -365,7 +366,7 @@ async function extensionHarness(t, policy) {
   await writeFile(join(personaDirectory, "probe.md"), "---\nname: probe\ndescription: Test request binding\n---\nSynthetic only.\n");
   subagents.default({
     ...testPiApi(entries), registerTool(tool) { tools.set(tool.name, tool); },
-    registerCommand() {}, registerShortcut() {}, on(name, listener) { events.set(name, listener); },
+    registerCommand() {}, registerShortcut() {}, registerEntryRenderer() {}, on(name, listener) { events.set(name, listener); },
   }, { personaDirectory, backendFactory: testBackendFactory(calls), piLaunchPolicy: policy });
   const context = registryContext(root, entries);
   events.get("session_start")({}, context);

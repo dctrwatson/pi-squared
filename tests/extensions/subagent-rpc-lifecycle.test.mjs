@@ -80,7 +80,7 @@ async function createHarness(t, { delayStartup = false, delayRunStart = false, d
     sessionManager: { getSessionId: () => "subagent-rpc-lifecycle-parent", getSessionFile: () => join(root, "parent.jsonl"), getBranch: () => [] }, ui: {},
   };
   subagentsModule.default({ getThinkingLevel: () => "off", appendEntry() {},
-    registerTool(tool) { tools.set(tool.name, tool); }, registerCommand() {}, registerShortcut() {},
+    registerTool(tool) { tools.set(tool.name, tool); }, registerCommand() {}, registerShortcut() {}, registerEntryRenderer() {},
     on(name, listener) { events.set(name, listener); },
   }, {
     personaDirectory,

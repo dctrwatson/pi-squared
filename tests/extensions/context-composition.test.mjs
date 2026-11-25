@@ -36,6 +36,7 @@ function createRegistrationCollector() {
         commands.set(name, command);
       },
       registerShortcut() {},
+      registerEntryRenderer() {},
       on() {},
     },
   };
