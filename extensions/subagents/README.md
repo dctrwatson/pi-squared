@@ -62,8 +62,8 @@ subagent({
   context: "Own src/auth.ts and its focused test. Preserve concurrent changes. Validate the changed behavior.",
   prompt: "Implement the assigned fix and run its focused test.",
 })
-// Use the returned run_id for an explicit wait if the next action needs the result.
-// Otherwise, do independent work and let Pi deliver the result.
+// Do independent work while Pi delivers completed results at turn boundaries.
+// If a required result has not arrived, use the returned run_id to wait before drafting the final answer.
 subagent({ action: "inspect", id: "auth-fix", max_bytes: 3500 })
 subagent({ action: "send", id: "<run-id>", prompt: "Use the newly supplied test evidence." })
 subagent({ action: "status", id: "auth-fix" })
@@ -74,7 +74,9 @@ subagent({ action: "prompt", id: "auth-fix", prompt: "Validate the integration c
 
 `create` and `prompt` start runs asynchronously by default. The result gives `child_id`, `run_id`, and the starting state before backend dispatch. Use `wait_for_result: true` only to wait in the launch call. The progress response gives the IDs first.
 
-Pi delivers finished results from the current request at turn boundaries. Keep doing independent work; do not poll. If the parent tries to answer before it receives a required result, Pi discards the draft, waits for the remaining required runs, and supplies their results in the same request. A draft can appear briefly while it streams. The final message does not contain that draft. Press Escape to interrupt the join without cancelling the children.
+Pi delivers finished results from the current request at turn boundaries. Do independent work in the meantime. Before drafting the final answer, make one blocking `wait` call for any required results that have not arrived. Use the reports as evidence. Do not poll or wait again for results that Pi already delivered.
+
+If the parent drafts an answer before it receives a required result, Pi discards the draft, waits for the remaining required runs, and requests a new answer with their results. The first draft can still appear while it streams. Press Escape to interrupt the automatic wait without cancelling the children.
 
 Set `background: true` on `create` or `prompt` only when the parent does not need the result for the current answer. Background runs are not joined automatically. In the TUI, each asynchronous background run adds a separate notice with its final state and run ID to the session transcript. The notice does not go to the model or start a new parent request. Read the saved result with `wait` or `report`. Runs started in the human panel, on another branch, or in an earlier request are not joined automatically.
 

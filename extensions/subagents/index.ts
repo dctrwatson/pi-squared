@@ -970,7 +970,7 @@ export default function (host: ExtensionAPI, options: SubagentExtensionOptions &
     promptGuidelines: [
       "Before create, check retained children; list unknown personas. Give parallel children distinct purposes. purpose is create-only; default: initial prompt, then persona description. prompt keeps it. Select by delegated output. Give workers explicit ownership; preserve concurrent work.",
       "For read-only analysis, assign explorer bounded evidence collection; keep comparisons, diagnosis, and recommendations in the parent. Do not use worker for investigation alone; use reviewer for independent defect review.",
-      "Start children asynchronously and do independent work. Required results arrive at turn boundaries; Pi joins unread required runs before finishing. Do not poll. Use background only when the answer does not need the result.",
+      "Start subagents asynchronously and do independent work. Before drafting the final answer, use subagent wait once for outstanding required run IDs; do not poll. Use the reports as evidence. Use background only when the answer does not need the result.",
       "Before a follow-up prompt, receive the last result automatically or with wait. Wait timeout/cancellation does not cancel children; use cancel. inspect reads activity; send steers. Use exact run IDs.",
       'list kind "runs" finds earlier outcomes; report reads saved bytes without a child turn. References grant no artifact access.',
       "Default to task/fresh. Put required first-prompt background in context, not prompt; omit both for dormant create. Fork only when parent history matters.",
