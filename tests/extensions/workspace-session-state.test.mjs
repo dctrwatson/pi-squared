@@ -1226,7 +1226,7 @@ test("the local picker tells users to repair stale PR workspaces explicitly", as
     });
 
     assert.equal(ghCalls, 0);
-    assert.match(notifications.at(-1)[0], /Run \/ws #42 to repair/);
+    assert.ok(notifications.at(-1)[0].includes(`/ws ${pr.url}`));
   } finally {
     await removeRepository(root);
   }

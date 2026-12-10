@@ -39,7 +39,7 @@ Without `--from`, `/ws new <branch>` and `piw new <branch>` use only `refs/heads
 
 `/ws merge` is an agent workflow. Pi reviews the source work and commits it in logical groups. For the default mode, Pi rebases the source when necessary and the finalizer uses a fast-forward merge. With `--squash`, the finalizer creates the squash commit in a temporary worktree. Before it merges, the finalizer asks for confirmation. Pi saves recovery refs and cleanup state, merges the base, and requests shutdown. During shutdown, it removes the source worktree, PM directory or symlink, workspace binding, lease, local source branch, and recovery state. It preserves the Pi session file and an external PM worktree. If Pi exits before cleanup starts, run `/ws merge <base-branch>` again from the source workspace to resume it. The base branch must be clean and checked out in the primary checkout.
 
-The picker reads local Git, session, and lease state only. It does not call `gh`. Active workspaces appear in a status message and are not choices. Picker rows and `piw` lists show all linked PR numbers. When you select a stale workspace with PR links, the picker shows a `/ws #N` repair command for each link. These explicit commands can contact GitHub.
+The picker reads local Git, session, and lease state only. It does not call `gh`. Active workspaces appear in a status message and are not choices. Picker rows and `piw` lists show PR numbers for tracked links and full URLs for references. When you select a stale workspace with tracked links, the picker shows a `/ws #N` repair command for each tracked link. These explicit commands can contact GitHub.
 
 ## Tools
 
@@ -61,9 +61,9 @@ It limits combined AppleScript output to 16 KiB. If output exceeds this
 limit, Pi terminates the command and reports an unknown tab state. Check Ghostty
 before you retry; the tab can already be open.
 
-`workspace_link_pr` adds one GitHub PR link to the active workspace per call. Its `pr` parameter accepts a PR URL or number. The tool is available only when Pi owns the workspace. The `publish-pr` skill calls it after PR creation. The PR head must be the workspace branch in the same repository as the PR base. You can link more PRs with that same head, even if they target different base branches. Linking preserves the other PR links, checkout, session, labels, and lease. Linking the same PR again does not add a duplicate.
+To save a PR link, ask Pi to link its URL to the active workspace. `workspace_link_pr` saves one GitHub PR per call. Use a full `github.com` PR URL for another repository. A PR number refers to the current repository. The tool is available only when Pi owns the workspace. The `publish-pr` skill calls it after PR creation. Linking preserves the other PR links, checkout, session, labels, and lease. Linking the same PR again does not add a duplicate.
 
-To open the workspace by PR, use `/ws` or `piw` with the number or URL of any linked PR.
+A PR that uses the workspace branch as its head in the same repository becomes a tracked link. Use its number or URL with `/ws` or `piw` to open the workspace. Other PRs, including PRs from forks and PRs with no available head, are references only. They do not open or update the linked workspace.
 
 ## Prompt guidance
 

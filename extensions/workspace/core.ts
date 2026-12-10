@@ -26,6 +26,8 @@ import type {
   PullRequestDetails,
   PullRequestDivergence,
   PullRequestDivergenceChoice,
+  PullRequestReference,
+  TrackedPullRequest,
   WorkspaceDescribeOptions,
   WorkspaceLabels,
   WorkspaceLaunchCandidate,
@@ -100,10 +102,12 @@ function repositoryName(value: unknown): string | undefined {
 
 function canonicalPullRequestUrl(value: string): string | undefined {
   const match = value.match(
-    /^https:\/\/github\.com\/([^/]+)\/([^/]+)\/pull\/(\d+)(?:\/(?:files|commits|checks|conversation))?\/?(?:[?#].*)?$/i,
+    /^https:\/\/github\.com\/([a-z0-9-]+)\/([a-z0-9_.-]+)\/pull\/(\d+)(?:\/(?:files|commits|checks|conversation))?\/?(?:[?#].*)?$/i,
   );
   if (!match?.[1] || !match[2] || !match[3]) return undefined;
-  return `https://github.com/${match[1].toLowerCase()}/${match[2].toLowerCase()}/pull/${Number(match[3])}`;
+  const number = Number(match[3]);
+  if (!Number.isSafeInteger(number) || number <= 0) return undefined;
+  return `https://github.com/${match[1].toLowerCase()}/${match[2].toLowerCase()}/pull/${number}`;
 }
 
 function pullRequestBaseRepository(url: string): string | undefined {
@@ -122,8 +126,12 @@ function isPullRequest(value: unknown): value is PullRequest {
     typeof pr.url === "string" &&
     canonicalPullRequestUrl(pr.url) !== undefined &&
     typeof pr.baseRepository === "string" &&
-    typeof pr.headRepository === "string" &&
-    typeof pr.headRef === "string"
+    (pr.referenceOnly === true ||
+      (pr.referenceOnly === undefined &&
+        "headRepository" in pr &&
+        typeof pr.headRepository === "string" &&
+        "headRef" in pr &&
+        typeof pr.headRef === "string"))
   );
 }
 
@@ -284,16 +292,26 @@ export class WorkspaceService {
     return new WorkspaceState(this.git, paths.commonDir, paths.primaryCwd);
   }
 
-  async pullRequest(target: Extract<WorkspaceTarget, { type: "pr" }>): Promise<PullRequestDetails> {
+  private async githubRepository(required: boolean): Promise<string | undefined> {
     const baseResult = await this.git.runner.run("gh", ["repo", "view", "--json", "nameWithOwner"], {
       cwd: this.git.cwd,
     });
-    if (baseResult.code !== 0)
+    if (baseResult.code !== 0) {
+      if (!required) return undefined;
       throw new WorkspaceError(`gh repo view failed: ${(baseResult.stderr || baseResult.stdout).trim().slice(0, 300)}`);
+    }
     const baseRepository = repositoryName(this.parseGhJson(baseResult.stdout, "gh repo view"));
-    if (!baseRepository) throw new WorkspaceError("gh repo view returned no repository identity");
+    if (!baseRepository && required) throw new WorkspaceError("gh repo view returned no repository identity");
+    return baseRepository;
+  }
 
-    const identifier = target.url ?? String(target.number);
+  private async lookupPullRequest(
+    target: Extract<WorkspaceTarget, { type: "pr" }>,
+  ): Promise<PullRequestDetails | PullRequestReference> {
+    const identifier = target.url ? canonicalPullRequestUrl(target.url) : String(target.number);
+    if (!identifier || !Number.isSafeInteger(target.number) || target.number <= 0) {
+      throw new WorkspaceError("A valid GitHub pull request URL or number is required");
+    }
     const result = await this.git.runner.run(
       "gh",
       ["pr", "view", identifier, "--json", "number,url,headRefName,headRefOid,headRepository"],
@@ -301,44 +319,62 @@ export class WorkspaceService {
     );
     if (result.code !== 0)
       throw new WorkspaceError(`gh pr view failed: ${(result.stderr || result.stdout).trim().slice(0, 300)}`);
-    const parsed = this.parseGhJson(result.stdout, "gh pr view") as {
-      number?: unknown;
-      url?: unknown;
-      headRefName?: unknown;
-      headRefOid?: unknown;
-      headRepository?: unknown;
-    };
+    const parsed = this.parseGhJson(result.stdout, "gh pr view");
     const number = parsed.number;
     const url = typeof parsed.url === "string" ? canonicalPullRequestUrl(parsed.url) : undefined;
     const headRepository = repositoryName(parsed.headRepository);
     const resolvedBase = url ? pullRequestBaseRepository(url) : undefined;
+    if (typeof number !== "number" || !url || !resolvedBase) {
+      throw new WorkspaceError("gh pr view returned incomplete pull request data");
+    }
     if (
-      typeof number !== "number" ||
-      !Number.isSafeInteger(number) ||
-      !url ||
+      number !== target.number ||
+      Number(url.slice(url.lastIndexOf("/") + 1)) !== number ||
+      (target.url && url !== identifier)
+    ) {
+      throw new WorkspaceError("Pull request URL or number does not match the selected pull request");
+    }
+    const identity = { number, url, baseRepository: resolvedBase };
+    if (
       typeof parsed.headRefName !== "string" ||
+      !parsed.headRefName ||
       !headRepository ||
-      !resolvedBase ||
       typeof parsed.headRefOid !== "string" ||
       !parsed.headRefOid
     ) {
-      throw new WorkspaceError("gh pr view returned incomplete pull request data");
-    }
-    if (number !== target.number || !sameRepository(resolvedBase, baseRepository)) {
-      throw new WorkspaceError("Pull request does not belong to this repository");
-    }
-    if (target.url && canonicalPullRequestUrl(target.url) !== url) {
-      throw new WorkspaceError("Pull request URL does not match the selected pull request");
+      return { ...identity, referenceOnly: true };
     }
     return {
-      number,
-      url,
-      baseRepository: resolvedBase,
+      ...identity,
       headRepository,
       headRef: parsed.headRefName,
       headOid: parsed.headRefOid,
       branch: parsed.headRefName,
     };
+  }
+
+  async pullRequest(target: Extract<WorkspaceTarget, { type: "pr" }>): Promise<PullRequestDetails> {
+    const baseRepository = await this.githubRepository(true);
+    const detail = await this.lookupPullRequest(target);
+    if (!baseRepository || !sameRepository(detail.baseRepository, baseRepository)) {
+      throw new WorkspaceError("Pull request does not belong to this repository");
+    }
+    if (detail.referenceOnly) throw new WorkspaceError("gh pr view returned incomplete pull request head data");
+    return detail;
+  }
+
+  private async pullRequestForLink(
+    target: Extract<WorkspaceTarget, { type: "pr" }>,
+    branch: string,
+  ): Promise<PullRequest> {
+    const detail = await this.lookupPullRequest(target);
+    const canTrack =
+      !detail.referenceOnly && detail.branch === branch && sameRepository(detail.baseRepository, detail.headRepository);
+    const localRepository = !target.url || canTrack ? await this.githubRepository(!target.url) : undefined;
+    const sameBase = localRepository !== undefined && sameRepository(detail.baseRepository, localRepository);
+    if (!target.url && !sameBase) throw new WorkspaceError("Pull request does not belong to this repository");
+    if (canTrack && sameBase) return this.pullRequestIdentity(detail);
+    return { number: detail.number, url: detail.url, baseRepository: detail.baseRepository, referenceOnly: true };
   }
 
   async linkPullRequest(
@@ -378,27 +414,21 @@ export class WorkspaceService {
       };
 
       const initial = await validateBinding();
-      const detail = await this.pullRequest(target);
-      if (detail.branch !== binding.branch) {
-        throw new WorkspaceError(
-          `Pull request head ${detail.branch} does not match workspace branch ${binding.branch}`,
-        );
-      }
-      if (!sameRepository(detail.baseRepository, detail.headRepository)) {
-        throw new WorkspaceError("Pull request heads from another repository cannot be linked to a workspace");
-      }
-      const pr = this.pullRequestIdentity(detail);
+      const pr = await this.pullRequestForLink(target, binding.branch);
       const current = await validateBinding();
       if (current.cwd !== initial.cwd)
         throw new WorkspaceError("The current workspace changed before its pull request was linked");
       const prs = current.record.prs ?? [];
       const existing = prs.find((linked) => sameUrl(linked.url, pr.url));
       const result = { branch: binding.branch, pr };
+      // A reference does not replace a tracked link or become one on retry.
+      if (existing && (existing.referenceOnly || pr.referenceOnly)) return { ...result, pr: existing };
       if (existing && !samePullRequest(existing, pr)) {
         throw new WorkspaceError(`Pull request #${pr.number} does not match its saved link`);
       }
       if (
         existing &&
+        !pr.referenceOnly &&
         existing.url === pr.url &&
         existing.baseRepository === pr.baseRepository &&
         existing.headRepository === pr.headRepository &&
@@ -1428,7 +1458,7 @@ export class WorkspaceService {
     });
   }
 
-  private pullRequestIdentity(detail: PullRequestDetails): PullRequest {
+  private pullRequestIdentity(detail: PullRequestDetails): TrackedPullRequest {
     return {
       number: detail.number,
       url: detail.url,

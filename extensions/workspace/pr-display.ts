@@ -10,12 +10,20 @@ export function savedPullRequestTarget(url: string): Extract<WorkspaceTarget, { 
 
 export function savedPullRequestNumbers(record: Pick<WorkspaceRecord, "prs" | "prUrls">): number[] {
   const numbers = new Set<number>();
-  for (const { number } of record.prs ?? []) {
-    if (Number.isSafeInteger(number) && number > 0) numbers.add(number);
-  }
-  for (const url of record.prUrls ?? []) {
-    const target = savedPullRequestTarget(url);
-    if (target) numbers.add(target.number);
+  for (const pr of record.prs ?? []) {
+    if (!pr.referenceOnly && Number.isSafeInteger(pr.number) && pr.number > 0) numbers.add(pr.number);
   }
   return [...numbers];
+}
+
+export function savedPullRequestLabels(record: Pick<WorkspaceRecord, "prs" | "prUrls">): string[] {
+  const labels = new Set<string>();
+  const prs = record.prs ?? [];
+  for (const url of record.prUrls ?? prs.map((pr) => pr.url)) {
+    const target = savedPullRequestTarget(url);
+    if (!target?.url) continue;
+    const tracked = prs.some((pr) => !pr.referenceOnly && pr.url.toLowerCase() === target.url);
+    labels.add(tracked ? `#${target.number}` : target.url);
+  }
+  return [...labels];
 }

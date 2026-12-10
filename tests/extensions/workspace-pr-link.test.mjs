@@ -44,7 +44,7 @@ function mockedRunner(options = {}) {
             url: pr.url ?? `https://github.com/owner/repo/pull/${number}`,
             headRefName: pr.headRefName ?? options.branch ?? "main",
             headRefOid: pr.headRefOid ?? options.headOid ?? "0123456789abcdef0123456789abcdef01234567",
-            headRepository: { nameWithOwner: pr.headRepository ?? "owner/repo" },
+            headRepository: pr.headRepository === null ? null : { nameWithOwner: pr.headRepository ?? "owner/repo" },
           }),
           stderr: "",
           code: 0,
@@ -222,23 +222,60 @@ test("activates the mapped session by either linked PR but not by an unlinked PR
   }
 });
 
-test("rejects a wrong PR head branch, fork, or repository", async (t) => {
-  for (const [name, setup, message] of [
-    ["wrong head branch", { pr: { headRefName: "other-branch" } }, /does not match workspace branch/],
-    ["fork", { pr: { headRepository: "contributor/repo" } }, /another repository/],
-    ["wrong repository", { pr: { url: "https:\/\/github.com\/other\/repo\/pull\/42" } }, /does not belong to this repository/],
+test("links other branches, forks, and unavailable heads as references", async (t) => {
+  for (const [name, pr] of [
+    ["other head branch", { headRefName: "other-branch" }],
+    ["fork with the same branch name", { headRepository: "contributor/repo" }],
+    ["deleted fork", { headRepository: null }],
   ]) {
     await t.test(name, async () => {
-      const ctx = await fixture(setup);
+      const ctx = await fixture({ pr });
       try {
         const entries = [];
-        await assert.rejects(link(ctx, { type: "pr", number: 42 }, appendMetadata(ctx.sessions, ctx.record, entries)), message);
-        assert.equal(entries.length, 0);
-        assert.equal(gitSucceeds(ctx.root, "config", "--local", "--get-all", ctx.state.prKey(ctx.branch)), false);
+        const append = appendMetadata(ctx.sessions, ctx.record, entries);
+        const result = await link(ctx, undefined, append);
+        assert.deepEqual(result.pr, {
+          number: 42,
+          url: "https://github.com/owner/repo/pull/42",
+          baseRepository: "owner/repo",
+          referenceOnly: true,
+        });
+        assert.deepEqual(await link(ctx, undefined, append), result);
+        assert.equal(entries.length, 1);
+        assert.deepEqual((await ctx.state.getWorkspace(ctx.branch)).prs, [result.pr]);
+        assert.deepEqual((await readWorkspaceSession(ctx.record.session)).metadata.prs, [result.pr]);
+        assert.equal(git(ctx.cwd, "rev-parse", "HEAD"), ctx.head);
       } finally {
         await removeRepository(ctx.root);
       }
     });
+  }
+});
+
+test("cross-repository links require a matching URL and cannot activate or update the workspace", async () => {
+  const ctx = await fixture();
+  try {
+    const url = "https://github.com/other/repo/pull/42";
+    ctx.prOverrides.set(42, { url, headRepository: "other/repo" });
+    const entries = [];
+    const append = appendMetadata(ctx.sessions, ctx.record, entries);
+    await assert.rejects(link(ctx, undefined, append));
+    await assert.rejects(link(ctx, { type: "pr", number: 42, url: "https://github.com/owner/repo/pull/42" }, append));
+    assert.equal(entries.length, 0);
+    const target = { type: "pr", number: 42, url };
+    const { pr } = await link(ctx, target, append);
+    assert.deepEqual(pr, { number: 42, url, baseRepository: "other/repo", referenceOnly: true });
+    assert.deepEqual((await ctx.state.getWorkspace(ctx.branch)).prs, [pr]);
+    await assert.rejects(ctx.service.activate(target, {
+      parallel: false,
+      switchSession: async () => assert.fail("A reference must not switch the session"),
+      resolvePullRequestDivergence: async () => assert.fail("A reference must not update the branch"),
+    }));
+    assert.equal(git(ctx.cwd, "rev-parse", "HEAD"), ctx.head);
+    assert.equal(ctx.runner.calls.some(({ command, args }) =>
+      (command === "gh" && args[1] === "checkout") || (command === "git" && args[0] === "fetch")), false);
+  } finally {
+    await removeRepository(ctx.root);
   }
 });
 

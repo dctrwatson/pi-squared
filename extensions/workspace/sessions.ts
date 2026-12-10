@@ -65,24 +65,18 @@ async function ensurePersisted(manager: SessionManager): Promise<string> {
 function toPullRequest(value: unknown): PullRequest | undefined {
   if (!value || typeof value !== "object") return undefined;
   if (
-    !(
-      "number" in value &&
-      "url" in value &&
-      "baseRepository" in value &&
-      "headRepository" in value &&
-      "headRef" in value
-    ) ||
+    !("number" in value && "url" in value && "baseRepository" in value) ||
     typeof value.number !== "number" ||
     typeof value.url !== "string" ||
-    typeof value.baseRepository !== "string" ||
-    typeof value.headRepository !== "string" ||
-    typeof value.headRef !== "string"
+    typeof value.baseRepository !== "string"
   )
     return undefined;
+  const identity = { number: value.number, url: value.url, baseRepository: value.baseRepository };
+  if ("referenceOnly" in value) return value.referenceOnly === true ? { ...identity, referenceOnly: true } : undefined;
+  if (!("headRepository" in value && "headRef" in value)) return undefined;
+  if (typeof value.headRepository !== "string" || typeof value.headRef !== "string") return undefined;
   return {
-    number: value.number,
-    url: value.url,
-    baseRepository: value.baseRepository,
+    ...identity,
     headRepository: value.headRepository,
     headRef: value.headRef,
     ...("headOid" in value && typeof value.headOid === "string" ? { headOid: value.headOid } : {}),
@@ -109,13 +103,14 @@ function sameRepository(left: string, right: string): boolean {
 
 export function samePullRequest(left: PullRequest | undefined, right: PullRequest | undefined): boolean {
   if (!left || !right) return left === right;
-  return (
-    left.number === right.number &&
-    left.url.toLowerCase() === right.url.toLowerCase() &&
-    sameRepository(left.baseRepository, right.baseRepository) &&
-    sameRepository(left.headRepository, right.headRepository) &&
-    left.headRef === right.headRef
-  );
+  if (
+    left.number !== right.number ||
+    left.url.toLowerCase() !== right.url.toLowerCase() ||
+    !sameRepository(left.baseRepository, right.baseRepository)
+  )
+    return false;
+  if (left.referenceOnly || right.referenceOnly) return left.referenceOnly === right.referenceOnly;
+  return sameRepository(left.headRepository, right.headRepository) && left.headRef === right.headRef;
 }
 
 export function samePullRequests(left: readonly PullRequest[] = [], right: readonly PullRequest[] = []): boolean {

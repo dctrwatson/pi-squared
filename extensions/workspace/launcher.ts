@@ -3,7 +3,7 @@ import { basename, dirname } from "node:path";
 import type { ActivationOptions } from "./core.ts";
 import { parseNewWorkspace, parseWorkspaceDescribe, parseWorkspaceTarget, WorkspaceService } from "./core.ts";
 import { workspaceLabelText } from "./labels.ts";
-import { savedPullRequestNumbers } from "./pr-display.ts";
+import { savedPullRequestLabels } from "./pr-display.ts";
 import { WorkspaceError } from "./process.ts";
 import { readWorkspaceRepositories } from "./registry.ts";
 import type {
@@ -134,7 +134,7 @@ export function formatWorkspaceList(statuses: WorkspaceStatus[], includeReposito
   const includeNames = statuses.some((status) => workspaceLabelText(status.record.name));
   const includeDescriptions = statuses.some((status) => workspaceLabelText(status.record.description));
   const rows = statuses.map((status) => {
-    const pullRequests = savedPullRequestNumbers(status.record).map((number) => `#${number}`);
+    const pullRequests = savedPullRequestLabels(status.record);
     const repository = status.record.repository;
     return [
       ...(includeRepository ? [basename(repository) === ".git" ? dirname(repository) : repository] : []),

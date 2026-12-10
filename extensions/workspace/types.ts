@@ -1,13 +1,23 @@
 export type Placement = "primary" | "managed";
 
-export interface PullRequest {
+interface PullRequestIdentity {
   number: number;
   url: string;
   baseRepository: string;
+}
+
+export interface TrackedPullRequest extends PullRequestIdentity {
+  referenceOnly?: never;
   headRepository: string;
   headRef: string;
   headOid?: string;
 }
+
+export interface PullRequestReference extends PullRequestIdentity {
+  referenceOnly: true;
+}
+
+export type PullRequest = TrackedPullRequest | PullRequestReference;
 
 export interface WorkspaceLabels {
   name?: string;
@@ -51,7 +61,7 @@ export interface LeaseRecord {
 
 export type WorkspaceTarget = { type: "branch"; branch: string } | { type: "pr"; number: number; url?: string };
 
-export interface PullRequestDetails extends PullRequest {
+export interface PullRequestDetails extends TrackedPullRequest {
   branch: string;
 }
 

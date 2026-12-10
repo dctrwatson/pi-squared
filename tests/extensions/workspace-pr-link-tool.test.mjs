@@ -33,14 +33,15 @@ async function activeWorkspace(managed = false) {
       }
       assert.equal(args[1], "view");
       const number = Number(args[2].split("/").at(-1));
+      const base = args[2].startsWith("https://github.com/other/") ? "other/repo" : "owner/repo";
       return {
         code: 0,
         stdout: JSON.stringify({
           number,
-          url: `https://github.com/owner/repo/pull/${number}`,
+          url: `https://github.com/${base}/pull/${number}`,
           headRefName: "feature",
           headRefOid: git(options.cwd, "rev-parse", "HEAD"),
-          headRepository: { nameWithOwner: "owner/repo" },
+          headRepository: { nameWithOwner: base },
         }),
         stderr: "",
       };
@@ -147,6 +148,31 @@ test("the PR-link tool updates live and saved session metadata for primary and m
         await removeRepository(fixture.root);
       }
     });
+  }
+});
+
+test("cross-repository links with the same PR number remain distinct in saved state and lists", async () => {
+  const fixture = await activeWorkspace();
+  try {
+    await fixture.handlers.get("session_start")({}, fixture.ctx);
+    const local = await link(fixture);
+    const url = "https://github.com/other/repo/pull/42";
+    const external = await link(fixture, "https://github.com/Other/Repo/pull/42/files?plain=1");
+    assert.deepEqual(external.details, { branch: "feature", number: 42, url, referenceOnly: true });
+    assert.deepEqual((await link(fixture, url)).details, external.details);
+    const externalOnly = await link(fixture, "https://github.com/other/repo/pull/43");
+    const service = fixture.createService(fixture.record.cwd);
+    const statuses = await service.list();
+    assert.equal(statuses[0].stale, false);
+    assert.deepEqual(statuses[0].record.prUrls, [local.details.url, url, externalOnly.details.url]);
+    const list = formatWorkspaceList(statuses);
+    assert.ok(list.includes("#42"));
+    assert.ok(list.includes(url));
+    assert.ok(list.includes(externalOnly.details.url));
+    const completions = await fixture.commands.get("ws").getArgumentCompletions("#");
+    assert.deepEqual(completions?.map(({ value }) => value), ["#42"]);
+  } finally {
+    await removeRepository(fixture.root);
   }
 });
 

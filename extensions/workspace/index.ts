@@ -17,7 +17,7 @@ import {
 } from "./core.ts";
 import { normalizeWorkspaceLabels } from "./labels.ts";
 import { registerLaunchPi } from "./launch-pi.ts";
-import { savedPullRequestNumbers, savedPullRequestTarget } from "./pr-display.ts";
+import { savedPullRequestLabels, savedPullRequestNumbers, savedPullRequestTarget } from "./pr-display.ts";
 import { WorkspaceError } from "./process.ts";
 import { sessionHasAutomaticWorkspaceName, WORKSPACE_SESSION_NAME_TYPE, WORKSPACE_SESSION_TYPE } from "./sessions.ts";
 import type {
@@ -98,7 +98,7 @@ function workspaceLabel(status: WorkspaceStatus): string {
   const parts = [status.record.branch];
   if (status.record.name) parts.push(`name: ${status.record.name}`);
   if (status.record.description) parts.push(`description: ${status.record.description}`);
-  const pullRequests = savedPullRequestNumbers(status.record).map((number) => `#${number}`);
+  const pullRequests = savedPullRequestLabels(status.record);
   if (pullRequests.length > 0) parts.push(pullRequests.join(", "));
   parts.push(status.placement === "primary" ? "primary" : "worktree");
   parts.push(recency(status.recency));
@@ -524,6 +524,7 @@ async function replaceCurrentWorkspaceSession(service: WorkspaceService, ctx: Ex
 
 export function staleWorkspaceTarget(status: WorkspaceStatus): NonNullable<ReturnType<typeof parseWorkspaceTarget>> {
   for (const pr of status.record.prs ?? []) {
+    if (pr.referenceOnly) continue;
     const target = savedPullRequestTarget(pr.url);
     if (target?.number === pr.number) return target;
   }
@@ -569,6 +570,19 @@ export async function picker(service: WorkspaceService, ctx: ExtensionCommandCon
       const numbers = pullRequests.map((number) => `#${number}`);
       const commands = numbers.map((number) => `/ws ${number}`);
       ctx.ui.notify(`Workspace ${numbers.join(", ")} is stale. Run ${commands.join(" or ")} to repair it.`, "info");
+      return;
+    }
+    const unknownUrls = (status.record.prUrls ?? []).flatMap((url) => {
+      const target = savedPullRequestTarget(url);
+      if (!target?.url || status.record.prs?.some((pr) => pr.url.toLowerCase() === target.url)) return [];
+      return [target.url];
+    });
+    if (unknownUrls.length > 0) {
+      const commands = unknownUrls.map((url) => `/ws ${url}`);
+      ctx.ui.notify(
+        `Workspace ${status.record.branch} is stale. For a tracked PR, run ${commands.join(" or ")} to repair it.`,
+        "info",
+      );
       return;
     }
     const repair = await ctx.ui.confirm("Repair workspace", `Create a new session for ${status.record.branch}?`);
@@ -690,7 +704,7 @@ export default function workspaceExtension(pi: ExtensionAPI, options: WorkspaceE
       description: "Link a GitHub PR to the active workspace without changing its branch or session",
       exposure: active ? "direct" : "hidden",
       parameters: Type.Object({
-        pr: Type.String({ minLength: 1, description: "GitHub pull request URL or number" }),
+        pr: Type.String({ minLength: 1, description: "GitHub PR URL, or a PR number in the current repository" }),
       }),
       executionMode: "sequential",
       async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
@@ -708,9 +722,11 @@ export default function workspaceExtension(pi: ExtensionAPI, options: WorkspaceE
           pi.appendEntry(WORKSPACE_SESSION_TYPE, metadata);
         });
         completionCandidates = undefined;
+        const label = pr.referenceOnly ? `${pr.baseRepository}#${pr.number}` : `#${pr.number}`;
+        const kind = pr.referenceOnly ? " as a reference" : "";
         return {
-          content: [{ type: "text", text: `Linked [#${pr.number}](${pr.url}) to workspace ${branch}.` }],
-          details: { branch, number: pr.number, url: pr.url },
+          content: [{ type: "text", text: `Linked [${label}](${pr.url}) to workspace ${branch}${kind}.` }],
+          details: { branch, number: pr.number, url: pr.url, ...(pr.referenceOnly ? { referenceOnly: true } : {}) },
         };
       },
     });
