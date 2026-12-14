@@ -176,6 +176,28 @@ test("cross-repository links with the same PR number remain distinct in saved st
   }
 });
 
+test("the PR-link tool saves links to the owning workspace from another repository", async () => {
+  const fixture = await activeWorkspace(true);
+  const otherRoot = await repository();
+  try {
+    await fixture.handlers.get("session_start")({}, fixture.ctx);
+    const otherCtx = { ...fixture.ctx, cwd: otherRoot };
+    const url = "https://github.com/other/repo/pull/42";
+    const external = await link(fixture, url, otherCtx);
+    assert.deepEqual(external.details, { branch: "feature", number: 42, url, referenceOnly: true });
+    const local = await link(fixture, "42", otherCtx);
+    assert.deepEqual(local.details, { branch: "feature", number: 42, url: "https://github.com/owner/repo/pull/42" });
+
+    const state = await fixture.createService(fixture.record.cwd).state();
+    assert.deepEqual((await state.getWorkspace("feature")).prUrls, [url, local.details.url]);
+    const otherState = await fixture.createService(otherRoot).state();
+    assert.deepEqual(await otherState.listWorkspaces(), []);
+  } finally {
+    await removeRepository(otherRoot);
+    await removeRepository(fixture.root);
+  }
+});
+
 test("the PR-link tool rejects branch targets and another session", async () => {
   const fixture = await activeWorkspace();
   try {

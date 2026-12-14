@@ -61,7 +61,7 @@ It limits combined AppleScript output to 16 KiB. If output exceeds this
 limit, Pi terminates the command and reports an unknown tab state. Check Ghostty
 before you retry; the tab can already be open.
 
-To save a PR link, ask Pi to link its URL to the active workspace. `workspace_link_pr` saves one GitHub PR per call. Use a full `github.com` PR URL for another repository. A PR number refers to the current repository. The tool is available only when Pi owns the workspace. The `publish-pr` skill calls it after PR creation. Linking preserves the other PR links, checkout, session, labels, and lease. Linking the same PR again does not add a duplicate.
+To save a PR link, ask Pi to link its URL to the active workspace. `workspace_link_pr` saves one GitHub PR per call. It saves the link in the workspace that owns the session, even when you work in another repository. Use a full `github.com` PR URL for another repository. A PR number refers to the workspace repository. The tool is available only when Pi owns the workspace. The `publish-pr` skill calls it after PR creation. Linking preserves the other PR links, checkout, session, labels, and lease. Linking the same PR again does not add a duplicate.
 
 A PR that uses the workspace branch as its head in the same repository becomes a tracked link. Use its number or URL with `/ws` or `piw` to open the workspace. Other PRs, including PRs from forks and PRs with no available head, are references only. They do not open or update the linked workspace.
 

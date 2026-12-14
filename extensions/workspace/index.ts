@@ -690,7 +690,7 @@ export default function workspaceExtension(pi: ExtensionAPI, options: WorkspaceE
   const createService = options.createService ?? ((cwd: string) => new WorkspaceService(cwd));
   let workspaceCwd: string | undefined;
   let completionCandidates: Promise<WorkspaceCompletionCandidates> | undefined;
-  let owned: { branch: string; session: string } | undefined;
+  let owned: { branch: string; cwd: string; session: string } | undefined;
   let pendingMerge: WorkspaceMergePlan | undefined;
   let pendingMergeCleanup: WorkspaceMergeCleanup | undefined;
   let pmRoot: WorkspacePmRoot | undefined;
@@ -704,7 +704,7 @@ export default function workspaceExtension(pi: ExtensionAPI, options: WorkspaceE
       description: "Link a GitHub PR to the active workspace without changing its branch or session",
       exposure: active ? "direct" : "hidden",
       parameters: Type.Object({
-        pr: Type.String({ minLength: 1, description: "GitHub PR URL, or a PR number in the current repository" }),
+        pr: Type.String({ minLength: 1, description: "GitHub PR URL, or a PR number in the workspace repository" }),
       }),
       executionMode: "sequential",
       async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
@@ -715,7 +715,7 @@ export default function workspaceExtension(pi: ExtensionAPI, options: WorkspaceE
         }
         const target = parseWorkspaceTarget(params.pr);
         if (target?.type !== "pr") throw new WorkspaceError("A GitHub pull request URL or number is required");
-        const { branch, pr } = await createService(ctx.cwd).linkPullRequest(target, binding, (metadata) => {
+        const { branch, pr } = await createService(binding.cwd).linkPullRequest(target, binding, (metadata) => {
           if (owned !== binding || ctx.sessionManager.getSessionFile() !== session) {
             throw new WorkspaceError("The active workspace session changed before its pull request was linked");
           }
@@ -948,7 +948,7 @@ export default function workspaceExtension(pi: ExtensionAPI, options: WorkspaceE
       pi.appendEntry(WORKSPACE_SESSION_TYPE, metadata);
       const record = await service.registerCurrent(session, true);
       if (!record) return;
-      owned = { branch: record.branch, session: record.session };
+      owned = { branch: record.branch, cwd: record.cwd, session: record.session };
       registerPrLinkTool(true);
       if (await service.git.isManagedWorktree(record.cwd)) {
         pmRoot = await managedWorkspacePmRoot(service, record.cwd);
