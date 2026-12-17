@@ -34,10 +34,9 @@ complete accounting. If root identity tracking is unavailable, the result gets
 `reason: "parent-tracking-capacity"`. Omission indexes keep usage fields but set
 their counts to null, not zero. Unknown totals must not be used as query counts.
 
-Pi 1.5.0's parallel tool loop has no hard root-batch cap. The codemode default of
-two workers limits script execution, not root preflight starts;
-`PI_CODEMODE_MAX_WORKERS` can change that worker limit. The helper's identity and
-buffer bounds therefore do not depend on native batch size.
+The codemode default of two workers limits script execution, not root preflight
+starts. `PI_CODEMODE_MAX_WORKERS` can change the worker limit. The helper's
+identity and buffer bounds do not depend on native batch size.
 
 `omitted_calls` exposes record loss within an admitted buffer. `unfinished_calls` counts starts
 without an observed end; it can include proven live calls. Either condition sets
