@@ -11,7 +11,9 @@ Catch errors per call when calls are independent, or use `Promise.allSettled()`.
 
 Use this skill only for a saved process envelope. With `agent-tools` loaded, foreground `tools.bash()` returns this envelope. `git` and `gh` return text. Use `read` for local Bash logs at returned paths. `createCaptureReadTool` and `createArtifactReadTool` are host-only factories. The `agent-tools` extension does not register them. Do not assume that either reader is callable.
 
-Before a capture read, check `ALL_TOOLS` for `capture_read`, then call `await describeTool("capture_read")`. Use the reader only when both show that it is callable; follow its declaration. Use a host-approved `artifact_read` route only for a specialized raw-data need the helper cannot express. Read the [advanced decoder](references/capture-decoding-advanced.md) for that route. Otherwise report the access limit.
+For a tool you have not used, look up its declaration with `return await api("capture_read")`. Reuse a declaration you have already seen. `api()` can return search results or a connection notice; its text does not prove that the exact tool is callable.
+
+Before a capture read, check the exact tool name in `ALL_TOOLS` and its declaration as in the example below. Use a host-approved `artifact_read` route only for a specialized raw-data need the helper cannot express. Read the [advanced decoder](references/capture-decoding-advanced.md) for that route. Otherwise report the access limit.
 
 Save a process envelope as a small checkpoint, not an evidence cache. Keep `details` unchanged, plus `is_error` and `preview_truncated`. Omit the success preview. Keep `stdout_text` only when no artifact is present; the decoder checks whether it is safe. On failure, keep `preview` only as opaque `failure_display` when no structured error or stderr artifact exists.
 

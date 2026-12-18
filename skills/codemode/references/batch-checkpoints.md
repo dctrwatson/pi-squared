@@ -1,6 +1,6 @@
 # Isolate process branches
 
-Use this recipe only when independent process calls need a shared checkpoint. The main [codemode skill](../SKILL.md) links here on demand. Tool results with `outputSchema` can resolve to structured error envelopes; inspect `is_error`, `details.ok`, and process status instead of relying on `catch`.
+Use this recipe only when independent process calls need a shared checkpoint. Look up unfamiliar tool declarations as described in the [codemode skill](../SKILL.md). The script still checks the exact names before dispatch. Tool results with `outputSchema` can resolve to structured error envelopes; inspect `is_error`, `details.ok`, and process status instead of relying on `catch`.
 
 Store a small pending list as `[{ key, tool, args, request }, ...]` in `saved-query-pending-branches`. Keep arguments bounded and free of credentials, authorization text, and raw arrays. `request` is only caller-approved scalar labels and limits. Select keys explicitly for every dispatch; a stored pending list does not authorize a retry.
 

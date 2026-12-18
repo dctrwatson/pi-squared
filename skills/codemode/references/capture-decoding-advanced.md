@@ -1,8 +1,8 @@
 # Saved-capture recipes
 
 Use `capture_read` first. Use a host-approved `artifact_read` grant only when the
-helper cannot express the operation. Check `ALL_TOOLS` and `describeTool()` before
-dispatch. These recipes describe the API; do not extract or execute their code.
+helper cannot express the operation. Use the [skill's discovery and preflight steps](../SKILL.md)
+before dispatch. These recipes describe the API; do not extract or execute their code.
 Write a bounded script for the observed producer schema. Never use `eval` or
 `Function`, or run text obtained from a document.
 
