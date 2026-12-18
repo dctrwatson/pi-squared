@@ -1,5 +1,6 @@
 import { access } from "node:fs/promises";
-import { basename, dirname } from "node:path";
+import { basename, dirname, isAbsolute } from "node:path";
+import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import type { ActivationOptions } from "./core.ts";
 import { parseNewWorkspace, parseWorkspaceDescribe, parseWorkspaceTarget, WorkspaceService } from "./core.ts";
 import { workspaceLabelText } from "./labels.ts";
@@ -83,8 +84,9 @@ Launch options:
                       Not valid with new or --current.
   --profile <name>    Allow --no-extensions after --. The name is a label only;
                       it does not load configuration or add Pi arguments.
-  -- <Pi arguments>   Forward arguments to Pi. Session options are not allowed;
-                      piw selects the workspace session.
+  -- <Pi arguments>   Forward arguments to Pi. piw selects the session.
+                      Set PI_CODING_AGENT_DIR to an absolute path instead of
+                      forwarding --agent-dir.
 
 New options (managed worktree by default):
   --no-worktree       Create the branch in the primary checkout instead.
@@ -226,8 +228,12 @@ const PROTECTED_SESSION_OPTIONS = new Set([
 const EXTENSION_DISCOVERY_OPTIONS = new Set(["--no-extensions", "-ne"]);
 
 export function validateForwardedPiArguments(args: string[], profile?: string): void {
-  for (const argument of args) {
+  const endOfOptions = args.indexOf("--");
+  for (const [index, argument] of args.entries()) {
     const option = argument.split("=", 1)[0] ?? argument;
+    if (option === "--agent-dir" && (endOfOptions === -1 || index < endOfOptions)) {
+      throw new WorkspaceError("Set PI_CODING_AGENT_DIR to an absolute path instead of forwarding --agent-dir");
+    }
     if (PROTECTED_SESSION_OPTIONS.has(option) || (!profile && EXTENSION_DISCOVERY_OPTIONS.has(option))) {
       throw new WorkspaceError(`piw manages ${option}; remove it from forwarded Pi arguments`);
     }
@@ -398,6 +404,9 @@ export async function resolveLaunch(
   if (parsed.prune) {
     const result = await service.prune();
     return { action: "prune", ...result };
+  }
+  if (!isAbsolute(getAgentDir())) {
+    throw new WorkspaceError("PI_CODING_AGENT_DIR must resolve to an absolute path");
   }
   const requestedLeasePid = Number(process.env.PIW_LEASE_PID);
   const leasePid = Number.isSafeInteger(requestedLeasePid) && requestedLeasePid > 0 ? requestedLeasePid : undefined;

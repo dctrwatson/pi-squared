@@ -104,13 +104,28 @@ Use `piw --profile <name> [workspace options] -- [Pi arguments]` for an explicit
 
 The profile lane accepts all normal forwarded Pi arguments. It also accepts `--no-extensions` and `-ne`, so a caller can combine extension discovery disablement with explicit `-e` or `--extension` resources. Use Pi resource controls after `--`, for example `--no-skills`, `--no-prompt-templates`, `--no-themes`, and `--no-context-files`. Ordinary `piw` continues to reject forwarded `--no-extensions` and `-ne`.
 
-`piw` always selects the session. Both lanes reject forwarded `--session`, `--session-id`, `--fork`, `--continue` or `-c`, `--resume` or `-r`, and `--no-session`.
+`piw` always selects the session. Both lanes reject forwarded `--session`, `--session-id`, `--fork`, `--continue` or `-c`, `--resume` or `-r`, and `--no-session`. Both lanes also reject `--agent-dir`. Set `PI_CODING_AGENT_DIR` to an absolute path before you run `piw`. This makes `piw` and Pi use the same agent directory even if the launcher changes directories. The agent directory does not change the existing Git workspace binding.
 
 ### Strict session resume
 
 Use `--expect-session <path>` only with an explicit local branch target, for example `piw --expect-session /absolute/path/to/session.jsonl feature/example`. It rejects a bare target, a pull request target, and `piw new`.
 
-Before checkout changes, session repair or replacement, and lease acquisition, `piw` resolves the expected path. It requires it to match the local branch workspace binding and validates that session's workspace metadata. It does not bind or rebind the session. Use this option when resumption must not repair or replace a branch binding.
+Before it changes a checkout or acquires a lease, `piw` checks that the path matches the saved branch binding and validates the session's workspace metadata. It refuses to relocate the workspace or repair or replace its session. A live lease blocks resumption.
+
+### Resume after a terminal restart
+
+Pi 1.10 does not provide a public hook to change its OSC 7577 resume command. The native command runs `pi --session` and does not activate a workspace or acquire its lease. To prevent this bypass, `piw` disables OSC 7577 for Pi processes it starts. Plain `pi` launches are unchanged. Do not use Pi's printed `pi --session` command or native terminal auto-resume to reopen a workspace.
+
+Use `/session` to record the session file path. To resume, use the original agent directory and repeat the original Pi resource, restriction, and project-trust options after `--`. Use the same `--profile` lane if you disabled extension discovery. Do not repeat an initial prompt. For example:
+
+```bash
+cd /path/to/workspace
+PI_CODING_AGENT_DIR=/path/to/agent piw --profile review \
+  --expect-session /path/to/session.jsonl branch:feature/example -- \
+  --no-extensions --extension /path/to/extension --tools read,grep --no-approve
+```
+
+Relative resource paths use the workspace directory from which Pi started. If you switched workspaces in Pi, use absolute paths that refer to the original resources. Do not copy `--approve` to a different directory unless you also intend to trust that directory. Use the original session directory override too, if you set one.
 
 ### Programmatic pre-activation validation
 

@@ -1,3 +1,5 @@
+import { readdir } from "node:fs/promises";
+
 import {
   test,
   assert,
@@ -9,6 +11,7 @@ import {
   tmpdir,
   utimes,
   writeFile,
+  readFile,
   realpath,
   rm,
   hostname,
@@ -20,6 +23,7 @@ import {
   NodeProcessRunner,
   resolveLaunch,
   parseLauncherArguments,
+  validateForwardedPiArguments,
   picker,
   git,
   gitSucceeds,
@@ -221,6 +225,130 @@ test("a profile forwards explicit Pi resources with the workspace session", asyn
     ]);
     assert.equal((await state.readLease(record.session))?.pid, process.pid);
     await state.releaseLease(record);
+  } finally {
+    await removeRepository(root);
+  }
+});
+
+test("piw allows --agent-dir as a literal prompt after Pi's end-of-options marker", () => {
+  assert.doesNotThrow(() => validateForwardedPiArguments(["--", "--agent-dir"]));
+});
+
+test("piw rejects agent directory flags and relative profile paths before activation", async () => {
+  const root = await repository();
+  try {
+    const piw = resolve(process.cwd(), "bin/piw");
+    for (const profile of [[], ["--profile", "review"]]) {
+      for (const args of [["--agent-dir", "relative"], [`--agent-dir=${root}`]]) {
+        const result = spawnSync(piw, [...profile, "new", "feature", "--", ...args], {
+          cwd: root,
+          encoding: "utf8",
+        });
+        assert.ifError(result.error);
+        assert.equal(result.status, 1, result.stderr);
+        assert.match(result.stderr, /PI_CODING_AGENT_DIR/);
+      }
+    }
+    const result = spawnSync(piw, ["new", "feature"], {
+      cwd: root,
+      env: { ...process.env, PI_CODING_AGENT_DIR: "relative" },
+      encoding: "utf8",
+    });
+    assert.ifError(result.error);
+    assert.equal(result.status, 1, result.stderr);
+    assert.match(result.stderr, /absolute path/);
+    assert.equal(gitSucceeds(root, "rev-parse", "--verify", "feature"), false);
+    assert.equal(git(root, "branch", "--show-current"), "main");
+  } finally {
+    await removeRepository(root);
+  }
+});
+
+test("piw resumes the exact managed session with its lease, agent directory, and original Pi arguments", async () => {
+  const root = await repository();
+  try {
+    const piw = resolve(process.cwd(), "bin/piw");
+    const fakeBin = join(root, ".git", "fake-bin");
+    const agentDir = join(root, ".git", "agent profile");
+    await mkdir(fakeBin);
+    await writeFile(join(fakeBin, "pi"), `#!/usr/bin/env node
+console.log(JSON.stringify({
+  argv: process.argv.slice(2),
+  cwd: process.cwd(),
+  agentDir: process.env.PI_CODING_AGENT_DIR,
+  pid: process.pid,
+  hasResumeToken: Object.hasOwn(process.env, "OSC7577_TOKEN"),
+}));
+`, { mode: 0o755 });
+    const env = {
+      ...process.env,
+      PATH: `${fakeBin}:${process.env.PATH ?? ""}`,
+      PI_CODING_AGENT_DIR: agentDir,
+      OSC7577_TOKEN: "test-terminal-token",
+    };
+    const piArgs = ["--no-extensions", "-e", "./review extension.ts", "-t", "read,grep", "--no-approve"];
+    const launch = (args, cwd = root) => spawnSync(piw, ["--profile", "review", ...args, "--", ...piArgs], {
+      cwd,
+      env,
+      encoding: "utf8",
+    });
+    const initial = launch(["new", "feature"]);
+    assert.ifError(initial.error);
+    assert.equal(initial.status, 0, initial.stderr);
+    const firstPi = JSON.parse(initial.stdout);
+    const service = new WorkspaceService(root);
+    const state = await service.state();
+    const record = await state.getWorkspace("feature");
+    assert.ok(record.session.startsWith(`${agentDir}/sessions/`));
+    assert.equal((await readdir(join(agentDir, "workspace-repositories"))).length, 1);
+    assert.equal(firstPi.cwd, record.cwd);
+    assert.equal(firstPi.agentDir, agentDir);
+    assert.equal(firstPi.hasResumeToken, false);
+    const originalSession = await readFile(record.session, "utf8");
+
+    const resumeArgs = ["--expect-session", record.session, "branch:feature"];
+    await state.acquireLease(record);
+    const busy = launch(resumeArgs, record.cwd);
+    assert.ifError(busy.error);
+    assert.equal(busy.status, 1, busy.stderr);
+    assert.match(busy.stderr, /active in another Pi session/);
+    assert.equal(busy.stdout, "");
+    assert.equal((await state.readLease(record.session))?.pid, process.pid);
+    await state.releaseLease(record);
+
+    const resumed = launch(resumeArgs, record.cwd);
+    assert.ifError(resumed.error);
+    assert.equal(resumed.status, 0, resumed.stderr);
+    const resumedPi = JSON.parse(resumed.stdout);
+    // The launcher must pass the Pi argument vector through without changes.
+    assert.deepEqual(resumedPi.argv, ["--session", record.session, ...piArgs]);
+    assert.equal(resumedPi.cwd, record.cwd);
+    assert.equal(resumedPi.agentDir, agentDir);
+    assert.equal(resumedPi.hasResumeToken, false);
+    assert.equal((await state.readLease(record.session))?.pid, resumedPi.pid);
+    assert.equal(await readFile(record.session, "utf8"), originalSession);
+    assert.equal((await state.getWorkspace("feature"))?.session, record.session);
+  } finally {
+    await removeRepository(root);
+  }
+});
+
+test("piw strict resume refuses to relocate a saved session", async () => {
+  const root = await repository();
+  try {
+    git(root, "checkout", "-b", "feature");
+    const sessions = new FakeSessions(root);
+    const service = new WorkspaceService(root, { sessions });
+    const { state, record } = await mapWorkspace(service, sessions, "feature", root);
+    const worktrees = git(root, "worktree", "list", "--porcelain");
+    await assert.rejects(
+      resolveLaunch(["--worktree", "--expect-session", record.session, "feature"], root),
+      /requires the saved checkout/,
+    );
+    assert.equal(git(root, "worktree", "list", "--porcelain"), worktrees);
+    assert.equal(git(root, "branch", "--show-current"), "feature");
+    assert.equal((await state.getWorkspace("feature"))?.session, record.session);
+    assert.equal(await state.readLease(record.session), undefined);
   } finally {
     await removeRepository(root);
   }

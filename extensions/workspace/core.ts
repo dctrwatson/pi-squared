@@ -551,19 +551,19 @@ export class WorkspaceService {
     return this.sessions.bind(record.session, metadata);
   }
 
-  private async assertExpectedSession(state: WorkspaceState, branch: string, expectedSession: string): Promise<void> {
-    const record = await state.getWorkspace(branch);
-    if (
-      !record ||
-      !(await this.recordMatchesRepository(record, state)) ||
-      resolve(record.session) !== resolve(expectedSession)
-    ) {
+  private async requireExpectedSession(
+    branch: string,
+    expectedSession: string,
+    record: WorkspaceRecord | undefined,
+  ): Promise<WorkspaceRecord> {
+    if (!record || resolve(record.session) !== resolve(expectedSession)) {
       throw new WorkspaceError(`Expected session does not match the local ${branch} workspace binding`);
     }
     const metadata = workspaceMetadata(record.repository, record.branch, record.cwd, record.prs);
     if (!(await this.sessions.validate(record.session, metadata))) {
       throw new WorkspaceError(`Expected session is not valid for the local ${branch} workspace binding`);
     }
+    return record;
   }
 
   private async liveWorkspaceAt(
@@ -1317,10 +1317,8 @@ export class WorkspaceService {
   async activate(target: WorkspaceTarget, options: ActivationOptions): Promise<Activation> {
     const state = await this.state();
     return state.withMutationLock(async () => {
-      if (options.expectedSession) {
-        if (target.type !== "branch")
-          throw new WorkspaceError("Expected session requires an explicit local branch target");
-        await this.assertExpectedSession(state, target.branch, options.expectedSession);
+      if (options.expectedSession && target.type !== "branch") {
+        throw new WorkspaceError("Expected session requires an explicit local branch target");
       }
       const detail = target.type === "pr" ? await this.pullRequest(target) : undefined;
       const branch = detail?.branch ?? (target.type === "branch" ? target.branch : undefined);
@@ -1339,6 +1337,9 @@ export class WorkspaceService {
         : stored?.branch === branch && (await this.recordMatchesRepository(stored, state))
           ? stored
           : undefined;
+      const expected = options.expectedSession
+        ? await this.requireExpectedSession(branch, options.expectedSession, existing)
+        : undefined;
       if (pr && existing && !existing.prs?.some((linked) => isPullRequest(linked) && samePullRequest(linked, pr))) {
         throw new WorkspaceError(`Pull request #${pr.number} is not linked to workspace ${branch}`);
       }
@@ -1375,6 +1376,7 @@ export class WorkspaceService {
           detail,
           trustedPullRequest,
           rollback,
+          expected,
         );
         await state.acquireLeaseLocked(activation.result.record, ownerPid);
         const switched = await options.switchSession(activation.result.record.session);
@@ -1555,11 +1557,18 @@ export class WorkspaceService {
     detail: PullRequestDetails | undefined,
     trustedPullRequest: boolean,
     rollback: Rollback,
+    expected?: WorkspaceRecord,
   ): Promise<{ result: Activation; rollback: Rollback }> {
     const primary = rollback.primary;
     if (!primary) throw new WorkspaceError("Git did not report a primary checkout");
     const current = (await this.git.paths()).currentCwd;
     const worktree = await this.git.findWorktree(branch);
+    if (expected) {
+      const selectedCwd = worktree?.cwd ?? primary;
+      if ((parallel && selectedCwd === primary) || !(await samePath(expected.cwd, selectedCwd))) {
+        throw new WorkspaceError(`Expected session requires the saved checkout for workspace ${branch}`);
+      }
+    }
     let cwd: string;
     let needsPrCheckout = detail !== undefined && !trustedPullRequest;
     let createdSession = false;
@@ -1605,23 +1614,29 @@ export class WorkspaceService {
     }
 
     if (detail && needsPrCheckout) await this.checkoutPullRequest(detail, cwd);
-    const resolvedSession = await this.sessionForWorkspace(state, branch, cwd, pr, existing);
-    const { metadata, session } = resolvedSession;
-    createdSession = resolvedSession.created;
-    if (createdSession) rollback.createdSession = session;
-    const record: WorkspaceRecord = {
-      version: 2,
-      repository: state.commonDir,
-      branch,
-      ...(await state.getWorkspaceLabels(branch)),
-      session,
-      cwd: await canonicalPath(cwd),
-      ...workspacePullRequestFields(metadata.prs),
-      updatedAt: now(),
-    };
-    rollback.record = record;
-    rollback.config = await state.snapshot([state.sessionKey(branch), state.prKey(branch), state.lastKey]);
-    await state.putWorkspace(record);
+    let record: WorkspaceRecord;
+    if (expected) {
+      record = expected;
+      rollback.config = await state.snapshot([state.lastKey]);
+      await state.rememberRepository();
+    } else {
+      const { metadata, session, created } = await this.sessionForWorkspace(state, branch, cwd, pr, existing);
+      createdSession = created;
+      if (createdSession) rollback.createdSession = session;
+      record = {
+        version: 2,
+        repository: state.commonDir,
+        branch,
+        ...(await state.getWorkspaceLabels(branch)),
+        session,
+        cwd: await canonicalPath(cwd),
+        ...workspacePullRequestFields(metadata.prs),
+        updatedAt: now(),
+      };
+      rollback.record = record;
+      rollback.config = await state.snapshot([state.sessionKey(branch), state.prKey(branch), state.lastKey]);
+      await state.putWorkspace(record);
+    }
     await state.putLast(record);
     return {
       result: {

@@ -1,6 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# Pi's OSC 7577 command starts Pi without the workspace lease.
+terminal_resume="${OSC7577_TOKEN:+yes}"
+unset OSC7577_TOKEN
+
 SOURCE="${BASH_SOURCE[0]}"
 while [ -L "$SOURCE" ]; do
   DIR="$(cd -P "$(dirname "$SOURCE")" >/dev/null 2>&1 && pwd)"
@@ -46,4 +50,7 @@ if ((${#fields[@]} < 2)); then
 fi
 
 cd -- "${fields[0]}"
+if [[ "$terminal_resume" == "yes" ]]; then
+  echo "piw: Terminal auto-resume is unavailable for workspaces. Resume with piw --expect-session and the original Pi options." >&2
+fi
 exec pi --session "${fields[1]}" "${fields[@]:2}"
