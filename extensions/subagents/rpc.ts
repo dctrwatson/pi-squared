@@ -87,7 +87,8 @@ export class SubagentRpcClient {
   private readonly pending = new Map<string, PendingRequest>();
   private requestId = 0;
   private stderr = "";
-  private stdoutBuffer = "";
+  // Keep incomplete lines in parts so each chunk needs only one scan.
+  private readonly stdoutLineParts: string[] = [];
   private readonly decoder = new StringDecoder("utf8");
   private stopping = false;
   private processObserved = false;
@@ -283,26 +284,26 @@ export class SubagentRpcClient {
   }
 
   private consumeStdout(chunk: Buffer | string): void {
-    this.stdoutBuffer += typeof chunk === "string" ? chunk : this.decoder.write(chunk);
-    while (true) {
-      const newline = this.stdoutBuffer.indexOf("\n");
-      if (newline === -1) break;
-      let line = this.stdoutBuffer.slice(0, newline);
-      this.stdoutBuffer = this.stdoutBuffer.slice(newline + 1);
-      if (line.endsWith("\r")) line = line.slice(0, -1);
-      this.handleLine(line);
+    const text = typeof chunk === "string" ? chunk : this.decoder.write(chunk);
+    let start = 0;
+    for (let newline = text.indexOf("\n"); newline !== -1; newline = text.indexOf("\n", start)) {
+      this.handleLine(text.slice(start, newline));
+      start = newline + 1;
     }
+    if (start < text.length) this.stdoutLineParts.push(text.slice(start));
   }
 
   private finishStdout(): void {
-    this.stdoutBuffer += this.decoder.end();
-    if (!this.stdoutBuffer) return;
-    const line = this.stdoutBuffer.endsWith("\r") ? this.stdoutBuffer.slice(0, -1) : this.stdoutBuffer;
-    this.stdoutBuffer = "";
-    this.handleLine(line);
+    this.handleLine(this.decoder.end());
   }
 
   private handleLine(line: string): void {
+    if (this.stdoutLineParts.length > 0) {
+      this.stdoutLineParts.push(line);
+      line = this.stdoutLineParts.join("");
+      this.stdoutLineParts.length = 0;
+    }
+    if (line.endsWith("\r")) line = line.slice(0, -1);
     if (!line.trim()) return;
     let parsed: unknown;
     try {
