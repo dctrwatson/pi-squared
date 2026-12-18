@@ -46,8 +46,6 @@ These skills are not in the package skill list. Load them explicitly or attach t
 Repository-defined Pi harness tools use `snake_case` inputs. Their result details include `ok` and `tool`. Recoverable failures also include `error.code` and `error.message`.
 
 - [**subagents**](extensions/subagents/README.md) — Runs Pi-only asynchronous subagent sessions with separate conversation context, shared host authority, normal Pi tool access, bundled agent tools and sleep prevention, selectable lifetimes, explicit blocker handoffs, and human controls.
-- [**qa**](extensions/qa.ts) — Extracts questions from assistant responses and presents an interactive wizard for answering them.
-- [**handoff**](extensions/handoff.ts) — Starts a fresh linked session with the latest complete assistant response, or `/handoff generate` creates a compact handoff draft from active context.
 - [**prevent-idle**](extensions/prevent-idle.ts) — On macOS, holds a `kIOPMAssertionTypePreventUserIdleSystemSleep` assertion through `osascript` while Pi is working, then releases it when the agent settles.
 - [**interactive-shell**](extensions/interactive-shell.ts) — Runs every `!!command` with direct terminal access while Pi's TUI is suspended. Short commands wait for a key after exit. Commands that stay open, such as a pager, return to Pi at exit. Plain `!command` retains normal captured-output behavior.
 - [**workspace**](extensions/workspace/README.md) — Binds Pi sessions to Git branch workspaces, with optional pull requests and managed worktrees. Includes the `piw` launcher.

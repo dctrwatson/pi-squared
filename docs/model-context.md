@@ -15,7 +15,7 @@ provider request or proves model behavior.
 | `extensions/subagents` | Active tool metadata; selected child profile; dispatch and completion | Scope, ownership, continuity, and concise evidence reports |
 | `extensions/workspace` | A session owns its workspace | Stable coding guidance and the conditional PM skill hint |
 | `skills`, `manual-skills`, workspace PM skill | Metadata at native discovery; full text on request or explicit selection | Task-specific procedures within existing authority |
-| `handoff.ts`, `qa.ts`, `agent-tools/web-search.ts` | A requested auxiliary model call | A narrow transformation or search, not continuation of the parent task |
+| `extensions/agent-tools/web-search.ts` | A web search request | Search without the parent conversation |
 
 Persona bodies load only for the selected child. Native skill discovery adds metadata,
 not skill bodies; Pi loads bodies on demand.
