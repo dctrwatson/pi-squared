@@ -243,18 +243,24 @@ Panel key hints use the host's configured keybindings. A cost total is marked
 Other totals are marked `est.`. Input, output, and cache cost components remain
 catalog estimates. Per-request cost metadata excludes earlier requests.
 
-Children keep Pi's global `cacheWarming` setting. Pi 1.5.1 and newer default to
-`"idle"`, which can refresh eligible caches for up to 30 minutes between runs.
+Children keep Pi's global `cacheWarming` setting. The default is `"idle"`, which
+can refresh eligible caches for up to 30 minutes between runs.
 Pi makes each refresh decision from its estimated cost and expected reuse. Set
 `cacheWarming` to `"streaming"` or `"off"` in Pi's global settings to limit this
 behavior. This extension does not change that setting.
 
 Live panel totals include successful active and idle cache refreshes received
 through RPC. Refreshes do not add assistant turns or transcript content. A refresh
-belongs to the run active when its usage arrives. With no active run, its usage
-counts only in the panel, including during result finalization. Pi's usage entry
-does not identify the run in which the refresh started. Panel totals cover usage
+belongs to the run active when its usage arrives. With no active run, including
+during result finalization, it does not count toward a run. Pi's usage entry does
+not identify the run in which the refresh started. Panel totals cover usage
 observed by the current controller, not the complete saved session history.
+
+The parent footer and `/session` also count live child assistant usage and
+separate child usage records with a known provider and model.
+These records do not enter model context. Restoring a child does not count its
+previous usage again. Usage that the child does not report or attribute stays
+out of the parent total.
 
 `/subagents --disable` removes model tool access for future calls; `--enable` restores it. Neither command stops children.
 

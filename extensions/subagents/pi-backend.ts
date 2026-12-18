@@ -25,6 +25,7 @@ import {
   type SubagentUsage,
   type SubagentUserMessage,
 } from "./backend.ts";
+import { PiLiveUsage } from "./pi-usage.ts";
 import { isSubagentReport, SUBAGENT_REPORT_TOOL_NAME } from "./report.ts";
 import { SubagentRpcClient, type SubagentRpcClientOptions, type SubagentRpcOutput } from "./rpc.ts";
 
@@ -664,6 +665,7 @@ export class PiRpcBackend implements SubagentBackend {
   /** Share a clear_queue response with simultaneous parent cancellation handlers. */
   private clearQueuePromise: Promise<SubagentClearedQueue | undefined> | undefined;
   private runCount = 0;
+  private liveUsage: PiLiveUsage | undefined;
   private readonly rpc: PiRpcClient;
   private readonly options: SubagentBackendOptions;
 
@@ -680,6 +682,7 @@ export class PiRpcBackend implements SubagentBackend {
       ...(options.onProcess ? { onProcess: options.onProcess } : {}),
       onOutput: (output) => this.handleOutput(output),
       onExit: (details) => {
+        this.liveUsage = undefined;
         this.extensionUiResponseIds.clear();
         this.runCompletions.clear();
         this.reportCalls.clear();
@@ -695,6 +698,7 @@ export class PiRpcBackend implements SubagentBackend {
   }
 
   async start(): Promise<void> {
+    if (this.options.onUsage) this.liveUsage ??= new PiLiveUsage();
     await this.call(() => this.rpc.start());
   }
 
@@ -702,6 +706,7 @@ export class PiRpcBackend implements SubagentBackend {
     try {
       await this.call(() => this.rpc.stop());
     } finally {
+      this.liveUsage = undefined;
       this.extensionUiResponseIds.clear();
       this.runCompletions.clear();
       this.reportCalls.clear();
@@ -877,6 +882,8 @@ export class PiRpcBackend implements SubagentBackend {
   }
 
   private handleOutput(output: SubagentRpcOutput): void {
+    const modelUsage = this.liveUsage?.observe(output);
+    if (modelUsage) this.options.onUsage?.(modelUsage);
     if (output.type === "entry_appended") {
       const entry = isRecord(output.entry) ? output.entry : undefined;
       const usage = entry?.type === "usage" && entry.kind === "cache_warm" ? usageFrom(entry.usage) : undefined;

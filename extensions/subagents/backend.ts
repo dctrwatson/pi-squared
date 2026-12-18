@@ -388,6 +388,13 @@ export interface SubagentProcessInvocation {
 /** Host-only process binding. Never persist this callback or expose it as a tool argument. */
 export type SubagentProcessObserver = (child: ChildProcess) => Promise<void> | void;
 
+export interface SubagentModelUsageRecord {
+  readonly kind: string;
+  readonly provider: string;
+  readonly model: string;
+  readonly usage: Usage;
+}
+
 export interface SubagentBackendOptions {
   readonly cwd: string;
   readonly args: readonly string[];
@@ -397,6 +404,8 @@ export interface SubagentBackendOptions {
   readonly invocation?: SubagentProcessInvocation;
   /** Awaited after native handlers are installed and before the first RPC command. */
   readonly onProcess?: SubagentProcessObserver;
+  /** Live model usage only. Do not send this to the controller or model. */
+  readonly onUsage?: (record: SubagentModelUsageRecord) => void;
   readonly onEvent: (event: SubagentBackendEvent) => void;
   readonly onExit: (details: SubagentBackendExit) => void;
 }

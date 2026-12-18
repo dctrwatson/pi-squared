@@ -5,6 +5,7 @@ import { type ExtensionAPI, type ExtensionContext, getAgentDir } from "@earendil
 import { SubagentActivity, type SubagentActivityQuery, type SubagentActivitySnapshot } from "./activity.ts";
 import type {
   SubagentBackendFactory,
+  SubagentModelUsageRecord,
   SubagentProcessEnvironment,
   SubagentProcessInvocation,
   SubagentProcessObserver,
@@ -724,7 +725,7 @@ export class PersistentSubagentRegistry {
   private readonly runReferences = new Map<string, RunSnapshotReference>();
   private readonly persistedRunReferences = new Map<string, string>();
   private readonly runListeners = new Set<() => void>();
-  private readonly pi: ExtensionAPI;
+  private readonly pi: ExtensionAPI & { appendUsage?(record: SubagentModelUsageRecord & { note?: string }): void };
   private readonly backendFactory: SubagentBackendFactory;
   private readonly validateRestoredSubagent?: (stored: Readonly<StoredSubagent>) => void;
   private readonly piLaunchPolicy?: SubagentPiLaunchPolicy;
@@ -1827,6 +1828,8 @@ export class PersistentSubagentRegistry {
     const epoch = this.epoch;
     const current = (): boolean =>
       this.epoch === epoch && this.records.get(stored.id) === record && record.controller === controller;
+    // Pi before 1.8 has no usage API.
+    const appendUsage = typeof this.pi.appendUsage === "function" ? this.pi.appendUsage.bind(this.pi) : undefined;
     const controller: SubagentSessionController = new SubagentSessionController(
       ctx,
       {
@@ -1916,9 +1919,24 @@ export class PersistentSubagentRegistry {
           } else this.persist();
         },
       },
-      launch?.onProcess
-        ? (options) => this.backendFactory({ ...options, onProcess: launch.onProcess })
-        : this.backendFactory,
+      (options) =>
+        this.backendFactory({
+          ...options,
+          ...(launch?.onProcess ? { onProcess: launch.onProcess } : {}),
+          ...(appendUsage
+            ? {
+                onUsage: (usage) => {
+                  // Ownership follows the controller, not a wait or prompt signal. An aborted response can have usage.
+                  if (!current() || this.ownerSessionId !== ctx.sessionManager.getSessionId()) return;
+                  try {
+                    appendUsage({ ...usage, kind: "subagent", note: `child_id=${stored.id}; operation=${usage.kind}` });
+                  } catch (error) {
+                    if (ctx.hasUI) ctx.ui.notify(`Could not record subagent usage: ${errorMessage(error)}`, "warning");
+                  }
+                },
+              }
+            : {}),
+        }),
     );
     record.controller = controller;
     record.observedSettlementRevision = controller.settlementRevision;
