@@ -412,7 +412,7 @@ export function formatProcessResult(
   stderr: CapturedProcessStream,
   capture: { stdout: ProcessCaptureState; stderr: ProcessCaptureState },
   maxOutputBytes = DEFAULT_PROCESS_OUTPUT_BYTES,
-  wrapperError?: string,
+  { wrapperError, deferStderrOnSuccess }: { wrapperError?: string; deferStderrOnSuccess?: boolean } = {},
 ): FormattedProcessResult {
   validateOutputBudget(maxOutputBytes);
   const unsuccessful =
@@ -421,6 +421,16 @@ export function formatProcessResult(
     status.signal !== null ||
     status.timed_out ||
     status.stop_reason !== null;
+  const deferStderr =
+    deferStderrOnSuccess &&
+    !unsuccessful &&
+    status.exit_code === 0 &&
+    status.cleanup === "complete" &&
+    capture.stdout === "complete" &&
+    capture.stderr === "complete" &&
+    stdout.totalBytes > 0 &&
+    stderr.totalBytes > 0 &&
+    stderr.path !== undefined;
   const publishPaths = !!wrapperError || status.cleanup === "pending";
   const previews = (stdoutShare: number, stderrShare: number): [PreviewResult, PreviewResult] => {
     const out = buildPreview(stdout, capture.stdout, stdoutShare, unsuccessful);
@@ -431,7 +441,7 @@ export function formatProcessResult(
     }
     return [out, err];
   };
-  const [fullOut, fullErr] = previews(maxOutputBytes, maxOutputBytes);
+  const [fullOut, fullErr] = previews(maxOutputBytes, deferStderr ? 0 : maxOutputBytes);
   if (fullOut.details.preview === "complete" && fullErr.details.preview === "complete") {
     const compact =
       !unsuccessful &&
@@ -467,11 +477,11 @@ export function formatProcessResult(
   const overhead =
     Buffer.byteLength(headers.filter((header): header is string => header !== undefined).join("\n")) +
     Number(stdout.totalBytes > 0) +
-    Number(stderr.totalBytes > 0);
+    Number(!deferStderr && stderr.totalBytes > 0);
   if (overhead > maxOutputBytes) throw new ProcessResultBudgetError();
   const available = maxOutputBytes - overhead;
   const outNonempty = stdout.totalBytes > 0;
-  const errNonempty = stderr.totalBytes > 0;
+  const errNonempty = !deferStderr && stderr.totalBytes > 0;
   let outShare = outNonempty ? (errNonempty ? Math.ceil(available / 2) : available) : 0;
   let errShare = errNonempty ? (outNonempty ? Math.floor(available / 2) : available) : 0;
   const outFull = fullDecodedBytes(stdout);
@@ -592,7 +602,7 @@ export function formatProcessFailure(
         process.stderr,
         process.capture,
         maxOutputBytes,
-        errorText,
+        { wrapperError: errorText },
       );
       return {
         text: formatted.text,

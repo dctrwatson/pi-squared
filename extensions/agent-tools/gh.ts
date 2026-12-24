@@ -217,6 +217,7 @@ async function executeGh(
       stdin: input.stdin,
       timeoutSeconds: input.timeoutSeconds,
       maxOutputBytes: input.maxOutputBytes,
+      deferStderrOnSuccess: true,
       signal,
       onUpdate,
       onArtifactCreated: options.onArtifactCreated,

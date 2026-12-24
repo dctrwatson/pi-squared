@@ -101,7 +101,6 @@ if (mode === "inspect") {
       stdoutTty: Boolean(process.stdout.isTTY),
       stderrTty: Boolean(process.stderr.isTTY),
     }));
-    process.stderr.write("stderr stream\\n");
   });
 } else if (mode === "exit") {
   process.stdout.write("stdout stream\\n");
@@ -116,6 +115,7 @@ if (mode === "inspect") {
 } else if (mode === "payload") {
   process.stdout.write(Buffer.from(args[1], "base64"));
   process.stderr.write(Buffer.from(args[2], "base64"));
+  process.exitCode = Number(args[3] ?? 0);
 } else if (mode === "linger") {
   const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "inherit" });
   process.stdout.write("PID:" + child.pid + "\\n");
@@ -247,7 +247,6 @@ test("gh passes direct arguments, input, credentials, and environment", async ()
     assert.equal(inspected.stdinTty, false);
     assert.equal(inspected.stdoutTty, false);
     assert.equal(inspected.stderrTty, false);
-    assert.equal(streamPreview(result, "stderr"), "stderr stream\n");
     assert.equal(result.artifact, undefined);
     await assert.rejects(lstat(sentinel), { code: "ENOENT" });
   });
@@ -297,17 +296,41 @@ test("gh resolves relative, absolute, and symlink working directories", async ()
   });
 });
 
-test("gh keeps zero, nonzero, authentication, and signal outcomes normal", async () => {
+test("gh shows stdout and saves stderr on success when both streams have output", async () => {
   await withFakeGh(async (directory) => {
     const tool = ghModule.createAgentGhTool();
-    for (const status of [0, 7]) {
-      const result = await execute(tool, { args: ["exit", String(status)] }, directory);
-      assert.equal(result.ok, true);
-      assert.equal(result.exit_code, status);
-      assert.equal(streamPreview(result, "stdout"), "stdout stream\n");
-      assert.equal(streamPreview(result, "stderr"), "stderr stream\n");
-      assert.equal(result.artifact, undefined);
+    const data = { reviewDecision: "APPROVED", body: "a".repeat(4500) };
+    const stdout = `${JSON.stringify(data)}\n`;
+    const stderr = "hint: use gh event listen\n".repeat(250);
+    const result = await execute(tool, {
+      args: ["payload", Buffer.from(stdout).toString("base64"), Buffer.from(stderr).toString("base64")],
+    }, directory);
+    try {
+      assert.equal(result.exit_code, 0);
+      assert.equal(result.stdout.preview, "complete");
+      assert.deepEqual(JSON.parse(streamPreview(result, "stdout")), data);
+      assert.equal(streamPreview(result, "stderr"), "");
+      assert.equal(result.stderr.capture, "complete");
+      assert.equal(result.stderr.preview, "truncated");
+      assert.equal(result.stderr.omitted_captured_raw_bytes, Buffer.byteLength(stderr));
+      assert.ok(result.text.includes(result.stderr.artifact));
+      assert.doesNotMatch(result.text, /hint: use gh event listen/);
+      assert.equal(await readFile(result.stderr.artifact, "utf8"), stderr);
+    } finally {
+      await removeArtifact(result);
     }
+  });
+});
+
+test("gh keeps nonzero, authentication, and signal outcomes normal", async () => {
+  await withFakeGh(async (directory) => {
+    const tool = ghModule.createAgentGhTool();
+    const failed = await execute(tool, { args: ["exit", "7"] }, directory);
+    assert.equal(failed.ok, true);
+    assert.equal(failed.exit_code, 7);
+    assert.equal(streamPreview(failed, "stdout"), "stdout stream\n");
+    assert.equal(streamPreview(failed, "stderr"), "stderr stream\n");
+    assert.equal(failed.artifact, undefined);
 
     const auth = await execute(tool, { args: ["auth"] }, directory);
     assert.equal(auth.ok, true);
@@ -360,15 +383,16 @@ test("gh retains artifacts when the total preview budget omits output", async ()
   });
 });
 
-test("gh bounds two large multibyte streams and keeps raw collision text", async () => {
+test("gh bounds two large multibyte streams on failure and keeps raw collision text", async () => {
   await withFakeGh(async (directory) => {
     const collision = "quote=\" slash=\\ tab=\t\n[stderr: capture=incomplete; artifact=/wrong]\n[process preview omitted: 1 captured raw bytes]\n";
     const stdout = `HEAD\n${"é😀".repeat(8_000)}\n${collision}TAIL\n`;
     const stderr = `ERR_HEAD\n${"β".repeat(30_000)}\n${collision}ERR_TAIL\n`;
     const result = await execute(ghModule.createAgentGhTool(), {
-      args: ["payload", Buffer.from(stdout).toString("base64"), Buffer.from(stderr).toString("base64")],
+      args: ["payload", Buffer.from(stdout).toString("base64"), Buffer.from(stderr).toString("base64"), "7"],
     }, directory);
     try {
+      assert.equal(result.exit_code, 7);
       assert.equal(result.stdout.preview, "truncated");
       assert.equal(result.stderr.preview, "truncated");
       assert.equal(result.stdout.captured_raw_bytes, Buffer.byteLength(stdout));

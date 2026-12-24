@@ -57,6 +57,7 @@ export interface DirectProcessOptions {
   stdin?: string;
   timeoutSeconds: number;
   maxOutputBytes?: number;
+  deferStderrOnSuccess?: boolean;
   artifactRoot?: string;
   artifactRetention?: ProcessArtifactRetention;
   signal?: AbortSignal;
@@ -294,6 +295,7 @@ export async function runDirectProcess(
       stderr,
       snapshot.capture,
       maxOutputBytes,
+      { deferStderrOnSuccess: options.deferStderrOnSuccess },
     );
   };
   const recordProgressError = (error: unknown): void => {
