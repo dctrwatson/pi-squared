@@ -28,6 +28,26 @@ before native input can use the [startup fence helper](docs/startup-fence.md).
 - [**review-pr**](skills/review-pr/SKILL.md) — Reviews GitHub PRs and stacks, checks fixes on re-review, and submits feedback only on explicit request.
 - [**revise-pr**](skills/revise-pr/SKILL.md) — Handles GitHub PR feedback end-to-end: reviews comments and inline threads, makes or plans the appropriate changes, and posts replies on GitHub.
 
+### Conditional skills
+
+To add skills by GitHub repository, create `conditional-skills.json` in the Pi agent directory
+(default: `~/.pi/agent/`). Use absolute paths or paths that start with `~/`.
+
+```json
+{
+  "skills": ["~/private/skills/domain"],
+  "excludeRepos": ["example/public-project", "user/personal-project"]
+}
+```
+
+At startup and on `/reload`, [conditional-skills](extensions/conditional-skills.ts) checks the Git `origin`
+of the session directory. It adds the skills for **all GitHub repositories except those listed**, including
+new public repositories. Names are case-insensitive. The extension does not check visibility or contact GitHub.
+If the configuration or GitHub origin is missing, the extension adds no skills.
+
+Keep these skills out of other skill lists and discovery directories. Exclusions do not remove skills from
+other sources or clear conversation history. Start a new session when you change repositories.
+
 ## Manual skills
 
 These skills are not in the package skill list. Load them explicitly or attach them to a persona.
