@@ -99,13 +99,13 @@ esac
 if [ "$action" = "push-only" ] || [ "$action" = "edit" ]; then
   [ "${#reviewers[@]}" -eq 0 ] && [ "${#labels[@]}" -eq 0 ] && [ "${#assignees[@]}" -eq 0 ] || pr_die "--$action does not accept metadata options"
 fi
-for command in git gh jq; do pr_require_command "$command"; done
+pr_require_commands git gh jq
 pr_require_repo
-gh auth status >/dev/null 2>&1 || pr_die "gh is not authenticated. Run 'gh auth login' first"
+pr_require_gh_auth
 
-state_file=$(pr_canonical_existing_path "$state_file")
+state_file=$(pr_existing_path "$state_file")
 if [ -n "$title_file" ]; then
-  title_file=$(pr_canonical_existing_path "$title_file")
+  title_file=$(pr_existing_path "$title_file")
   title=$(pr_validate_title_file "$title_file")
 fi
 if [ "$body_file" = "-" ]; then
@@ -115,7 +115,7 @@ if [ "$body_file" = "-" ]; then
   cat > "$body_file"
   [ -s "$body_file" ] || pr_die "No PR body on standard input"
 elif [ -n "$body_file" ]; then
-  body_file=$(pr_canonical_existing_path "$body_file")
+  body_file=$(pr_existing_path "$body_file")
   [ -r "$body_file" ] || pr_die "Body file is not readable: $body_file"
 fi
 

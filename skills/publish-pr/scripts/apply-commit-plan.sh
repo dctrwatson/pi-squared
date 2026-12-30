@@ -10,12 +10,12 @@ usage() {
 }
 
 [ "$#" -ge 2 ] && [ "$#" -le 3 ] || { usage; exit 1; }
-for command in git jq mktemp; do pr_require_command "$command"; done
+pr_require_commands git jq mktemp
 pr_require_repo
 pr_require_clean_tree
 
-state_file=$(pr_canonical_existing_path "$1")
-plan_file=$(pr_canonical_existing_path "$2")
+state_file=$(pr_existing_path "$1")
+plan_file=$(pr_existing_path "$2")
 root=$(pr_json_value "$state_file" '.root')
 [ "$(git rev-parse --show-toplevel)" = "$root" ] || pr_die "Prepared state belongs to a different repository"
 cd "$root"
@@ -64,7 +64,7 @@ for ((group_index = 0; group_index < group_count; group_index++)); do
   [ "${#group_commits[@]}" -gt 0 ] || pr_die "Commit group $group_index is empty"
   message_file=$(jq -er ".groups[$group_index].message_file" "$plan_file")
   if [[ "$message_file" != /* ]]; then message_file="$plan_dir/$message_file"; fi
-  message_file=$(pr_canonical_existing_path "$message_file")
+  message_file=$(pr_existing_path "$message_file")
   first_line=""
   IFS= read -r first_line < "$message_file" || true
   first_line=${first_line%$'\r'}

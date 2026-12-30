@@ -83,9 +83,9 @@ if [ -n "$pr_number" ] && [[ ! "$pr_number" =~ ^[0-9]+$ ]]; then
   pr_die "PR number must be numeric"
 fi
 
-for command in git gh jq mktemp; do pr_require_command "$command"; done
+pr_require_commands git gh jq mktemp
 pr_require_repo
-gh auth status >/dev/null 2>&1 || pr_die "gh is not authenticated. Run 'gh auth login' first"
+pr_require_gh_auth
 
 root=$(git rev-parse --show-toplevel)
 cd "$root"
@@ -96,12 +96,7 @@ if [ "$mode" = "push" ] || [ "$mode" = "edit" ]; then
   [ -z "$template_selector" ] || pr_die "Templates are not used in $mode mode"
 fi
 
-if [ -z "$workdir" ]; then
-  workdir=$(mktemp -d "${TMPDIR:-/tmp}/publish-pr-XXXXXX")
-else
-  mkdir -p "$workdir"
-  workdir=$(pr_absolute_path "$workdir")
-fi
+workdir=$(pr_create_workdir "$workdir" publish-pr)
 mkdir -p "$workdir/templates" "$workdir/references"
 
 repo_json=$(gh repo view --json nameWithOwner,defaultBranchRef,url)

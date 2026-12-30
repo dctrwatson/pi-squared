@@ -34,10 +34,10 @@ while [ "$#" -gt 0 ]; do
       ;;
     --reply)
       [ "$#" -ge 3 ] || { usage; exit 1; }
-      [[ -n "$2" && "$2" != *$'\n'* ]] || feedback_die "--reply requires an item ID"
+      [[ -n "$2" && "$2" != *$'\n'* ]] || pr_die "--reply requires an item ID"
       # A missing body must not consume --dry-run or another option.
       case "$3" in
-        --dry-run|--expected-head|--reply|--state|--results|--manifest|--help|-h) feedback_die "Missing reply body before $3" ;;
+        --dry-run|--expected-head|--reply|--state|--results|--manifest|--help|-h) pr_die "Missing reply body before $3" ;;
       esac
       reply_ids+=("$2")
       reply_bodies+=("$3")
@@ -61,59 +61,59 @@ while [ "$#" -gt 0 ]; do
       usage
       exit 0
       ;;
-    *) feedback_die "Unknown argument: $1" ;;
+    *) pr_die "Unknown argument: $1" ;;
   esac
 done
 [ -n "$state_file" ] || { usage; exit 1; }
 if [ -n "$manifest_file" ]; then
-  [ -z "$inline_head" ] && [ "${#reply_ids[@]}" -eq 0 ] || feedback_die "Do not combine --manifest with inline replies"
-  manifest_file=$(feedback_existing_path "$manifest_file")
+  [ -z "$inline_head" ] && [ "${#reply_ids[@]}" -eq 0 ] || pr_die "Do not combine --manifest with inline replies"
+  manifest_file=$(pr_existing_path "$manifest_file")
 else
   [ -n "$inline_head" ] && [ "${#reply_ids[@]}" -gt 0 ] || { usage; exit 1; }
 fi
-for command in gh jq mktemp; do feedback_require_command "$command"; done
-gh auth status >/dev/null 2>&1 || feedback_die "gh is not authenticated. Run 'gh auth login' first"
-state_file=$(feedback_existing_path "$state_file")
-workdir=$(feedback_json_value "$state_file" '.workdir')
-repo=$(feedback_json_value "$state_file" '.repo')
-pr_number=$(feedback_json_value "$state_file" '.pr.number')
-viewer=$(feedback_json_value "$state_file" '.viewer')
+pr_require_commands gh jq mktemp
+pr_require_gh_auth
+state_file=$(pr_existing_path "$state_file")
+workdir=$(pr_json_value "$state_file" '.workdir')
+repo=$(pr_json_value "$state_file" '.repo')
+pr_number=$(pr_json_value "$state_file" '.pr.number')
+viewer=$(pr_json_value "$state_file" '.viewer')
 published_head=$(jq -er '.published_head // empty | select(type == "string" and length > 0)' "$state_file" 2>/dev/null || true)
 if [ "$dry_run" = true ]; then
-  expected_head=${published_head:-$(feedback_json_value "$state_file" '.remote_head_sha')}
+  expected_head=${published_head:-$(pr_json_value "$state_file" '.remote_head_sha')}
 else
-  [ -n "$published_head" ] || feedback_die "Real reply posting requires published state. Use --dry-run with preparation state"
+  [ -n "$published_head" ] || pr_die "Real reply posting requires published state. Use --dry-run with preparation state"
   expected_head=$published_head
 fi
 if [ -z "$manifest_file" ]; then
-  [ "$inline_head" = "$expected_head" ] || feedback_die "--expected-head does not match the selected state head"
+  [ "$inline_head" = "$expected_head" ] || pr_die "--expected-head does not match the selected state head"
   # Save the exact batch for preview and retry. Use indexes, not GitHub IDs, as file names.
   directory=$(mktemp -d "$workdir/replies-XXXXXX")
   stdin_used=false
   for index in "${!reply_ids[@]}"; do
     body_path="$directory/$index.md"
     if [ "${reply_bodies[$index]}" = "-" ]; then
-      [ "$stdin_used" = false ] || feedback_die "Only one reply can read standard input"
+      [ "$stdin_used" = false ] || pr_die "Only one reply can read standard input"
       stdin_used=true
       cat > "$body_path"
     else
       printf '%s' "${reply_bodies[$index]}" > "$body_path"
     fi
-    grep -q '[^[:space:]]' "$body_path" || feedback_die "Empty reply for ${reply_ids[$index]}"
+    grep -q '[^[:space:]]' "$body_path" || pr_die "Empty reply for ${reply_ids[$index]}"
   done
   manifest_file="$directory/replies.json"
   printf '%s\n' "${reply_ids[@]}" | jq -Rn --arg head "$inline_head" '
     {version:1,expected_head:$head,replies:([inputs] | to_entries | map({item_id:.value,body_file:"\(.key).md"}))}' > "$manifest_file"
   printf 'MANIFEST=%s\n' "$manifest_file"
 fi
-[ "$(feedback_json_value "$manifest_file" '.version')" = "1" ] || feedback_die "Unsupported reply manifest version"
+[ "$(pr_json_value "$manifest_file" '.version')" = "1" ] || pr_die "Unsupported reply manifest version"
 reply_count=$(jq '.replies | length' "$manifest_file")
 unique_count=$(jq '[.replies[].item_id] | unique | length' "$manifest_file")
-[ "$reply_count" -eq "$unique_count" ] || feedback_die "Reply manifest contains duplicate item IDs"
-manifest_head=$(feedback_json_value "$manifest_file" '.expected_head')
-[ "$manifest_head" = "$expected_head" ] || feedback_die "Reply manifest expected_head does not match the selected state head"
-normalized=$(feedback_json_value "$state_file" '.artifacts.normalized')
-[ -r "$normalized" ] || feedback_die "Normalized feedback is not readable: $normalized"
+[ "$reply_count" -eq "$unique_count" ] || pr_die "Reply manifest contains duplicate item IDs"
+manifest_head=$(pr_json_value "$manifest_file" '.expected_head')
+[ "$manifest_head" = "$expected_head" ] || pr_die "Reply manifest expected_head does not match the selected state head"
+normalized=$(pr_json_value "$state_file" '.artifacts.normalized')
+[ -r "$normalized" ] || pr_die "Normalized feedback is not readable: $normalized"
 manifest_dir=$(dirname "$manifest_file")
 if [ -z "$results_file" ]; then
   results_file="$workdir/reply-results.json"
@@ -122,21 +122,21 @@ if [ -z "$results_file" ]; then
     results_file="$workdir/preview-$expected_head.json"
   fi
 fi
-results_file=$(feedback_absolute_path "$results_file")
+results_file=$(pr_absolute_path "$results_file")
 
 verify_head() {
   local current
   current=$(gh pr view "$pr_number" --repo "$repo" --json state,headRefOid,headRefName,url)
-  [ "$(jq -r '.state' <<<"$current")" = "OPEN" ] || feedback_die "PR #$pr_number is not open"
-  [ "$(jq -r '.headRefOid' <<<"$current")" = "$expected_head" ] || feedback_die "GitHub PR head changed. Prepare feedback again before previewing or posting replies"
+  [ "$(jq -r '.state' <<<"$current")" = "OPEN" ] || pr_die "PR #$pr_number is not open"
+  [ "$(jq -r '.headRefOid' <<<"$current")" = "$expected_head" ] || pr_die "GitHub PR head changed. Prepare feedback again before previewing or posting replies"
 }
 verify_head
 
 if [ -e "$results_file" ]; then
-  [ "$(jq -r '.version' "$results_file")" = "1" ] || feedback_die "Unsupported reply results version"
-  [ "$(jq -r '.repo' "$results_file")" = "$repo" ] || feedback_die "Reply results belong to a different repository"
-  [ "$(jq -r '.pr_number' "$results_file")" = "$pr_number" ] || feedback_die "Reply results belong to a different PR"
-  [ "$(jq -r '.expected_head' "$results_file")" = "$expected_head" ] || feedback_die "Reply results belong to a different PR head"
+  [ "$(jq -r '.version' "$results_file")" = "1" ] || pr_die "Unsupported reply results version"
+  [ "$(jq -r '.repo' "$results_file")" = "$repo" ] || pr_die "Reply results belong to a different repository"
+  [ "$(jq -r '.pr_number' "$results_file")" = "$pr_number" ] || pr_die "Reply results belong to a different PR"
+  [ "$(jq -r '.expected_head' "$results_file")" = "$expected_head" ] || pr_die "Reply results belong to a different PR head"
 else
   mkdir -p "$(dirname "$results_file")"
   jq -n --arg repo "$repo" --argjson pr_number "$pr_number" --arg expected_head "$expected_head" \
@@ -151,7 +151,7 @@ item_data() {
     thread) jq -c --arg value "$value" 'first(.review_threads[]? | select(.thread_id == $value)) // empty' "$normalized" ;;
     issue-comment) jq -c --arg value "$value" 'first(.issue_comments[]? | select((.id | tostring) == $value)) // empty' "$normalized" ;;
     review) jq -c --arg value "$value" 'first(.reviews[]? | select((.id | tostring) == $value)) // empty' "$normalized" ;;
-    *) feedback_die "Unsupported feedback item ID: $item_id" ;;
+    *) pr_die "Unsupported feedback item ID: $item_id" ;;
   esac
 }
 
@@ -165,9 +165,9 @@ for ((index = 0; index < reply_count; index++)); do
   item_id=$(jq -er '.item_id' <<<"$entry")
   body_path=$(jq -er '.body_file' <<<"$entry")
   if [[ "$body_path" != /* ]]; then body_path="$manifest_dir/$body_path"; fi
-  [ -f "$body_path" ] && [ -r "$body_path" ] || feedback_die "Reply body is not readable: $body_path"
+  [ -f "$body_path" ] && [ -r "$body_path" ] || pr_die "Reply body is not readable: $body_path"
   data=$(item_data "$item_id")
-  [ -n "$data" ] || feedback_die "Feedback item was not found: $item_id"
+  [ -n "$data" ] || pr_die "Feedback item was not found: $item_id"
   if jq -e --arg id "$item_id" '.posted[]? | select(.item_id == $id)' "$results_file" >/dev/null; then
     printf 'SKIP_POSTED=%s\n' "$item_id"
     continue

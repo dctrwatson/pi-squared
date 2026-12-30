@@ -47,24 +47,24 @@ while [ "$#" -gt 0 ]; do
       usage
       exit 0
       ;;
-    -*) feedback_die "Unknown option: $1" ;;
+    -*) pr_die "Unknown option: $1" ;;
     *)
-      [ -z "$selector" ] || feedback_die "Unexpected extra argument: $1"
+      [ -z "$selector" ] || pr_die "Unexpected extra argument: $1"
       selector="$1"
       shift
       ;;
   esac
 done
-case "$mode" in execute|dry-run) ;; *) feedback_die "Mode must be execute or dry-run" ;; esac
-for command in git gh jq mktemp; do feedback_require_command "$command"; done
-feedback_require_repo
-gh auth status >/dev/null 2>&1 || feedback_die "gh is not authenticated. Run 'gh auth login' first"
+case "$mode" in execute|dry-run) ;; *) pr_die "Mode must be execute or dry-run" ;; esac
+pr_require_commands git gh jq mktemp
+pr_require_repo
+pr_require_gh_auth
 
 root=$(git rev-parse --show-toplevel)
 cd "$root"
 branch=$(git branch --show-current)
-[ -n "$branch" ] || feedback_die "HEAD is detached. Check out the PR branch"
-if [ "$mode" = "execute" ]; then feedback_require_clean_tree; fi
+[ -n "$branch" ] || pr_die "HEAD is detached. Check out the PR branch"
+if [ "$mode" = "execute" ]; then pr_require_clean_tree; fi
 
 local_repo_json=$(gh repo view --json nameWithOwner,url)
 local_repo=$(jq -er '.nameWithOwner' <<<"$local_repo_json")
@@ -77,49 +77,44 @@ if [[ "$selector" =~ ^https://github\.com/([^/]+)/([^/]+)/pull/([0-9]+)([/?#].*)
   url_number="${BASH_REMATCH[3]}"
 fi
 if [ -n "$url_repo" ] && [ -n "$repo_arg" ] && [ "$url_repo" != "$repo_arg" ]; then
-  feedback_die "PR URL repository '$url_repo' conflicts with --repo '$repo_arg'"
+  pr_die "PR URL repository '$url_repo' conflicts with --repo '$repo_arg'"
 fi
 repo="${repo_arg:-${url_repo:-$local_repo}}"
-[ "$repo" = "$local_repo" ] || feedback_die "Target PR belongs to '$repo', but the checkout is '$local_repo'. Use a checkout of the target repository"
+[ "$repo" = "$local_repo" ] || pr_die "Target PR belongs to '$repo', but the checkout is '$local_repo'. Use a checkout of the target repository"
 origin_url=$(git remote get-url origin 2>/dev/null || true)
 origin_repo=$(feedback_origin_repo "$origin_url")
-[ "$origin_repo" = "$repo" ] || feedback_die "origin does not map to the target GitHub repository '$repo'. Fork and alternate-remote layouts are not supported"
+[ "$origin_repo" = "$repo" ] || pr_die "origin does not map to the target GitHub repository '$repo'. Fork and alternate-remote layouts are not supported"
 
 if [ -z "$selector" ]; then selector="$branch"; fi
 if [ -n "$url_number" ]; then selector="$url_number"; fi
 pr_fields='number,title,url,state,baseRefName,baseRefOid,headRefName,headRefOid,headRepository,headRepositoryOwner,isCrossRepository,reviewDecision,isDraft,author'
 pr_json=$(gh pr view "$selector" --repo "$repo" --json "$pr_fields")
 pr_number=$(jq -er '.number' <<<"$pr_json")
-[ "$(jq -r '.state' <<<"$pr_json")" = "OPEN" ] || feedback_die "PR #$pr_number is not open"
+[ "$(jq -r '.state' <<<"$pr_json")" = "OPEN" ] || pr_die "PR #$pr_number is not open"
 pr_repo_from_url=$(jq -r '.url' <<<"$pr_json" | sed -E 's#^https://github\.com/([^/]+/[^/]+)/pull/[0-9]+.*#\1#')
-[ "$pr_repo_from_url" = "$repo" ] || feedback_die "Resolved PR repository '$pr_repo_from_url' does not match '$repo'"
+[ "$pr_repo_from_url" = "$repo" ] || pr_die "Resolved PR repository '$pr_repo_from_url' does not match '$repo'"
 is_cross=$(jq -r '.isCrossRepository // false' <<<"$pr_json")
 head_repo=$(jq -r '.headRepository.nameWithOwner // empty' <<<"$pr_json")
 if [ "$is_cross" = "true" ] || { [ -n "$head_repo" ] && [ "$head_repo" != "$repo" ]; }; then
-  feedback_die "PR #$pr_number uses a fork head repository. Fork PR layouts are not supported"
+  pr_die "PR #$pr_number uses a fork head repository. Fork PR layouts are not supported"
 fi
 head_branch=$(jq -er '.headRefName' <<<"$pr_json")
 head_sha=$(jq -er '.headRefOid' <<<"$pr_json")
 base_branch=$(jq -er '.baseRefName' <<<"$pr_json")
-[ "$branch" = "$head_branch" ] || feedback_die "Current branch '$branch' does not match PR head '$head_branch'"
+[ "$branch" = "$head_branch" ] || pr_die "Current branch '$branch' does not match PR head '$head_branch'"
 
 git fetch --quiet origin \
   "+refs/heads/$head_branch:refs/remotes/origin/$head_branch" \
-  "+refs/heads/$base_branch:refs/remotes/origin/$base_branch" || feedback_die "Could not fetch the PR head and base from origin"
+  "+refs/heads/$base_branch:refs/remotes/origin/$base_branch" || pr_die "Could not fetch the PR head and base from origin"
 remote_head=$(git rev-parse "refs/remotes/origin/$head_branch")
 base_sha=$(git rev-parse "refs/remotes/origin/$base_branch")
-[ "$remote_head" = "$head_sha" ] || feedback_die "GitHub PR head does not match origin/$head_branch"
+[ "$remote_head" = "$head_sha" ] || pr_die "GitHub PR head does not match origin/$head_branch"
 local_head=$(git rev-parse HEAD)
-[ "$local_head" = "$head_sha" ] || feedback_die "Local HEAD does not match the PR head. Update the branch before preparing feedback"
+[ "$local_head" = "$head_sha" ] || pr_die "Local HEAD does not match the PR head. Update the branch before preparing feedback"
 viewer=$(gh api user --jq '.login')
-[ -n "$viewer" ] || feedback_die "Could not identify the authenticated GitHub user"
+[ -n "$viewer" ] || pr_die "Could not identify the authenticated GitHub user"
 
-if [ -z "$workdir" ]; then
-  workdir=$(mktemp -d "${TMPDIR:-/tmp}/pr-feedback-XXXXXX")
-else
-  mkdir -p "$workdir"
-  workdir=$(feedback_absolute_path "$workdir")
-fi
+workdir=$(pr_create_workdir "$workdir" pr-feedback)
 raw_dir="$workdir/raw"
 mkdir -p "$raw_dir"
 printf '%s\n' "$pr_json" > "$raw_dir/pr.json"

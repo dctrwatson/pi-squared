@@ -39,44 +39,44 @@ while [ "$#" -gt 0 ]; do
       usage
       exit 0
       ;;
-    *) feedback_die "Unknown argument: $1" ;;
+    *) pr_die "Unknown argument: $1" ;;
   esac
 done
 [ -n "$state_file" ] || { usage >&2; exit 1; }
-for command in git gh jq mktemp sleep; do feedback_require_command "$command"; done
-feedback_require_repo
-feedback_require_clean_tree
-gh auth status >/dev/null 2>&1 || feedback_die "gh is not authenticated. Run 'gh auth login' first"
+pr_require_commands git gh jq mktemp sleep
+pr_require_repo
+pr_require_clean_tree
+pr_require_gh_auth
 
-state_file=$(feedback_existing_path "$state_file")
-[ "$(feedback_json_value "$state_file" '.mode')" = "execute" ] || feedback_die "Commit publication requires execute-mode state"
-root=$(feedback_json_value "$state_file" '.root')
-[ "$(git rev-parse --show-toplevel)" = "$root" ] || feedback_die "Prepared state belongs to a different repository"
+state_file=$(pr_existing_path "$state_file")
+[ "$(pr_json_value "$state_file" '.mode')" = "execute" ] || pr_die "Commit publication requires execute-mode state"
+root=$(pr_json_value "$state_file" '.root')
+[ "$(git rev-parse --show-toplevel)" = "$root" ] || pr_die "Prepared state belongs to a different repository"
 cd "$root"
-branch=$(feedback_json_value "$state_file" '.branch')
-[ "$(git branch --show-current)" = "$branch" ] || feedback_die "Current branch does not match prepared branch '$branch'"
-repo=$(feedback_json_value "$state_file" '.repo')
-repo_url=$(feedback_json_value "$state_file" '.repo_url')
-pr_number=$(feedback_json_value "$state_file" '.pr.number')
-base_branch=$(feedback_json_value "$state_file" '.base_branch')
-[ "$(feedback_origin_repo "$(git remote get-url origin)")" = "$repo" ] || feedback_die "origin does not match the prepared GitHub repository"
+branch=$(pr_json_value "$state_file" '.branch')
+[ "$(git branch --show-current)" = "$branch" ] || pr_die "Current branch does not match prepared branch '$branch'"
+repo=$(pr_json_value "$state_file" '.repo')
+repo_url=$(pr_json_value "$state_file" '.repo_url')
+pr_number=$(pr_json_value "$state_file" '.pr.number')
+base_branch=$(pr_json_value "$state_file" '.base_branch')
+[ "$(feedback_origin_repo "$(git remote get-url origin)")" = "$repo" ] || pr_die "origin does not match the prepared GitHub repository"
 
 confirm_publication() {
   local pending_file="$1" pending_head temporary retry_command remote source_state
-  pending_head=$(feedback_json_value "$pending_file" '.pending_head')
-  [ "$(git rev-parse HEAD)" = "$pending_head" ] || feedback_die "HEAD changed after publication preparation. Do not post replies"
+  pending_head=$(pr_json_value "$pending_file" '.pending_head')
+  [ "$(git rev-parse HEAD)" = "$pending_head" ] || pr_die "HEAD changed after publication preparation. Do not post replies"
   if ! (feedback_wait_for_pr_head "$repo" "$pr_number" "$branch" "$base_branch" "$pending_head"); then
-    remote=$(feedback_remote_head origin "$branch" || true)
+    remote=$(pr_remote_head origin "$branch" || true)
     if [ "$remote" != "$pending_head" ]; then
-      source_state=$(feedback_json_value "$pending_file" '.publication_source_state')
-      feedback_die "Publication head is not confirmed at origin/$branch. Do not post replies. Inspect the remote and push result before retrying. If the push did not reach origin, validate HEAD and retry with preparation state: $source_state"
+      source_state=$(pr_json_value "$pending_file" '.publication_source_state')
+      pr_die "Publication head is not confirmed at origin/$branch. Do not post replies. Inspect the remote and push result before retrying. If the push did not reach origin, validate HEAD and retry with preparation state: $source_state"
     fi
     printf -v retry_command 'bash %q --state %q' "$script_dir/publish-feedback-commits.sh" "$pending_file"
-    feedback_die "PR head confirmation failed. Do not post replies. Retry confirmation without a push: $retry_command"
+    pr_die "PR head confirmation failed. Do not post replies. Retry confirmation without a push: $retry_command"
   fi
-  [ "$(git rev-parse HEAD)" = "$pending_head" ] || feedback_die "HEAD changed during PR head confirmation. Do not post replies"
-  if [ -z "$output_file" ]; then output_file=$(feedback_json_value "$pending_file" '.publication_output'); fi
-  output_file=$(feedback_absolute_path "$output_file")
+  [ "$(git rev-parse HEAD)" = "$pending_head" ] || pr_die "HEAD changed during PR head confirmation. Do not post replies"
+  if [ -z "$output_file" ]; then output_file=$(pr_json_value "$pending_file" '.publication_output'); fi
+  output_file=$(pr_absolute_path "$output_file")
   temporary=$(mktemp "$output_file.XXXXXX")
   jq --arg head "$pending_head" '.published_head=$head | .publication_pending=false | del(.pending_head)' "$pending_file" > "$temporary"
   mv "$temporary" "$output_file"
@@ -94,15 +94,15 @@ if [ "$(jq -r '.publication_pending // false' "$state_file")" = "true" ]; then
   exit 0
 fi
 
-baseline=$(feedback_json_value "$state_file" '.remote_head_sha')
+baseline=$(pr_json_value "$state_file" '.remote_head_sha')
 local_head=$(git rev-parse HEAD)
-git cat-file -e "$baseline^{commit}" 2>/dev/null || feedback_die "Prepared PR head is not available locally"
+git cat-file -e "$baseline^{commit}" 2>/dev/null || pr_die "Prepared PR head is not available locally"
 history_rewritten=false
 if ! git merge-base --is-ancestor "$baseline" "$local_head"; then history_rewritten=true; fi
 rebase_in_progress=$(jq -r '.rebase_in_progress // false' "$state_file")
 if [ "$rebase_in_progress" = "true" ] && [ "$history_rewritten" = true ]; then
   source_state=$(jq -r '.rebase_source_state // empty' "$state_file")
-  feedback_die "The recorded rebase was aborted or replaced. Retry with the original preparation state: $source_state"
+  pr_die "The recorded rebase was aborted or replaced. Retry with the original preparation state: $source_state"
 fi
 
 fetch_refs=("+refs/heads/$branch:refs/remotes/origin/$branch")
@@ -110,40 +110,40 @@ if [ "$history_rewritten" = true ]; then
   base_ref="refs/remotes/origin/$base_branch"
   fetch_refs+=("+refs/heads/$base_branch:$base_ref")
 fi
-git fetch --quiet origin "${fetch_refs[@]}" || feedback_die "Could not fetch the required branches from origin"
+git fetch --quiet origin "${fetch_refs[@]}" || pr_die "Could not fetch the required branches from origin"
 current_remote=$(git rev-parse "refs/remotes/origin/$branch")
 pr_now=$(gh pr view "$pr_number" --repo "$repo" --json number,state,baseRefName,headRefName,headRefOid,url)
-[ "$(jq -r '.state' <<<"$pr_now")" = "OPEN" ] || feedback_die "PR #$pr_number is not open"
-[ "$(jq -r '.headRefName' <<<"$pr_now")" = "$branch" ] || feedback_die "PR head branch changed"
-[ "$(jq -r '.headRefOid' <<<"$pr_now")" = "$current_remote" ] || feedback_die "GitHub PR head does not match origin/$branch"
-[ "$(jq -r '.baseRefName' <<<"$pr_now")" = "$base_branch" ] || feedback_die "PR base branch changed. Prepare feedback again"
+[ "$(jq -r '.state' <<<"$pr_now")" = "OPEN" ] || pr_die "PR #$pr_number is not open"
+[ "$(jq -r '.headRefName' <<<"$pr_now")" = "$branch" ] || pr_die "PR head branch changed"
+[ "$(jq -r '.headRefOid' <<<"$pr_now")" = "$current_remote" ] || pr_die "GitHub PR head does not match origin/$branch"
+[ "$(jq -r '.baseRefName' <<<"$pr_now")" = "$base_branch" ] || pr_die "PR base branch changed. Prepare feedback again"
 
 publication_base="$baseline"
 force_push=false
 published_history_backup=""
 already_published=false
 if [ "$history_rewritten" = true ]; then
-  [ "$current_remote" = "$baseline" ] || feedback_die "Remote PR head changed after preparation. Do not overwrite it with rebased history"
-  publication_base=$(git merge-base "$base_ref" "$local_head") || feedback_die "Cannot find a merge base with origin/$base_branch"
-  [ "$publication_base" != "$local_head" ] || feedback_die "The rewritten branch has no commits for PR #$pr_number"
+  [ "$current_remote" = "$baseline" ] || pr_die "Remote PR head changed after preparation. Do not overwrite it with rebased history"
+  publication_base=$(git merge-base "$base_ref" "$local_head") || pr_die "Cannot find a merge base with origin/$base_branch"
+  [ "$publication_base" != "$local_head" ] || pr_die "The rewritten branch has no commits for PR #$pr_number"
   published_history_backup="refs/address-pr-feedback/backups/published-$(date +%s)-$$"
   git update-ref "$published_history_backup" "$baseline"
   force_push=true
 fi
 merge_commit=$(git rev-list --min-parents=2 --max-count=1 "$publication_base..$local_head")
-[ -z "$merge_commit" ] || feedback_die "Merge commits exist in the publication range. Rewrite them manually"
+[ -z "$merge_commit" ] || pr_die "Merge commits exist in the publication range. Rewrite them manually"
 if [ "$current_remote" != "$baseline" ] && [ "$current_remote" = "$local_head" ]; then
   already_published=true
 elif [ "$current_remote" != "$baseline" ]; then
-  git merge-base --is-ancestor "$baseline" "$current_remote" || feedback_die "Remote PR history diverged from the prepared head. Prepare feedback again"
+  git merge-base --is-ancestor "$baseline" "$current_remote" || pr_die "Remote PR history diverged from the prepared head. Prepare feedback again"
   common=$(git merge-base "$current_remote" "$local_head")
-  if [ -z "$output_file" ]; then output_file="$(feedback_json_value "$state_file" '.workdir')/rebased-state.json"; fi
-  output_file=$(feedback_absolute_path "$output_file")
+  if [ -z "$output_file" ]; then output_file="$(pr_json_value "$state_file" '.workdir')/rebased-state.json"; fi
+  output_file=$(pr_absolute_path "$output_file")
   if [ "$local_head" = "$baseline" ]; then
     git merge --ff-only "$current_remote" >/dev/null
     rebased_head=$(git rev-parse HEAD)
   else
-    [ "$common" = "$baseline" ] || feedback_die "Some prepared local commits are already published. Prepare feedback again"
+    [ "$common" = "$baseline" ] || pr_die "Some prepared local commits are already published. Prepare feedback again"
     backup_ref="refs/address-pr-feedback/backups/$(date +%s)-$$"
     git update-ref "$backup_ref" "$local_head"
     jq \
@@ -154,7 +154,7 @@ elif [ "$current_remote" != "$baseline" ]; then
       '.remote_head_sha=$baseline | .pr.head_sha=$baseline | .local_head=$local_head | .validation_required=true | .rebased=true | .rebase_in_progress=true | .rebase_backup=$backup_ref | .rebase_source_state=$source_state' \
       "$state_file" > "$output_file"
     if ! GIT_SEQUENCE_EDITOR=: git rebase --onto "$current_remote" "$baseline"; then
-      feedback_die "Rebase stopped for conflicts. Resolve clear conflicts and continue, or run 'git rebase --abort'. After continuation, retry with state $output_file. Backup: $backup_ref"
+      pr_die "Rebase stopped for conflicts. Resolve clear conflicts and continue, or run 'git rebase --abort'. After continuation, retry with state $output_file. Backup: $backup_ref"
     fi
     rebased_head=$(git rev-parse HEAD)
   fi
@@ -172,13 +172,13 @@ fi
 
 validation_required=$(jq -r '.validation_required // false' "$state_file")
 if [ "$history_rewritten" = true ] || [ "$validation_required" = "true" ]; then
-  [ -n "$validated_head" ] || feedback_die "Rebased commits require validation. Retry with --validated-head after tests pass"
-  [ "$validated_head" = "$local_head" ] || feedback_die "--validated-head does not match current HEAD"
+  [ -n "$validated_head" ] || pr_die "Rebased commits require validation. Retry with --validated-head after tests pass"
+  [ "$validated_head" = "$local_head" ] || pr_die "--validated-head does not match current HEAD"
 fi
 
 scratch=$(mktemp -d)
 trap 'rm -rf "$scratch"' EXIT
-feedback_commit_records "$publication_base..$local_head" > "$scratch/records"
+pr_commit_records "$publication_base..$local_head" > "$scratch/records"
 before_count=0
 pi_count=0
 backup_ref=""
@@ -186,22 +186,22 @@ while IFS= read -r -d '' sha && IFS= read -r -d '' subject && IFS= read -r -d ''
   before_count=$((before_count + 1))
   printf 'pick %s\n' "$sha"
   [[ "$subject" == pi:* ]] || continue
-  [ "$already_published" = false ] || feedback_die "A pi: commit from the prepared local range is already published. Refusing to rewrite published commits"
+  [ "$already_published" = false ] || pr_die "A pi: commit from the prepared local range is already published. Refusing to rewrite published commits"
   clean=${subject#pi:}
   clean=${clean# }
-  [ -n "$clean" ] || feedback_die "Removing pi: would leave an empty commit subject"
+  [ -n "$clean" ] || pr_die "Removing pi: would leave an empty commit subject"
   pi_count=$((pi_count + 1))
   printf '%s\n' "$clean" > "$scratch/$sha"
   if [ -n "$body" ]; then printf '\n%s' "$body" >> "$scratch/$sha"; fi
   printf 'exec git commit --amend --quiet --file %q\n' "$scratch/$sha"
 done < "$scratch/records" > "$scratch/todo"
 
-[ "$(git rev-parse HEAD)" = "$local_head" ] || feedback_die "HEAD changed before prefix cleanup"
+[ "$(git rev-parse HEAD)" = "$local_head" ] || pr_die "HEAD changed before prefix cleanup"
 if [ "$pi_count" -gt 0 ]; then
   backup_ref="refs/address-pr-feedback/backups/$(date +%s)-$$"
   git update-ref "$backup_ref" "$local_head"
   if [ "$pi_count" -eq 1 ] && [ -f "$scratch/$local_head" ]; then
-    git commit --amend --only --quiet --file "$scratch/$local_head" || feedback_die "Amend failed. Backup: $backup_ref"
+    git commit --amend --only --quiet --file "$scratch/$local_head" || pr_die "Amend failed. Backup: $backup_ref"
   else
     cat > "$scratch/editor" <<EOF
 #!/usr/bin/env bash
@@ -212,21 +212,21 @@ EOF
     if ! GIT_SEQUENCE_EDITOR="$editor" git rebase -i "$publication_base"; then
       # A later rebase --continue still needs the remaining message files.
       trap - EXIT
-      feedback_die "Commit rewording failed. Resolve it or run 'git rebase --abort'. Backup: $backup_ref. Files: $scratch"
+      pr_die "Commit rewording failed. Resolve it or run 'git rebase --abort'. Backup: $backup_ref. Files: $scratch"
     fi
   fi
 fi
 
 head=$(git rev-parse HEAD)
-[ "$(git rev-parse "$head^{tree}")" = "$(git rev-parse "$local_head^{tree}")" ] || feedback_die "Tree changed during prefix cleanup. Backup: $backup_ref"
+[ "$(git rev-parse "$head^{tree}")" = "$(git rev-parse "$local_head^{tree}")" ] || pr_die "Tree changed during prefix cleanup. Backup: $backup_ref"
 commits_file="$scratch/commits.json"
-feedback_write_commit_json "$publication_base..$head" "$repo_url" "$commits_file"
-[ "$(jq 'length' "$commits_file")" = "$before_count" ] || feedback_die "Commit count changed during prefix cleanup. Backup: $backup_ref"
-jq -e 'all(.[]; .subject | startswith("pi:") | not)' "$commits_file" >/dev/null || feedback_die "pi: commits remain after cleanup. Backup: $backup_ref"
+pr_write_commit_json "$publication_base..$head" "$repo_url" "$commits_file"
+[ "$(jq 'length' "$commits_file")" = "$before_count" ] || pr_die "Commit count changed during prefix cleanup. Backup: $backup_ref"
+jq -e 'all(.[]; .subject | startswith("pi:") | not)' "$commits_file" >/dev/null || pr_die "pi: commits remain after cleanup. Backup: $backup_ref"
 
-if [ -z "$output_file" ]; then output_file="$(feedback_json_value "$state_file" '.workdir')/published-state.json"; fi
-output_file=$(feedback_absolute_path "$output_file")
-pending_file="$(feedback_json_value "$state_file" '.workdir')/pushed-state.json"
+if [ -z "$output_file" ]; then output_file="$(pr_json_value "$state_file" '.workdir')/published-state.json"; fi
+output_file=$(pr_absolute_path "$output_file")
+pending_file="$(pr_json_value "$state_file" '.workdir')/pushed-state.json"
 pending_temporary=$(mktemp "$pending_file.XXXXXX")
 jq \
   --arg head "$head" \
@@ -243,8 +243,8 @@ mv "$pending_temporary" "$pending_file"
 printf 'PENDING_STATE=%s\n' "$pending_file"
 
 if [ "$already_published" = false ] && [ "$before_count" -gt 0 ]; then
-  feedback_require_clean_tree
-  [ "$(git branch --show-current)" = "$branch" ] && [ "$(git rev-parse HEAD)" = "$head" ] || feedback_die "Branch or HEAD changed before push"
+  pr_require_clean_tree
+  [ "$(git branch --show-current)" = "$branch" ] && [ "$(git rev-parse HEAD)" = "$head" ] || pr_die "Branch or HEAD changed before push"
   push_status=0
   if [ "$force_push" = true ]; then
     git push "--force-with-lease=refs/heads/$branch:$baseline" -u origin "HEAD:refs/heads/$branch" || push_status=$?
