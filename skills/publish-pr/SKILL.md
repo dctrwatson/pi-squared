@@ -18,6 +18,7 @@ Use only the requested action. An open PR does not authorize a push. Ask if the 
 
 ## 1. Prepare
 
+New commits can dismiss existing approvals. Push related changes together. Keep separate commits for independent changes.
 Before a push, finish the work, validate it, and make local `pi:` commits. Run:
 
 ```bash

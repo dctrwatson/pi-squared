@@ -26,7 +26,7 @@ Before edits, append a plan to `WORKLIST`. Use one line per item: ID, action (`r
 
 ## 2. Confirm the PR head
 
-For `dry-run`, keep commits local and skip this step. For `execute`, after validation, run this even for replies without code changes:
+For `dry-run`, keep commits local and skip this step. New commits can dismiss existing approvals. For `execute`, validate all fixes before you publish them in one push. Run this even for replies without code changes:
 
 ```bash
 bash <skill_dir>/scripts/publish-feedback-commits.sh --state <preparation-STATE>

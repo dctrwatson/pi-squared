@@ -57,9 +57,10 @@ and the updated recommendation.
 
 Answer the user's question first. Link the PR and reviewed commit. For a merge decision, recommend one of:
 
-- **Approve:** No material blockers. Non-blocking feedback can remain.
-- **Comment:** Suggest non-blocking changes without approving.
-- **Request changes:** A confirmed defect requires a change before merge.
+- **Approve:** Ready to merge as is, even with optional suggestions.
+- **Comment:** You expect changes but do not require them for merge. New commits can dismiss approvals.
+- **Request changes:** Reserve this for a confirmed defect that must be fixed before merge. Repository rules can
+  prevent reviewers from dismissing their own reviews.
 
 Use the review decision to show whether a change is required before merge. Write plain comments without priority
 labels such as `[P1]`. Use `nit:` only for trivial preferences.
