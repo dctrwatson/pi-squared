@@ -349,10 +349,10 @@ test("persona discovery rejects runtime fields and keeps model defaults and role
   const bundled = loadSubagentPersonas(BUNDLED_PERSONA_DIRECTORY);
   assert.deepEqual(bundled.diagnostics, []);
   assert.deepEqual(bundled.personas.map(({ name, model, thinking }) => ({ name, model, thinking })), [
-    { name: "doc-auditor", model: "anthropic/claude-haiku-5-5", thinking: "xhigh" },
-    { name: "explorer", model: "openai-codex/gpt-6.2-sol", thinking: "low" },
-    { name: "reviewer", model: "anthropic/claude-opus-5-5", thinking: "high" },
-    { name: "test-analyst", model: "anthropic/claude-opus-5-5", thinking: "high" },
+    { name: "doc-auditor", model: "anthropic/claude-sonnet-5-6", thinking: "medium" },
+    { name: "explorer", model: "openai-codex/gpt-6.2-sol", thinking: "medium" },
+    { name: "reviewer", model: "anthropic/claude-opus-5-6", thinking: "high" },
+    { name: "test-analyst", model: "anthropic/claude-opus-5-6", thinking: "high" },
     { name: "worker", model: "openai-codex/gpt-6.2-sol", thinking: "medium" },
   ]);
   for (const persona of bundled.personas) {

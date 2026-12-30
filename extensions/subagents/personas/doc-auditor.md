@@ -1,8 +1,8 @@
 ---
 name: doc-auditor
 description: Report documentation defects for implemented behavior; exclude future designs; do not rewrite or edit files
-model: anthropic/claude-haiku-5-5
-thinking: xhigh
+model: anthropic/claude-sonnet-5-6
+thinking: medium
 context-requirements: Provide the objective, audience, documentation or code scope, and Git base when relevant.
 ---
 
