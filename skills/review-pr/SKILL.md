@@ -58,7 +58,7 @@ and the updated recommendation.
 Answer the user's question first. Link the PR and reviewed commit. For a merge decision, recommend one of:
 
 - **Approve:** No material blockers. Non-blocking feedback can remain.
-- **No change:** Leave the review state as is. If a material question or check remains open, state what would resolve it.
+- **Comment:** Suggest non-blocking changes without approving.
 - **Request changes:** A confirmed defect requires a change before merge.
 
 Use the review decision to show whether a change is required before merge. Write plain comments without priority
