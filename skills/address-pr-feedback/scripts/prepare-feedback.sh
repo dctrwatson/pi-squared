@@ -11,12 +11,14 @@ Usage: prepare-feedback.sh [options] [pr-number-or-url]
 
 Options:
   --mode execute|dry-run   Mutation intent. Default: execute.
+  --summary                Show up to 20 actionable items with their IDs.
   --repo owner/repo        Target GitHub repository.
   --workdir path           Artifact directory. Default: a temporary directory.
 EOF
 }
 
 mode="execute"
+summary=false
 repo_arg=""
 workdir=""
 selector=""
@@ -26,6 +28,10 @@ while [ "$#" -gt 0 ]; do
       [ "$#" -ge 2 ] || { usage >&2; exit 1; }
       mode="$2"
       shift 2
+      ;;
+    --summary)
+      summary=true
+      shift
       ;;
     --repo)
       [ "$#" -ge 2 ] || { usage >&2; exit 1; }
@@ -97,15 +103,14 @@ head_sha=$(jq -er '.headRefOid' <<<"$pr_json")
 base_branch=$(jq -er '.baseRefName' <<<"$pr_json")
 [ "$branch" = "$head_branch" ] || feedback_die "Current branch '$branch' does not match PR head '$head_branch'"
 
-git fetch --quiet origin "+refs/heads/$head_branch:refs/remotes/origin/$head_branch" || feedback_die "Could not fetch origin/$head_branch"
-remote_head=$(feedback_remote_head origin "$head_branch")
-[ -n "$remote_head" ] || feedback_die "Remote branch origin/$head_branch does not exist"
+git fetch --quiet origin \
+  "+refs/heads/$head_branch:refs/remotes/origin/$head_branch" \
+  "+refs/heads/$base_branch:refs/remotes/origin/$base_branch" || feedback_die "Could not fetch the PR head and base from origin"
+remote_head=$(git rev-parse "refs/remotes/origin/$head_branch")
+base_sha=$(git rev-parse "refs/remotes/origin/$base_branch")
 [ "$remote_head" = "$head_sha" ] || feedback_die "GitHub PR head does not match origin/$head_branch"
 local_head=$(git rev-parse HEAD)
 [ "$local_head" = "$head_sha" ] || feedback_die "Local HEAD does not match the PR head. Update the branch before preparing feedback"
-git fetch --quiet origin "+refs/heads/$base_branch:refs/remotes/origin/$base_branch" || feedback_die "Could not fetch origin/$base_branch"
-base_sha=$(feedback_remote_head origin "$base_branch")
-[ -n "$base_sha" ] || feedback_die "Remote base origin/$base_branch does not exist"
 viewer=$(gh api user --jq '.login')
 [ -n "$viewer" ] || feedback_die "Could not identify the authenticated GitHub user"
 
@@ -272,7 +277,7 @@ jq '
         | select((.status == "unresolved" or .status == "unknown") and .root_author != $root.viewer and .latest_author != $root.viewer)
         | {item_id:("thread:" + .thread_id),kind:"thread",status,author:.root_author,
            location:((.path // "unknown-path") + ":" + ((.line // .original_line // "?") | tostring)),
-           summary:clip(.root_body),url:(.comments[0].url // null),latest_at}
+           comment_count:(.comments | length),summary:clip(.root_body),url:(.comments[0].url // null),latest_at}
       ],
       actionable_comments:[
         .issue_comments[]
@@ -366,3 +371,14 @@ printf 'NORMALIZED=%s\n' "$normalized"
 printf 'PR=%s\n' "$(jq -r '.pr_markdown' "$normalized")"
 printf 'ACTIONABLE=%s\n' "$(jq '.all_actionable | length' "$worklist_json")"
 if [ -n "$graphql_error" ]; then printf 'NOTE=GraphQL thread state failed; inline thread status is unknown: %s\n' "$graphql_error"; fi
+if [ "$summary" = true ]; then
+  printf 'REMOTE_HEAD=%s\n' "$remote_head"
+  jq -r '
+    .all_actionable |
+    (.[:20][] |
+      "- " + (if .url then "[\(.item_id)](\(.url))" else .item_id end) +
+      (if .location then " `\(.location | gsub("\\s+"; " "))`" else "" end) +
+      " @\(.author) [\(.status)]" +
+      (if .comment_count > 1 then " (\(.comment_count) comments)" else "" end) + ": " + .summary),
+    (if length > 20 then "NOTE=Read WORKLIST for \(length - 20) more items." else empty end)' "$worklist_json"
+fi

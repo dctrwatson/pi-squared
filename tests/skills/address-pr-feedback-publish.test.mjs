@@ -28,6 +28,42 @@ test("feedback publication strips prefixes without squashing and uses only a nor
   assert.doesNotMatch(pushLog, /force/);
 });
 
+test("one checkpoint at HEAD keeps the parent and multiline body intact", async (t) => {
+  const { fixture, prepared } = await createPreparedFixture(t);
+  const parent = commitFile(fixture.work, "a.txt", "a\n", "fix: preserve this commit");
+  const body = "Keep `x | y` literal.\n\nCheck the tab:\t✓";
+  const checkpoint = commitFile(fixture.work, "b.txt", "b\n", "pi: fix | test", body);
+  const result = run("bash", [join(scripts, "publish-feedback-commits.sh"), "--state", prepared.output.STATE], {
+    cwd: fixture.work, env: fixture.env,
+  });
+  const output = parseOutput(result.stdout);
+  const state = JSON.parse(await readFile(output.STATE, "utf8"));
+  assert.equal(output.COMMIT_COUNT, "2");
+  assert.equal(git(fixture.work, "rev-parse", state.prefix_cleanup_backup), checkpoint);
+  assert.equal(git(fixture.origin, "rev-parse", "feature^"), parent);
+  assert.equal(git(fixture.origin, "log", "-1", "--format=%B", "feature"), `fix | test\n\n${body}`);
+  assert.deepEqual(state.published_commits.map((commit) => commit.body), ["", body]);
+  for (const commit of state.published_commits) assert.ok(result.stdout.includes(commit.markdown));
+});
+
+test("a commit hook cannot publish a different tree during prefix cleanup", async (t) => {
+  const { fixture, prepared } = await createPreparedFixture(t);
+  const before = git(fixture.origin, "rev-parse", "feature");
+  commitFile(fixture.work, "new.txt", "new\n", "pi: add a file");
+  git(fixture.work, "config", "core.hooksPath", fixture.root);
+  await writeFile(join(fixture.root, "pre-commit"), `#!/usr/bin/env bash
+echo changed > new.txt
+git add new.txt
+`, { mode: 0o755 });
+  const result = run("bash", [join(scripts, "publish-feedback-commits.sh"), "--state", prepared.output.STATE], {
+    cwd: fixture.work, env: fixture.env, allowFailure: true,
+  });
+  assert.notEqual(result.status, 0);
+  assert.equal(git(fixture.work, "show", "HEAD:new.txt"), "changed");
+  assert.equal(git(fixture.origin, "rev-parse", "feature"), before);
+  assert.equal(await readFile(fixture.env.GIT_LOG, "utf8"), "");
+});
+
 test("publication force-pushes a validated rebased PR branch with an exact lease", async (t) => {
   const { fixture, prepared } = await createPreparedFixture(t);
   const preparedState = JSON.parse(await readFile(prepared.output.STATE, "utf8"));

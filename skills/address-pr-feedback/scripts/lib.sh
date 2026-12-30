@@ -15,7 +15,9 @@ feedback_require_repo() {
 }
 
 feedback_require_clean_tree() {
-  [ -z "$(git status --porcelain)" ] || feedback_die "Working tree is dirty. Commit or stash changes before continuing"
+  local status
+  status=$(git status --porcelain)
+  [ -z "$status" ] || feedback_die "Working tree is dirty. Commit or stash changes before continuing"
 }
 
 feedback_absolute_path() {
@@ -35,7 +37,7 @@ feedback_json_value() {
 }
 
 feedback_remote_head() {
-  git ls-remote --heads "$1" "refs/heads/$2" | awk 'NR == 1 { print $1 }'
+  git ls-remote --heads "$1" "refs/heads/$2" | awk -v ref="refs/heads/$2" '$2 == ref { print $1 }'
 }
 
 feedback_wait_for_pr_head() {
@@ -78,30 +80,18 @@ feedback_origin_repo() {
   printf '%s\n' "$repo"
 }
 
+feedback_commit_records() {
+  # NUL separators keep multiline messages intact in one history scan.
+  git log --reverse --no-show-signature -z --format='%H%x00%s%x00%b' "$1" --
+}
+
 feedback_write_commit_json() {
-  local range="$1"
-  local repo_url="$2"
-  local output="$3"
-  local records
-  records=$(mktemp)
-  : > "$records"
-  local sha short subject body url markdown
-  while IFS= read -r sha; do
-    [ -n "$sha" ] || continue
-    short=${sha:0:7}
-    subject=$(git show -s --format='%s' "$sha")
-    body=$(git show -s --format='%b' "$sha")
-    url="$repo_url/commit/$sha"
-    markdown="[\`$short\`]($url)"
-    jq -cn \
-      --arg sha "$sha" \
-      --arg short "$short" \
-      --arg subject "$subject" \
-      --arg body "$body" \
-      --arg url "$url" \
-      --arg markdown "$markdown" \
-      '{sha:$sha,short:$short,subject:$subject,body:$body,url:$url,markdown:$markdown}' >> "$records"
-  done < <(git rev-list --reverse "$range")
-  jq -s '.' "$records" > "$output"
-  rm -f "$records"
+  local range="$1" repo_url="$2" output="$3"
+  feedback_commit_records "$range" |
+    jq -Rs --arg repo_url "$repo_url" '
+      split("\u0000") | [range(0; length - 1; 3) as $i |
+        .[$i] as $sha | $sha[:7] as $short | "\($repo_url)/commit/\($sha)" as $url |
+        {sha:$sha,short:$short,subject:.[$i+1],body:(.[$i+2] | sub("\n+$"; "")),
+         url:$url,markdown:"[`\($short)`](\($url))"}
+      ]' > "$output"
 }

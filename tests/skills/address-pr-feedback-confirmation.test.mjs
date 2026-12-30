@@ -80,6 +80,7 @@ test("persistent stale PR head keeps pending state, blocks replies, then confirm
   assert.equal(pending.publication_pending, true);
   assert.equal(pending.published_head, undefined);
   assert.equal(pending.pending_head, git(fixture.work, "rev-parse", "HEAD"));
+  assert.ok(!refused.stdout.includes(pending.published_commits[0].markdown));
   assert.doesNotMatch(refused.stdout, /(?:^|\n)(?:PUBLISHED_HEAD|STATE)=/);
   assert.deepEqual((await readFile(join(fixture.root, "sleep.log"), "utf8")).trim().split("\n"), ["1", "2", "4", "8", "8"]);
   assert.equal((await pushLog(fixture)).length, 1);
@@ -103,6 +104,8 @@ test("persistent stale PR head keeps pending state, blocks replies, then confirm
   assert.equal(retry.status, 0, retry.stderr);
   const output = parseOutput(retry.stdout);
   assert.equal(output.PUBLISHED_HEAD, pending.pending_head);
+  assert.equal(output.COMMIT_COUNT, "1");
+  assert.ok(retry.stdout.includes(pending.published_commits[0].markdown));
   const published = JSON.parse(await readFile(output.STATE, "utf8"));
   assert.equal(published.publication_pending, false);
   assert.equal(published.published_head, pending.pending_head);

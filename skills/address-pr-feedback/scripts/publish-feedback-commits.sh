@@ -82,7 +82,11 @@ confirm_publication() {
   mv "$temporary" "$output_file"
   printf 'PUBLISHED_HEAD=%s\n' "$pending_head"
   printf 'STATE=%s\n' "$output_file"
-  printf 'PR=%s\n' "$(jq -r '"[#" + (.pr.number | tostring) + "](" + .pr.url + ")"' "$pending_file")"
+  jq -r '
+    "PR=[#\(.pr.number)](\(.pr.url))",
+    (.published_commits | "COMMIT_COUNT=\(length)",
+      (.[-10:][] | "- \(.markdown) \(.subject[:120])"),
+      (if length > 10 then "NOTE=Read published_commits in STATE for earlier links." else empty end))' "$output_file"
 }
 
 if [ "$(jq -r '.publication_pending // false' "$state_file")" = "true" ]; then
@@ -101,9 +105,13 @@ if [ "$rebase_in_progress" = "true" ] && [ "$history_rewritten" = true ]; then
   feedback_die "The recorded rebase was aborted or replaced. Retry with the original preparation state: $source_state"
 fi
 
-current_remote=$(feedback_remote_head origin "$branch")
-[ -n "$current_remote" ] || feedback_die "Remote branch origin/$branch does not exist"
-git fetch --quiet origin "+refs/heads/$branch:refs/remotes/origin/$branch" || feedback_die "Could not fetch origin/$branch"
+fetch_refs=("+refs/heads/$branch:refs/remotes/origin/$branch")
+if [ "$history_rewritten" = true ]; then
+  base_ref="refs/remotes/origin/$base_branch"
+  fetch_refs+=("+refs/heads/$base_branch:$base_ref")
+fi
+git fetch --quiet origin "${fetch_refs[@]}" || feedback_die "Could not fetch the required branches from origin"
+current_remote=$(git rev-parse "refs/remotes/origin/$branch")
 pr_now=$(gh pr view "$pr_number" --repo "$repo" --json number,state,baseRefName,headRefName,headRefOid,url)
 [ "$(jq -r '.state' <<<"$pr_now")" = "OPEN" ] || feedback_die "PR #$pr_number is not open"
 [ "$(jq -r '.headRefName' <<<"$pr_now")" = "$branch" ] || feedback_die "PR head branch changed"
@@ -116,18 +124,15 @@ published_history_backup=""
 already_published=false
 if [ "$history_rewritten" = true ]; then
   [ "$current_remote" = "$baseline" ] || feedback_die "Remote PR head changed after preparation. Do not overwrite it with rebased history"
-  base_ref="refs/remotes/origin/$base_branch"
-  git fetch --quiet origin "+refs/heads/$base_branch:$base_ref" || feedback_die "Could not fetch origin/$base_branch"
   publication_base=$(git merge-base "$base_ref" "$local_head") || feedback_die "Cannot find a merge base with origin/$base_branch"
   [ "$publication_base" != "$local_head" ] || feedback_die "The rewritten branch has no commits for PR #$pr_number"
   published_history_backup="refs/address-pr-feedback/backups/published-$(date +%s)-$$"
   git update-ref "$published_history_backup" "$baseline"
   force_push=true
-elif git rev-list --min-parents=2 "$baseline..$local_head" | grep -q .; then
-  feedback_die "Merge commits exist in the new local range. Rewrite them manually"
-elif [ "$current_remote" != "$baseline" ] && [ "$current_remote" = "$local_head" ]; then
-  published_pi=$(git log "$baseline..$local_head" --format='%s' | grep '^pi:' || true)
-  [ -z "$published_pi" ] || feedback_die "A pi: commit from the prepared local range is already published. Refusing to rewrite published commits"
+fi
+merge_commit=$(git rev-list --min-parents=2 --max-count=1 "$publication_base..$local_head")
+[ -z "$merge_commit" ] || feedback_die "Merge commits exist in the publication range. Rewrite them manually"
+if [ "$current_remote" != "$baseline" ] && [ "$current_remote" = "$local_head" ]; then
   already_published=true
 elif [ "$current_remote" != "$baseline" ]; then
   git merge-base --is-ancestor "$baseline" "$current_remote" || feedback_die "Remote PR history diverged from the prepared head. Prepare feedback again"
@@ -165,76 +170,64 @@ elif [ "$current_remote" != "$baseline" ]; then
   exit 0
 fi
 
-if git rev-list --min-parents=2 "$publication_base..$local_head" | grep -q .; then
-  feedback_die "Merge commits exist in the publication range. Rewrite them manually"
-fi
 validation_required=$(jq -r '.validation_required // false' "$state_file")
 if [ "$history_rewritten" = true ] || [ "$validation_required" = "true" ]; then
   [ -n "$validated_head" ] || feedback_die "Rebased commits require validation. Retry with --validated-head after tests pass"
   [ "$validated_head" = "$local_head" ] || feedback_die "--validated-head does not match current HEAD"
 fi
 
-mapfile -t before_commits < <(git rev-list --reverse "$publication_base..$local_head")
-before_count=${#before_commits[@]}
-before_tree=$(git rev-parse "$local_head^{tree}")
-backup_ref=""
+scratch=$(mktemp -d)
+trap 'rm -rf "$scratch"' EXIT
+feedback_commit_records "$publication_base..$local_head" > "$scratch/records"
+before_count=0
 pi_count=0
-for sha in "${before_commits[@]}"; do
-  if [[ "$(git show -s --format='%s' "$sha")" == pi:* ]]; then pi_count=$((pi_count + 1)); fi
-done
-if [ "$already_published" = false ] && [ "$pi_count" -gt 0 ]; then
+backup_ref=""
+while IFS= read -r -d '' sha && IFS= read -r -d '' subject && IFS= read -r -d '' body; do
+  before_count=$((before_count + 1))
+  printf 'pick %s\n' "$sha"
+  [[ "$subject" == pi:* ]] || continue
+  [ "$already_published" = false ] || feedback_die "A pi: commit from the prepared local range is already published. Refusing to rewrite published commits"
+  clean=${subject#pi:}
+  clean=${clean# }
+  [ -n "$clean" ] || feedback_die "Removing pi: would leave an empty commit subject"
+  pi_count=$((pi_count + 1))
+  printf '%s\n' "$clean" > "$scratch/$sha"
+  if [ -n "$body" ]; then printf '\n%s' "$body" >> "$scratch/$sha"; fi
+  printf 'exec git commit --amend --quiet --file %q\n' "$scratch/$sha"
+done < "$scratch/records" > "$scratch/todo"
+
+[ "$(git rev-parse HEAD)" = "$local_head" ] || feedback_die "HEAD changed before prefix cleanup"
+if [ "$pi_count" -gt 0 ]; then
   backup_ref="refs/address-pr-feedback/backups/$(date +%s)-$$"
   git update-ref "$backup_ref" "$local_head"
-  todo=$(mktemp)
-  editor=$(mktemp)
-  reword=$(mktemp)
-  cleanup() { rm -f "$todo" "$editor" "$reword"; }
-  trap cleanup EXIT
-  cat > "$reword" <<'EOF'
+  if [ "$pi_count" -eq 1 ] && [ -f "$scratch/$local_head" ]; then
+    git commit --amend --only --quiet --file "$scratch/$local_head" || feedback_die "Amend failed. Backup: $backup_ref"
+  else
+    cat > "$scratch/editor" <<EOF
 #!/usr/bin/env bash
-set -euo pipefail
-subject=$(git show -s --format='%s' HEAD)
-if [[ "$subject" != pi:* ]]; then exit 0; fi
-clean=${subject#pi:}
-clean=${clean# }
-[ -n "$clean" ] || { echo 'ERROR: Removing pi: would leave an empty commit subject' >&2; exit 1; }
-body=$(git show -s --format='%b' HEAD)
-message=$(mktemp)
-trap 'rm -f "$message"' EXIT
-printf '%s\n' "$clean" > "$message"
-if [ -n "$body" ]; then printf '\n%s\n' "$body" >> "$message"; fi
-git commit --amend --file "$message" >/dev/null
+cat $(printf '%q' "$scratch/todo") > "\$1"
 EOF
-  chmod +x "$reword"
-  for sha in "${before_commits[@]}"; do
-    printf 'pick %s\n' "$sha" >> "$todo"
-    if [[ "$(git show -s --format='%s' "$sha")" == pi:* ]]; then
-      printf 'exec %q\n' "$reword" >> "$todo"
+    chmod +x "$scratch/editor"
+    printf -v editor '%q' "$scratch/editor"
+    if ! GIT_SEQUENCE_EDITOR="$editor" git rebase -i "$publication_base"; then
+      # A later rebase --continue still needs the remaining message files.
+      trap - EXIT
+      feedback_die "Commit rewording failed. Resolve it or run 'git rebase --abort'. Backup: $backup_ref. Files: $scratch"
     fi
-  done
-  cat > "$editor" <<EOF
-#!/usr/bin/env bash
-cat $(printf '%q' "$todo") > "\$1"
-EOF
-  chmod +x "$editor"
-  if ! GIT_SEQUENCE_EDITOR="$editor" git rebase -i "$publication_base"; then
-    feedback_die "Commit rewording failed. Resolve it or run 'git rebase --abort'. Backup: $backup_ref"
   fi
 fi
 
 head=$(git rev-parse HEAD)
-mapfile -t after_commits < <(git rev-list --reverse "$publication_base..$head")
-[ "${#after_commits[@]}" -eq "$before_count" ] || feedback_die "Commit count changed during prefix cleanup. Backup: $backup_ref"
-[ "$(git rev-parse "$head^{tree}")" = "$before_tree" ] || feedback_die "Tree changed during prefix cleanup. Backup: $backup_ref"
-remaining=$(git log "$publication_base..$head" --format='%s' | grep '^pi:' || true)
-[ -z "$remaining" ] || feedback_die "pi: commits remain after cleanup. Backup: $backup_ref"
+[ "$(git rev-parse "$head^{tree}")" = "$(git rev-parse "$local_head^{tree}")" ] || feedback_die "Tree changed during prefix cleanup. Backup: $backup_ref"
+commits_file="$scratch/commits.json"
+feedback_write_commit_json "$publication_base..$head" "$repo_url" "$commits_file"
+[ "$(jq 'length' "$commits_file")" = "$before_count" ] || feedback_die "Commit count changed during prefix cleanup. Backup: $backup_ref"
+jq -e 'all(.[]; .subject | startswith("pi:") | not)' "$commits_file" >/dev/null || feedback_die "pi: commits remain after cleanup. Backup: $backup_ref"
 
 if [ -z "$output_file" ]; then output_file="$(feedback_json_value "$state_file" '.workdir')/published-state.json"; fi
 output_file=$(feedback_absolute_path "$output_file")
 pending_file="$(feedback_json_value "$state_file" '.workdir')/pushed-state.json"
 pending_temporary=$(mktemp "$pending_file.XXXXXX")
-commits_file=$(mktemp)
-feedback_write_commit_json "$publication_base..$head" "$repo_url" "$commits_file"
 jq \
   --arg head "$head" \
   --arg publication_base "$publication_base" \
@@ -246,11 +239,12 @@ jq \
   --slurpfile commits "$commits_file" \
   'del(.published_head) | .local_head=$head | .pending_head=$head | .publication_pending=true | .publication_source_state=$source_state | .publication_output=$publication_output | .publication_base_sha=$publication_base | .history_rewritten=$history_rewritten | .validation_required=false | .rebase_in_progress=false | .prefix_cleanup_backup=(if $backup_ref == "" then null else $backup_ref end) | .published_history_backup=(if $published_history_backup == "" then null else $published_history_backup end) | .published_commits=$commits[0]' \
   "$state_file" > "$pending_temporary"
-rm -f "$commits_file"
 mv "$pending_temporary" "$pending_file"
 printf 'PENDING_STATE=%s\n' "$pending_file"
 
 if [ "$already_published" = false ] && [ "$before_count" -gt 0 ]; then
+  feedback_require_clean_tree
+  [ "$(git branch --show-current)" = "$branch" ] && [ "$(git rev-parse HEAD)" = "$head" ] || feedback_die "Branch or HEAD changed before push"
   push_status=0
   if [ "$force_push" = true ]; then
     git push "--force-with-lease=refs/heads/$branch:$baseline" -u origin "HEAD:refs/heads/$branch" || push_status=$?

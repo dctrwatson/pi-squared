@@ -15,6 +15,7 @@ function run(command, args, options = {}) {
   const result = spawnSync(command, args, {
     cwd: options.cwd,
     env: options.env ?? process.env,
+    input: options.input,
     encoding: "utf8",
   });
   if (!options.allowFailure && result.status !== 0) {
@@ -58,6 +59,7 @@ function fixtureAt(root) {
   const env = {
     ...process.env,
     PATH: `${fakeBin}:${process.env.PATH}`,
+    TMPDIR: root,
     FAKE_GH_DIR: ghData,
     REAL_GIT: realGit,
     ORIGIN_REPO: origin,

@@ -29,6 +29,28 @@ test("preparation verifies the PR and builds a compact actionable worklist from 
   assert.match(rendered.stdout, /END-FULL-BODY/);
 });
 
+test("summary shows the prepared head and the first 20 actionable items without full bodies", async (t) => {
+  const fixture = await createFixture(t);
+  const comments = Array.from({ length: 21 }, (_, i) => ({
+    id: 1000 + i,
+    user: { login: "alice" },
+    body: `Item ${i}: ${"detail ".repeat(40)}END-FULL-BODY`,
+    html_url: `https://github.com/octo/example/pull/17#issuecomment-${1000 + i}`,
+  }));
+  await writeJson(join(fixture.ghData, "issue-pages.jsonl"), comments);
+  const { result, output } = prepare(fixture, "--summary", "--mode", "dry-run");
+  const worklist = JSON.parse(await readFile(output.WORKLIST_JSON, "utf8"));
+  assert.equal(output.REMOTE_HEAD, git(fixture.origin, "rev-parse", "feature"));
+  assert.equal(output.ACTIONABLE, "23");
+  assert.equal(worklist.all_actionable[0].comment_count, 2);
+  for (const [i, item] of worklist.all_actionable.entries()) {
+    assert.equal(result.stdout.includes(`[${item.item_id}](${item.url})`), i < 20);
+  }
+  assert.ok(!result.stdout.includes(worklist.reference_threads[0].item_id));
+  assert.ok(!result.stdout.includes("END-FULL-BODY"));
+  assert.ok((await readFile(output.WORKLIST, "utf8")).includes(worklist.all_actionable.at(-1).item_id));
+});
+
 test("preparation rejects cross-repository URLs and unsupported fork heads", async (t) => {
   const fixture = await createFixture(t);
   const crossRepo = run("bash", [join(scripts, "prepare-feedback.sh"), "https://github.com/other/repo/pull/17"], {
