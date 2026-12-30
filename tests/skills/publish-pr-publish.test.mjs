@@ -482,6 +482,8 @@ test("edit requires text and rejects metadata flags", async (t) => {
   await writeFile(title, "feat: title\n");
   for (const flags of [
     [],
+    ["--title", "New title", "--commit", "1", "feat: forbidden"],
+    ["--title", "New title", "--title-file", title],
     ["--title-file", title, "--draft"],
     ["--title-file", title, "--reviewer", "reviewer"],
     ["--title-file", title, "--label", "label"],

@@ -33,24 +33,22 @@ plan_head=$(pr_json_value "$plan_file" '.expected_head')
 merge_base=$(pr_json_value "$state_file" '.merge_base')
 current_merge_base=$(git merge-base "$(pr_json_value "$state_file" '.base_ref')" HEAD)
 [ "$current_merge_base" = "$merge_base" ] || pr_die "Merge base changed after preparation. Prepare the PR again"
-if git rev-list --min-parents=2 "$merge_base..HEAD" | grep -q .; then
-  pr_die "Merge commits exist in the planned range. Rewrite them manually, then prepare again"
-fi
-
-mapfile -t commits < <(git rev-list --reverse "$merge_base..HEAD")
-[ "${#commits[@]}" -gt 0 ] || pr_die "No branch commits exist"
+history=$(git log --reverse --no-show-signature --format='%H|%P|%s' "$merge_base..$prepared_head" --)
+[ -n "$history" ] || pr_die "No branch commits exist"
+commits=()
 declare -A position=()
 declare -A subject=()
 declare -A used=()
 declare -A action=()
 declare -A message_at_end=()
 pi_commits=()
-for index in "${!commits[@]}"; do
-  hash=${commits[$index]}
-  position["$hash"]=$index
-  subject["$hash"]=$(git show -s --format='%s' "$hash")
-  if [[ "${subject[$hash]}" == pi:* ]]; then pi_commits+=("$hash"); fi
-done
+while IFS='|' read -r hash parents title; do
+  [[ "$parents" != *' '* ]] || pr_die "Merge commits exist in the planned range. Rewrite them manually, then prepare again"
+  position["$hash"]=${#commits[@]}
+  commits+=("$hash")
+  subject["$hash"]="$title"
+  if [[ "$title" == pi:* ]]; then pi_commits+=("$hash"); fi
+done <<< "$history"
 
 group_count=$(jq '.groups | length' "$plan_file")
 if [ "${#pi_commits[@]}" -eq 0 ]; then
@@ -113,40 +111,43 @@ if [ "${#pi_commits[@]}" -eq 0 ]; then
   exit 0
 fi
 
+[ "$(git rev-parse HEAD)" = "$prepared_head" ] || pr_die "HEAD changed during commit planning. Prepare the PR again"
 backup_ref="refs/publish-pr/backups/$(date +%s)-$$"
-git update-ref "$backup_ref" HEAD
+git update-ref "$backup_ref" "$prepared_head"
 
-todo_file=$(mktemp)
-editor_script=$(mktemp)
-cleanup() {
-  rm -f "$todo_file" "$editor_script"
-}
-trap cleanup EXIT
+if [ "${#pi_commits[@]}" -eq 1 ] && [ "${pi_commits[0]}" = "$prepared_head" ]; then
+  # A single checkpoint at the tip needs no rebase. Do not include new index changes.
+  git commit --amend --only --file "${message_at_end[$prepared_head]}" || pr_die "Amend failed. Backup: $backup_ref"
+else
+  todo_file=$(mktemp)
+  editor_script=$(mktemp)
+  cleanup() {
+    rm -f "$todo_file" "$editor_script"
+  }
+  trap cleanup EXIT
 
-for hash in "${commits[@]}"; do
-  if [ -n "${action[$hash]+set}" ]; then
-    printf '%s %s\n' "${action[$hash]}" "$hash" >> "$todo_file"
-  else
-    printf 'pick %s\n' "$hash" >> "$todo_file"
-  fi
-  if [ -n "${message_at_end[$hash]+set}" ]; then
-    printf 'exec git commit --amend --file %q\n' "${message_at_end[$hash]}" >> "$todo_file"
-  fi
-done
+  for hash in "${commits[@]}"; do
+    printf '%s %s\n' "${action[$hash]:-pick}" "$hash" >> "$todo_file"
+    if [ -n "${message_at_end[$hash]+set}" ]; then
+      printf 'exec git commit --amend --file %q\n' "${message_at_end[$hash]}" >> "$todo_file"
+    fi
+  done
 
-cat > "$editor_script" <<EOF
+  cat > "$editor_script" <<EOF
 #!/usr/bin/env bash
 cat $(printf '%q' "$todo_file") > "\$1"
 EOF
-chmod +x "$editor_script"
+  chmod +x "$editor_script"
 
-if ! GIT_SEQUENCE_EDITOR="$editor_script" git rebase -i "$merge_base"; then
-  pr_die "Commit-plan rebase failed. Resolve it or run 'git rebase --abort'. Backup: $backup_ref"
+  if ! GIT_SEQUENCE_EDITOR="$editor_script" git rebase -i "$merge_base"; then
+    pr_die "Commit-plan rebase failed. Resolve it or run 'git rebase --abort'. Backup: $backup_ref"
+  fi
 fi
 
 new_head=$(git rev-parse HEAD)
-remaining_pi=$(git log "$merge_base..HEAD" --format='%s' | grep '^pi:' || true)
-[ -z "$remaining_pi" ] || pr_die "pi: commits remain after applying the plan. Backup: $backup_ref"
+[ "$(git rev-parse "$prepared_head^{tree}")" = "$(git rev-parse "$new_head^{tree}")" ] || pr_die "Commit cleanup changed the tree. Backup: $backup_ref"
+subjects=$(git log --no-show-signature --format='%s' "$merge_base..$new_head" --)
+if grep -q '^pi:' <<< "$subjects"; then pr_die "pi: commits remain after applying the plan. Backup: $backup_ref"; fi
 
 remote_branch_sha=$(jq -r '.remote_branch_sha // empty' "$state_file")
 requires_force=false

@@ -8,12 +8,15 @@ source "$script_dir/lib.sh"
 usage() {
   cat <<'EOF'
 Usage:
-  publish-pr.sh --state file --create --title-file file --body-file file [options]
-  publish-pr.sh --state file --push-only number
-  publish-pr.sh --state file --edit number [--title-file file] [--body-file file]
-  publish-pr.sh --state file --update number [--title-file file] [--body-file file] [options]
+  publish-pr.sh --state file --create --title text --body-file file [options]
+  publish-pr.sh --state file --push-only number [--commit count message]...
+  publish-pr.sh --state file --edit number [--title text] [--body-file file]
+  publish-pr.sh --state file --update number [--title text] [--body-file file] [options]
 
 Options:
+  --commit count message  Group the next count pi: commits. Repeat for each group. Push actions only.
+  --title-file file       Read the title from a file instead of --title.
+  --body-file -           Read the body from standard input.
   --draft                 Create a draft PR.
   --reviewer login        Add a reviewer. Repeatable; create or update only.
   --label label           Add a label. Repeatable; create or update only.
@@ -22,6 +25,9 @@ EOF
 }
 
 state_file=""
+commit_sizes=()
+commit_messages=()
+title=""
 title_file=""
 body_file=""
 action=""
@@ -33,10 +39,21 @@ assignees=()
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
-    --state|--title-file|--body-file|--reviewer|--label|--assignee)
+    --commit)
+      [ "$#" -ge 3 ] || { usage >&2; exit 1; }
+      [[ "$2" =~ ^[1-9][0-9]*$ ]] || pr_die "--commit requires a positive checkpoint count"
+      commit_sizes+=("$2")
+      commit_messages+=("$3")
+      shift 3
+      ;;
+    --state|--title|--title-file|--body-file|--reviewer|--label|--assignee)
       [ "$#" -ge 2 ] || { usage >&2; exit 1; }
       case "$1" in
         --state) state_file="$2" ;;
+        --title)
+          [[ -n "$2" && "$2" != *$'\n'* && "$2" != *$'\r'* ]] || pr_die "--title requires one nonempty line"
+          title="$2"
+          ;;
         --title-file) title_file="$2" ;;
         --body-file) body_file="$2" ;;
         --reviewer) reviewers+=("$2") ;;
@@ -72,10 +89,12 @@ done
 [ -n "$state_file" ] && [ -n "$action" ] || { usage >&2; exit 1; }
 if [ "$action" != "create" ] && [[ ! "$update_number" =~ ^[0-9]+$ ]]; then pr_die "PR number must be numeric"; fi
 if [ "$action" != "create" ] && [ "$draft" = true ]; then pr_die "--draft is valid only with --create"; fi
+[ -z "$title" ] || [ -z "$title_file" ] || pr_die "Use only one of --title and --title-file"
+[ "$action" != "edit" ] || [ "${#commit_sizes[@]}" -eq 0 ] || pr_die "--edit does not accept --commit"
 case "$action" in
-  create) [ -n "$title_file" ] && [ -n "$body_file" ] || pr_die "Creation requires title and body files" ;;
-  update|edit) [ -n "$title_file" ] || [ -n "$body_file" ] || pr_die "Text updates require a title or body file" ;;
-  push-only) [ -z "$title_file" ] && [ -z "$body_file" ] || pr_die "--push-only does not accept title or body files" ;;
+  create) [ -n "$title$title_file" ] && [ -n "$body_file" ] || pr_die "Creation requires a title and body" ;;
+  update|edit) [ -n "$title$title_file$body_file" ] || pr_die "Text updates require a title or body" ;;
+  push-only) [ -z "$title$title_file$body_file" ] || pr_die "--push-only does not accept a title or body" ;;
 esac
 if [ "$action" = "push-only" ] || [ "$action" = "edit" ]; then
   [ "${#reviewers[@]}" -eq 0 ] && [ "${#labels[@]}" -eq 0 ] && [ "${#assignees[@]}" -eq 0 ] || pr_die "--$action does not accept metadata options"
@@ -85,12 +104,17 @@ pr_require_repo
 gh auth status >/dev/null 2>&1 || pr_die "gh is not authenticated. Run 'gh auth login' first"
 
 state_file=$(pr_canonical_existing_path "$state_file")
-title=""
 if [ -n "$title_file" ]; then
   title_file=$(pr_canonical_existing_path "$title_file")
   title=$(pr_validate_title_file "$title_file")
 fi
-if [ -n "$body_file" ]; then
+if [ "$body_file" = "-" ]; then
+  # Read the complete body before a hook or push can consume standard input.
+  body_file=$(mktemp)
+  trap 'rm -f "$body_file"' EXIT
+  cat > "$body_file"
+  [ -s "$body_file" ] || pr_die "No PR body on standard input"
+elif [ -n "$body_file" ]; then
   body_file=$(pr_canonical_existing_path "$body_file")
   [ -r "$body_file" ] || pr_die "Body file is not readable: $body_file"
 fi
@@ -118,6 +142,45 @@ else
   [ "$existing_number" = "$update_number" ] || pr_die "Update PR #$update_number does not match prepared PR #$existing_number"
 fi
 
+check_remote() {
+  local refs sha ref remote_base_sha="" current_remote_sha=""
+  refs=$(git ls-remote --heads origin "refs/heads/$base" "refs/heads/$branch")
+  while read -r sha ref; do
+    case "$ref" in
+      "refs/heads/$base") remote_base_sha="$sha" ;;
+      "refs/heads/$branch") current_remote_sha="$sha" ;;
+    esac
+  done <<< "$refs"
+  [ "$remote_base_sha" = "$base_sha" ] || pr_die "Remote base origin/$base changed. Prepare the PR again"
+  [ "$current_remote_sha" = "$expected_remote_sha" ] || pr_die "Remote branch origin/$branch changed. Prepare the PR again"
+}
+
+apply_inline_plan() {
+  local directory commits_file index
+  directory=$(mktemp -d "$workdir/plan-XXXXXX")
+  commits_file=$(pr_json_value "$state_file" '.artifacts.commits')
+  for index in "${!commit_messages[@]}"; do
+    printf '%s\n' "${commit_messages[$index]}" > "$directory/$index.txt"
+  done
+  # Expand counts into the same SHA plan that the standalone helper validates against Git.
+  jq --arg head "$expected_head" --arg counts "${commit_sizes[*]}" '
+    [.[] | select(.subject | startswith("pi:")) | .sha] as $ids |
+    ($counts | split(" ") | map(tonumber)) as $sizes |
+    if ($sizes | add) != ($ids | length) then error("--commit counts must cover all \($ids | length) checkpoints") else . end |
+    reduce range(0; $sizes | length) as $i ({offset:0, groups:[]};
+      (.offset + $sizes[$i]) as $end |
+      .groups += [{commits:$ids[.offset:$end],message_file:"\($i).txt"}] | .offset = $end) |
+    {version:1,expected_head:$head,groups}' "$commits_file" > "$directory/plan.json"
+  if ! bash "$script_dir/apply-commit-plan.sh" "$state_file" "$directory/plan.json" "$directory/publish-state.json" \
+      > "$directory/cleanup.log" 2>&1; then
+    cat "$directory/cleanup.log" >&2
+    exit 1
+  fi
+  state_file="$directory/publish-state.json"
+  printf 'STATE=%s\n' "$state_file"
+}
+
+workdir=$(pr_json_value "$state_file" '.workdir')
 merge_base=""
 if [ "$action" = "edit" ]; then
   [ "$(gh repo view --json nameWithOwner | jq -er '.nameWithOwner')" = "$repo" ] || pr_die "Current GitHub repository does not match prepared state"
@@ -132,21 +195,30 @@ else
   expected_head=$(pr_json_value "$state_file" '.head')
   [ "$(git rev-parse HEAD)" = "$expected_head" ] || pr_die "HEAD changed after commit preparation. Prepare the PR again"
   base_sha=$(pr_json_value "$state_file" '.base_sha')
-  remote_base_sha=$(pr_remote_head origin "$base")
-  [ "$remote_base_sha" = "$base_sha" ] || pr_die "Remote base origin/$base changed. Prepare the PR again"
   base_ref=$(pr_json_value "$state_file" '.base_ref')
   merge_base=$(pr_json_value "$state_file" '.merge_base')
-  [ "$(git merge-base "$base_ref" HEAD)" = "$merge_base" ] || pr_die "Merge base changed. Prepare the PR again"
   expected_remote_sha=$(jq -r '.remote_branch_sha // empty' "$state_file")
-  current_remote_sha=$(pr_remote_head origin "$branch")
-  [ "$current_remote_sha" = "$expected_remote_sha" ] || pr_die "Remote branch origin/$branch changed. Prepare the PR again"
-  remaining_pi=$(git log "$merge_base..HEAD" --format='%s' | grep '^pi:' || true)
-  [ -z "$remaining_pi" ] || pr_die "Outgoing pi: commits remain. Apply and validate a logical commit plan before publishing"
   if [ "$action" != "create" ]; then
     prepared_pr_head=$(jq -r '.existing_pr.headRefOid // empty' "$state_file")
     [ -n "$prepared_pr_head" ] && [ "$prepared_pr_head" = "$expected_remote_sha" ] || pr_die "Prepared PR head does not match the captured remote branch"
   fi
 
+  if [ "${#commit_sizes[@]}" -gt 0 ]; then
+    # Refuse stale state before changing local history. Recheck after the rewrite.
+    check_remote
+    if [ "$action" = "create" ] && [ -n "$expected_remote_sha" ]; then
+      git merge-base --is-ancestor "$expected_remote_sha" "$expected_head" || pr_die "Remote branch is not an ancestor of the prepared head"
+    fi
+    apply_inline_plan
+    expected_head=$(pr_json_value "$state_file" '.head')
+    pr_require_clean_tree
+    [ "$(git branch --show-current)" = "$branch" ] || pr_die "Branch changed during commit cleanup"
+  fi
+  [ "$(git merge-base "$base_ref" HEAD)" = "$merge_base" ] || pr_die "Merge base changed. Prepare the PR again"
+  subjects=$(git log --no-show-signature --format='%s' "$merge_base..$expected_head" --)
+  if grep -q '^pi:' <<< "$subjects"; then pr_die "Outgoing pi: commits remain. Supply --commit groups or apply a commit plan"; fi
+  check_remote
+  [ "$(git rev-parse HEAD)" = "$expected_head" ] || pr_die "HEAD changed before the push. Prepare the PR again"
   push_args=(-u origin "HEAD:refs/heads/$branch")
   if [ -n "$expected_remote_sha" ] && ! git merge-base --is-ancestor "$expected_remote_sha" HEAD; then
     if [ "$action" = "create" ]; then
@@ -177,7 +249,7 @@ if [ "$action" = "create" ]; then
 else
   if [ "$action" != "push-only" ]; then
     edit_args=(pr edit "$update_number" --repo "$repo")
-    if [ -n "$title_file" ]; then edit_args+=(--title "$title"); fi
+    if [ -n "$title" ]; then edit_args+=(--title "$title"); fi
     if [ -n "$body_file" ]; then edit_args+=(--body-file "$body_file"); fi
     for reviewer in "${reviewers[@]}"; do edit_args+=(--add-reviewer "$reviewer"); done
     for label in "${labels[@]}"; do edit_args+=(--add-label "$label"); done
@@ -194,15 +266,14 @@ if [ -n "$pr_url" ] && [ -n "$result_number" ]; then
 else
   pr_markdown="pull request metadata unavailable"
 fi
-workdir=$(pr_json_value "$state_file" '.workdir')
 result_file="$workdir/publish-result.json"
 commit_file=$(mktemp)
 if [ "$action" = "edit" ]; then
   printf '[]\n' > "$commit_file"
   result_head=$(jq -r '.existing_pr.headRefOid' "$state_file")
 else
-  pr_write_commit_json "$merge_base..HEAD" "$repo_url" "$commit_file"
-  result_head=$(git rev-parse HEAD)
+  result_head="$expected_head"
+  pr_write_commit_json "$merge_base..$result_head" "$repo_url" "$commit_file"
 fi
 jq -n \
   --arg action "$action" \
@@ -219,6 +290,15 @@ rm -f "$commit_file"
 printf 'ACTION=%s\n' "$action"
 printf 'PR=%s\n' "$pr_markdown"
 printf 'RESULT=%s\n' "$result_file"
+if [ "$action" != "edit" ]; then
+  outgoing=("$merge_base..$result_head")
+  if [ -n "$expected_remote_sha" ]; then outgoing+=("^$expected_remote_sha"); fi
+  git rev-list --reverse --max-count=11 "${outgoing[@]}" -- |
+    jq -Rsr --slurpfile result "$result_file" '
+      split("\n") | map(select(length > 0)) |
+      "NEW_COMMITS=" + (.[-10:] | map(. as $id | $result[0].commits[] | select(.sha == $id).markdown) | join(" ")),
+      (if length > 10 then "NOTE=Only the last 10 new links are shown. See RESULT for the full PR history." else empty end)'
+fi
 if [ "$metadata_available" = false ]; then
   echo 'NOTE=GitHub mutation succeeded, but gh returned no PR URL metadata.'
 fi

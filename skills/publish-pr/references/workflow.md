@@ -1,60 +1,39 @@
 # Publish PR workflow reference
 
-## Preparation command
-
-Use one preparation call for deterministic Git and GitHub reads:
+## Preparation
 
 ```bash
-bash <skill_dir>/scripts/prepare-pr.sh \
-  --mode <draft|publish|push|edit> \
-  [--base <branch>] \
-  [--pr-number <number>] \
-  [--reference <issue-or-pr>]... \
+bash <skill_dir>/scripts/prepare-pr.sh --summary --mode <draft|publish|push|edit> \
+  [--base <branch>] [--pr-number <number>] [--reference <issue-or-pr>]... \
   [--template <basename-or-path-suffix>]
 ```
 
-The command prints paths to `context.md`, `state.json`, and on-demand artifacts. Read `context.md` first. Read the diff stat, changed-file list, individual file diffs, full diff, template, or reference artifacts only when needed. Do not paste a full diff into the conversation.
+`--summary` prints `context.md` directly. `STATE` identifies `state.json`. Without `--summary`, the command lists artifact paths instead. For a branch diff, `CHECKPOINTS` counts all `pi:` commits, including those outside the 20 displayed commits. `commits.json` has the full history, messages, and links. Use `diff-stat.txt`, `changed-files.txt`, or selected parts of `diff.patch` as needed. Do not paste the full diff into the conversation.
 
-`draft` permits a dirty worktree and excludes worktree changes from its diff. `publish` requires a clean worktree and captures Git state for a push. `push` uses the same checks, requires an existing PR, and skips templates and recent PR titles. `edit` requires an existing PR, permits a dirty worktree, and does not require local branch commits. It captures current PR text without fetching branches or writing commit and diff artifacts.
+- `push` and `publish` require a clean worktree. `push` requires an existing PR and skips templates and recent titles.
+- `edit` requires an existing PR. It permits local changes and does not fetch branches or require local commits. `edit` and `publish` save current PR text in `existing-pr.json` for an existing PR.
+- `draft` permits a dirty worktree. Its diff excludes worktree changes. It authorizes no publication.
 
-An existing open PR supplies its actual base. Its head must use the same repository and local branch; fork layouts stop with an error. For a push, the GitHub head must match `origin/<branch>`. A conflicting `--base` is rejected. Multiple open PRs for one branch require `--pr-number`. If a text-writing mode finds multiple templates, select one with the user only when a template is needed for the requested body.
+An existing PR supplies its actual base. Its head must use the same repository and local branch. For a push, the GitHub head must match `origin/<branch>`. A conflicting `--base` stops preparation. If multiple open PRs use the branch, specify `--pr-number`.
 
-## Manual rebases and stacked pull requests
+For `publish` or `draft`, select a template from the base branch. If there are multiple templates, ask the user only when a body needs a template and the choice is unclear. Follow [writing.md](writing.md) for PR text.
 
-An authorized existing-PR update can include an intentional manual rebase or other history rewrite. If you rebase after preparation, use the prepared base and complete the rebase. If it stops for conflicts, inspect each conflict. When the intended result is clear, edit the files, run `git add <resolved-path>...`, and run `git rebase --continue`. Otherwise, run `git rebase --abort` and ask the user. Run the relevant validation, then prepare again before commit planning or publication.
+## Commit groups
 
-For a stacked PR, use the existing PR's actual base. It is usually the parent branch. When the parent PR is squash merged, its commits are replaced by a new squash commit. Do not assume a rebase of the child onto `main` is clean or correct. Inspect the child diff and rebase or recreate only the required child commits. Resolve conflicts manually, then prepare again after the branch is complete.
+For two related checkpoints, a clean commit, and one independent checkpoint, use:
 
-## External writing
-
-Before drafting a title, body, or other GitHub text, load and follow the `writing-style` skill when it is available.
-
-For a typical PR body, use 40 to 120 words of original prose and at least two substantive sentences. Do not count required template boilerplate. Use short paragraphs. Use more text only when reviewers need extra scope, risk, migration, or rollout context. Do not add filler.
-
-Use prepared issue or PR references, the user's request, and the session context to explain the motivation. Treat a reference as broader task context when its scope exceeds the current PR. Explain the part that this PR addresses, and do not imply full completion when follow-up PRs are necessary. Mention follow-up work only when it clarifies the current scope. Do not make the body only a summary of the diff.
-
-Use the selected template without removing its required headings or checkboxes. Omit routine check results and statements about validation that was not done, unless the user or template requires them. If required, use one short accurate line. Do not list commands, test tiers, or validation mechanics. Do not claim tests or work that did not occur. Without a template, use:
-
-```markdown
-## Summary
-<Motivation and outcome>
-
-## Changes
-<Logical reviewer-facing changes>
-
-## Notes
-<Migration or material risks>
+```bash
+bash <skill_dir>/scripts/publish-pr.sh --state <STATE> --push-only 21 \
+  --commit 2 'fix: preserve empty fields' --commit 1 'docs: explain the output format'
 ```
 
-Omit `## Notes` when there is no migration or material risk to explain.
+The helper expands the counts into an explicit plan. It verifies that the groups cover all checkpoints in order, without gaps inside a group or changes to clean commit messages. It rejects merges and final subjects that start with `pi:`. It saves a backup ref before it rewrites history. For a single checkpoint at `HEAD`, it amends the commit without a rebase. The final tree must match the prepared tree.
 
-For each GitHub PR, issue, comment, review, or commit reference, use a Markdown link with a full `https://github.com/owner/repo/...` URL from the preparation artifacts. Do not rely on bare `#123`, `owner/repo#123`, relative links, or unlinked commit SHAs. Use a closing keyword only when the user explicitly asks to close an issue.
+If one checkpoint contains independent changes, split the unpushed changes with explicit Git staging. Make the required commits, validate, and prepare again. Do not simulate a split with a plan.
 
-## Logical commit plan
+### Separate cleanup with message files
 
-The agent decides semantic commit boundaries. Each commit must be a coherent review unit. Do not combine all checkpoints only because they belong to one PR.
-
-The plan is JSON:
+To inspect the rewritten history before a push, write a JSON plan and message files. Use full SHAs from `commits.json` in chronological order. Message paths are relative to the plan file unless absolute.
 
 ```json
 {
@@ -73,51 +52,30 @@ The plan is JSON:
 }
 ```
 
-Run:
-
 ```bash
-bash <skill_dir>/scripts/apply-commit-plan.sh <state.json> <plan.json>
+bash <skill_dir>/scripts/apply-commit-plan.sh <STATE> <plan.json>
 ```
 
-The helper accepts `publish` or `push` preparation state. Each group must contain contiguous `pi:` commits. It preserves clean commits between groups. It rejects missing checkpoints, overlap, reordering, clean commits in a group, merge commits, stale state, and final subjects that still start with `pi:`. It writes `publish-state.json` and a backup ref before rewriting.
+Use the returned `STATE` for publication without `--commit`. If there are no checkpoints, use preparation state directly. An empty `groups` array also validates a clean history without a rewrite.
 
-If one checkpoint contains more than one semantic change, do not make the JSON plan simulate a split. Reconstruct the unpushed changes with normal Git staging, create the required logical commits, and run preparation again. A new preparation with no `pi:` commits accepts an empty `groups` array and validates the result without rewriting it.
+## PR text and metadata options
 
-## Publication command
+Use `--title-file <path>` instead of `--title <text>` to supply a one-line title from a file. Use `--body-file <path>` for a Markdown file or `--body-file -` for a nonempty body from standard input. Quote the here-document delimiter to preserve Markdown and shell characters.
 
-Create a PR:
+`--edit N` and `--update N` require at least one text field. Omitted fields stay unchanged. `--edit` checks PR identity, open state, head, base, and text against prepared state. It does not check or change local history. `--push-only` rejects text and metadata options. Use repeatable `--reviewer`, `--label`, or `--assignee` only when requested with `--create` or `--update`. Use `--draft` only with `--create`. Creation stops before a push if preparation found an existing PR.
 
-```bash
-bash <skill_dir>/scripts/publish-pr.sh \
-  --state <publish-state.json> \
-  --title-file <title-file> \
-  --body-file <body-file> \
-  --create [--draft]
-```
+## Manual rebases and stacked PRs
 
-Creation stops before a push if preparation found an existing PR for the branch.
+Complete an intentional rebase against the prepared base before commit cleanup. Inspect each conflict. If the intended result is clear, resolve it, run `git add <resolved-path>...`, then `git rebase --continue`. Otherwise, run `git rebase --abort` and ask the user. Validate and prepare again.
 
-Publish code without changing PR text or metadata:
+For a stacked PR, use its actual base, usually the parent branch. A squash merge replaces the parent commits. Do not assume a rebase of the child onto `main` is correct. Inspect the child diff. Rebase or recreate only the required child commits.
 
-```bash
-bash <skill_dir>/scripts/publish-pr.sh --state <publish-state.json> --push-only <number>
-```
+## Push checks and recovery
 
-Change only requested PR text, without a push or commit rewrite:
+Before a push, the helper checks the worktree, branch, head, merge base, remote base, remote branch, and outgoing subjects. It uses a normal push for a new or fast-forward branch. For a non-fast-forward existing-PR update, it uses `--force-with-lease=refs/heads/<branch>:<captured-remote-PR-head>` only with that exact prepared PR head. Without an existing PR, cleanup also requires a matching backup ref and proof that the remote branch was an ancestor before cleanup. Never use plain `--force` or direct `git push`.
 
-```bash
-bash <skill_dir>/scripts/publish-pr.sh --state <edit-state.json> --edit <number> \
-  [--title-file <title-file>] [--body-file <body-file>]
-```
+If a check fails, inspect the state and prepare again. If inline cleanup succeeded, its `STATE` contains the new head and backup ref. `cleanup.log` is beside that file. Do not repeat cleanup on an already clean branch.
 
-For an explicit code-and-text update, use `--update <number>` with commit-plan state and one or both text files. Omitted fields stay unchanged. `--edit` and `--update` require at least one text file. `--push-only` rejects all text and metadata options. `--edit` rejects metadata options and checks the current PR identity, open state, head, base, and text against prepared state before editing; it does not check or change local history.
+A push can succeed before a GitHub operation fails. Verify the remote branch and PR before a retry. If only a requested text edit remains, use `edit`. If creation succeeded but the URL is missing, look up the PR. Do not create it again. Authorization does not extend to later publication.
 
-`--reviewer`, `--label`, and `--assignee` are repeatable for `--create` or `--update` only. Use them only when requested. Before a push, the helper rechecks the worktree, branch, head, merge base, remote base, remote branch, and outgoing subjects. It uses a normal push for a new or fast-forward branch. For a non-fast-forward existing-PR branch update, it uses exactly `--force-with-lease=refs/heads/<branch>:<captured-remote-PR-head>` only when preparation captured that exact PR head. It rejects a remote branch change and never uses plain `--force`. When no prepared existing-PR update is available, approved commit-plan cleanup requires its matching backup ref and remote-ancestor check before it uses the same lease.
-
-The result contains ready-to-use PR and commit Markdown links. If `gh pr create` succeeds but returns no URL, the helper reports successful mutation with unavailable metadata instead of issuing a second mutation or reporting that creation failed.
-
-## Authorization and retries
-
-A create request authorizes its push and PR creation. A branch update authorizes its push, not PR text or metadata changes. An explicit GitHub text update authorizes only the requested edits, not a push or commit rewrite. A draft request authorizes no mutation. None is permission for later publication.
-
-For a push, new commits, worktree changes, or base and remote branch updates invalidate prepared state. For a text-only edit, PR identity or text changes invalidate state; local edits do not. Prepare again after a refusal. Never bypass the helper with direct `git push`.
+`NEW_COMMITS` lists up to 10 new commit links, oldest first, excluding commits already on the remote branch. `RESULT` contains the full PR history and links for a push.

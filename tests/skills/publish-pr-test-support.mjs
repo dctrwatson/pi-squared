@@ -14,6 +14,7 @@ function run(command, args, options = {}) {
   const result = spawnSync(command, args, {
     cwd: options.cwd,
     env: options.env ?? process.env,
+    input: options.input,
     encoding: "utf8",
   });
   if (!options.allowFailure && result.status !== 0) {
@@ -38,6 +39,7 @@ function fixtureAt(root) {
   const env = {
     ...process.env,
     PATH: `${fakeBin}:${process.env.PATH}`,
+    TMPDIR: root,
     FAKE_GH_DIR: ghData,
     REAL_GIT: realGit,
     GIT_LOG: join(root, "git.log"),
@@ -106,8 +108,19 @@ if [[ "$1 $2" == "pr view" ]]; then
   exit 0
 fi
 if [[ "$1 $2" == "issue view" ]]; then cat "$FAKE_GH_DIR/issue-view.json"; exit 0; fi
-if [[ "$1 $2" == "pr create" ]]; then cat "$FAKE_GH_DIR/create-output.txt"; exit 0; fi
-if [[ "$1 $2" == "pr edit" ]]; then exit 0; fi
+if [[ "$1 $2" == "pr create" || "$1 $2" == "pr edit" ]]; then
+  action=$2
+  shift 2
+  while (( $# )); do
+    case "$1" in
+      --title) printf '%s' "$2" > "$FAKE_GH_DIR/title.txt"; shift ;;
+      --body-file) cp "$2" "$FAKE_GH_DIR/body.md"; shift ;;
+    esac
+    shift
+  done
+  if [[ "$action" == "create" ]]; then cat "$FAKE_GH_DIR/create-output.txt"; fi
+  exit 0
+fi
 echo "unexpected gh invocation: $*" >&2
 exit 1
 `;

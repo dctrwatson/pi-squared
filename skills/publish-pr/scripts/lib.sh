@@ -20,7 +20,7 @@ pr_absolute_path() {
 pr_remote_head() {
   local remote="$1"
   local branch="$2"
-  git ls-remote --heads "$remote" "refs/heads/$branch" | awk 'NR == 1 { print $1 }'
+  git ls-remote --heads "$remote" "refs/heads/$branch" | awk -v ref="refs/heads/$branch" '$2 == ref { print $1 }'
 }
 
 pr_canonical_existing_path() {
@@ -34,7 +34,9 @@ pr_require_repo() {
 }
 
 pr_require_clean_tree() {
-  [ -z "$(git status --porcelain)" ] || pr_die "Working tree is dirty. Commit or stash changes before continuing"
+  local status
+  status=$(git status --porcelain)
+  [ -z "$status" ] || pr_die "Working tree is dirty. Commit or stash changes before continuing"
 }
 
 pr_json_value() {
@@ -47,28 +49,14 @@ pr_write_commit_json() {
   local range="$1"
   local repo_url="$2"
   local output="$3"
-  local records
-  records=$(mktemp)
-  : > "$records"
-  local hash subject body short url markdown
-  while IFS= read -r hash; do
-    [ -n "$hash" ] || continue
-    subject=$(git show -s --format='%s' "$hash")
-    body=$(git show -s --format='%b' "$hash")
-    short=${hash:0:7}
-    url="$repo_url/commit/$hash"
-    markdown="[\`$short\`]($url)"
-    jq -cn \
-      --arg sha "$hash" \
-      --arg short "$short" \
-      --arg subject "$subject" \
-      --arg body "$body" \
-      --arg url "$url" \
-      --arg markdown "$markdown" \
-      '{sha:$sha,short:$short,subject:$subject,body:$body,url:$url,markdown:$markdown}' >> "$records"
-  done < <(git rev-list --reverse "$range")
-  jq -s '.' "$records" > "$output"
-  rm -f "$records"
+  # NUL separators keep multiline messages intact in one history scan.
+  git log --reverse --no-show-signature -z --format='%H%x00%s%x00%b' "$range" -- |
+    jq -Rs --arg repo_url "$repo_url" '
+      split("\u0000") | [range(0; length - 1; 3) as $i |
+        .[$i] as $sha | $sha[:7] as $short | "\($repo_url)/commit/\($sha)" as $url |
+        {sha:$sha,short:$short,subject:.[$i+1],body:(.[$i+2] | sub("\n+$"; "")),
+         url:$url,markdown:"[`\($short)`](\($url))"}
+      ]' > "$output"
 }
 
 pr_validate_title_file() {

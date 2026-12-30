@@ -11,6 +11,7 @@ Usage: prepare-pr.sh [options]
 
 Options:
   --mode draft|publish|push|edit  Preparation intent. Default: draft.
+  --summary                  Print the review summary instead of the artifact list.
   --base branch              Requested base branch.
   --pr-number number         Existing PR to update.
   --reference reference      GitHub issue or PR reference. Repeatable.
@@ -20,6 +21,7 @@ EOF
 }
 
 mode="draft"
+summary=false
 base_arg=""
 pr_number=""
 template_selector=""
@@ -32,6 +34,10 @@ while [ "$#" -gt 0 ]; do
       [ "$#" -ge 2 ] || { usage >&2; exit 1; }
       mode="$2"
       shift 2
+      ;;
+    --summary)
+      summary=true
+      shift
       ;;
     --base)
       [ "$#" -ge 2 ] || { usage >&2; exit 1; }
@@ -105,7 +111,7 @@ repo_url=$(jq -r '.url // empty' <<<"$repo_json")
 [ -n "$repo_url" ] || repo_url="https://github.com/$repo"
 
 pr_fields='number,title,url,state,baseRefName,headRefName,headRefOid,headRepository,isCrossRepository,isDraft'
-if [ "$mode" = "edit" ]; then pr_fields+=',body'; fi
+if [ "$mode" = "edit" ] || [ "$mode" = "publish" ]; then pr_fields+=',body'; fi
 existing_pr='null'
 if [ -n "$pr_number" ]; then
   existing_pr=$(gh pr view "$pr_number" --repo "$repo" --json "$pr_fields")
@@ -147,19 +153,28 @@ remote_was_ancestor=false
 if [ "$mode" != "edit" ]; then
   [ "$branch" != "$base" ] || pr_die "Current branch is the base branch '$base'"
   base_ref="refs/remotes/origin/$base"
-  git fetch --quiet origin "+refs/heads/$base:$base_ref" || pr_die "Could not fetch base branch origin/$base"
+  # An existing PR must have a remote head. Only a new branch needs a separate lookup.
+  if [ "$existing_pr" != "null" ]; then
+    remote_branch_sha=$(jq -er '.headRefOid | select(length > 0)' <<<"$existing_pr")
+  else
+    remote_branch_sha=$(pr_remote_head origin "$branch")
+  fi
+  fetch_refs=("+refs/heads/$base:$base_ref")
+  if [ -n "$remote_branch_sha" ]; then
+    fetch_refs+=("+refs/heads/$branch:refs/remotes/origin/$branch")
+  fi
+  git fetch --quiet origin "${fetch_refs[@]}" || pr_die "Could not fetch the required branches from origin"
   base_sha=$(git rev-parse "$base_ref")
-  merge_base=$(git merge-base "$base_ref" HEAD) || pr_die "Cannot find a merge base with origin/$base"
+  merge_base=$(git merge-base "$base_sha" "$head") || pr_die "Cannot find a merge base with origin/$base"
   [ "$merge_base" != "$head" ] || pr_die "No commits exist between origin/$base and HEAD"
 
-  remote_branch_sha=$(pr_remote_head origin "$branch")
   if [ -n "$remote_branch_sha" ]; then
-    git fetch --quiet origin "+refs/heads/$branch:refs/remotes/origin/$branch" || pr_die "Could not fetch origin/$branch"
+    fetched_head=$(git rev-parse "refs/remotes/origin/$branch")
+    if [ "$existing_pr" != "null" ] && [ "$remote_branch_sha" != "$fetched_head" ]; then
+      pr_die "Existing PR head does not match origin/$branch"
+    fi
+    remote_branch_sha="$fetched_head"
     if git merge-base --is-ancestor "$remote_branch_sha" "$head"; then remote_was_ancestor=true; fi
-  fi
-  if [ "$existing_pr" != "null" ]; then
-    existing_head_oid=$(jq -er '.headRefOid' <<<"$existing_pr")
-    [ "$remote_branch_sha" = "$existing_head_oid" ] || pr_die "Existing PR head does not match origin/$branch"
   fi
 fi
 
@@ -178,8 +193,11 @@ if [ "$mode" != "edit" ]; then
   git diff --stat "$merge_base...$head" > "$diff_stat"
   git diff "$merge_base...$head" > "$diff_file"
 fi
-existing_pr_file="$workdir/existing-pr.json"
-if [ "$mode" = "edit" ]; then printf '%s\n' "$existing_pr" > "$existing_pr_file"; fi
+existing_pr_file=""
+if [ "$existing_pr" != "null" ] && { [ "$mode" = "edit" ] || [ "$mode" = "publish" ]; }; then
+  existing_pr_file="$workdir/existing-pr.json"
+  printf '%s\n' "$existing_pr" > "$existing_pr_file"
+fi
 
 recent_file="$workdir/recent-prs.json"
 printf '[]\n' > "$recent_file"
@@ -209,9 +227,11 @@ while IFS= read -r template_path; do
   is_template_path "$template_path" || continue
   template_index=$((template_index + 1))
   artifact="$workdir/templates/$template_index-$(basename "$template_path")"
-  git show "$base_ref:$template_path" > "$artifact"
+  git show "$base_sha:$template_path" > "$artifact"
   jq -cn --arg path "$template_path" --arg artifact "$artifact" '{path:$path,artifact:$artifact}' >> "$template_records"
-done < <(if [ "$mode" = "draft" ] || [ "$mode" = "publish" ]; then git ls-tree -r --name-only "$base_ref"; fi)
+done < <(if [ "$mode" = "draft" ] || [ "$mode" = "publish" ]; then
+  git ls-tree -r --name-only "$base_sha" | grep -i 'pull_request_template'
+fi)
 templates_file="$workdir/templates.json"
 jq -s '.' "$template_records" > "$templates_file"
 rm -f "$template_records"
@@ -285,7 +305,8 @@ jq -s '.' "$reference_records" > "$references_file"
 rm -f "$reference_records"
 
 state_file="$workdir/state.json"
-jq -n \
+# A PR body can exceed the size limit for a single command argument.
+jq \
   --argjson version 1 \
   --arg mode "$mode" \
   --arg root "$root" \
@@ -310,7 +331,6 @@ jq -n \
   --arg templates_file "$templates_file" \
   --arg references_file "$references_file" \
   --arg existing_pr_file "$existing_pr_file" \
-  --argjson existing_pr "$existing_pr" \
   --argjson selected_template "$selected_template" \
   '{
     version:$version, mode:$mode, root:$root, repo:$repo, repo_url:$repo_url,
@@ -318,43 +338,38 @@ jq -n \
     base:$base, base_ref:$base_ref, base_sha:$base_sha, merge_base:$merge_base,
     remote_branch_sha:(if $remote_branch_sha == "" then null else $remote_branch_sha end),
     remote_was_ancestor:$remote_was_ancestor, dirty:$dirty, workdir:$workdir,
-    existing_pr:$existing_pr, selected_template:$selected_template,
+    existing_pr:., selected_template:$selected_template,
     artifacts:({references:$references_file,status:$workdir + "/status.txt"} +
-      if $mode == "edit" then {existing_pr:$existing_pr_file}
+      (if $existing_pr_file == "" then {} else {existing_pr:$existing_pr_file} end) +
+      if $mode == "edit" then {}
       else {commits:$commits_file,changed_files:$changed_files,diff_stat:$diff_stat,diff:$diff_file} +
         if $mode == "push" then {} else {recent_prs:$recent_file,templates:$templates_file} end
       end)
-  }' > "$state_file"
+  }' <<< "$existing_pr" > "$state_file"
 
 context_file="$workdir/context.md"
 {
-  echo '# Pull request preparation'
-  echo
-  printf -- '- Intent: `%s`\n' "$mode"
-  printf -- '- Repository: `%s`\n' "$repo"
-  printf -- '- Branch: `%s` at `%s`\n' "$branch" "${head:0:12}"
-  printf -- '- Base: `%s`\n' "$base"
+  printf '# %s: %s (%s) -> %s [%s]\n' "$repo" "$branch" "${head:0:12}" "$base" "$mode"
   if [ "$existing_pr" != "null" ]; then
-    existing_number=$(jq -r '.number' <<<"$existing_pr")
-    existing_url=$(jq -r '.url' <<<"$existing_pr")
-    printf -- '- Existing PR: [#%s](%s)\n' "$existing_number" "$existing_url"
+    jq -r '"- Existing PR: [#\(.number)](\(.url)) \(.title)"' <<< "$existing_pr"
   else
     echo '- Existing PR: none'
   fi
   if [ "$dirty" = true ]; then echo '- Working tree: dirty (see status artifact)'; else echo '- Working tree: clean'; fi
-  if [ "$mode" = "edit" ]; then
-    printf -- '- Current text: `%s`\n' "$existing_pr_file"
-  elif [ -n "$remote_branch_sha" ]; then
-    printf -- '- Remote branch: `%s`\n' "${remote_branch_sha:0:12}"
-  else
-    echo '- Remote branch: not found'
-  fi
+  if [ -n "$existing_pr_file" ]; then printf -- '- Current text: `%s`\n' "$existing_pr_file"; fi
   if [ "$mode" != "edit" ]; then
+    if [ -n "$remote_branch_sha" ]; then
+      printf -- '- Remote branch: `%s` (ancestor: %s)\n' "${remote_branch_sha:0:12}" "$remote_was_ancestor"
+    else
+      echo '- Remote branch: not found'
+    fi
+    tail -n 1 "$diff_stat"
     echo
-    echo '## Commits'
-    commit_count=$(jq 'length' "$commits_file")
-    jq -r '.[0:20][] | "- " + .markdown + " " + .subject' "$commits_file"
-    if [ "$commit_count" -gt 20 ]; then printf -- '- ... %s more commit(s); read `%s`\n' "$((commit_count - 20))" "$commits_file"; fi
+    echo '## Commits (oldest first)'
+    jq -r --arg file "$commits_file" '
+      "CHECKPOINTS=\([.[] | select(.subject | startswith("pi:"))] | length)",
+      (if length > 20 then "- \(length - 20) earlier commits: `\($file)`" else empty end),
+      (.[-20:][] | "- \(.short) \(.subject)")' "$commits_file"
   fi
   if [ "$mode" = "draft" ] || [ "$mode" = "publish" ]; then
     echo
@@ -380,14 +395,16 @@ context_file="$workdir/context.md"
     jq -r '.[] | "- " + .markdown + " " + .title + " -> `" + .artifact + "`"' "$references_file"
   fi
   echo
-  echo '## Artifacts'
   if [ "$mode" != "edit" ]; then
-    printf -- '- Diff stat: `%s`\n' "$diff_stat"
-    printf -- '- Changed files: `%s`\n' "$changed_files"
-    printf -- '- Full diff: `%s`\n' "$diff_file"
+    echo 'Files beside STATE: commits.json, diff-stat.txt, changed-files.txt, diff.patch'
   fi
-  printf -- '- State: `%s`\n' "$state_file"
+  printf 'STATE=%s\n' "$state_file"
 } > "$context_file"
+
+if [ "$summary" = true ]; then
+  cat "$context_file"
+  exit 0
+fi
 
 printf 'WORKDIR=%s\n' "$workdir"
 printf 'STATE=%s\n' "$state_file"
