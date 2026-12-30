@@ -4,8 +4,31 @@ import { join, resolve } from "node:path";
 import test from "node:test";
 import { loadSkillsFromDir } from "@earendil-works/pi-coding-agent";
 
+import { placeTab } from "../../skills/review-pr/scripts/place-tab.mjs";
+
 const skillDir = resolve(import.meta.dirname, "../../skills/review-pr");
 const skillPath = join(skillDir, "SKILL.md");
+
+test("review-pr moves only its own Rex tab by repository and numeric PR order", () => {
+  const moves = [];
+  function run(args) {
+    if (args[1] === "move") return moves.push(args);
+    assert.deepEqual(args, ["window", "ls", "-s", "mine", "--json"]);
+    return JSON.stringify({
+      session_id: "reviews",
+      active_window_id: "0",
+      windows: ["api#2", "notes", "api#10", "web#1", "API#3"].map((label, i) => ({
+        label,
+        window_id: String(i),
+        layers: [{ blocks: [{ block_id: i === 4 ? "mine" : String(i) }] }],
+      })),
+    });
+  }
+  placeTab(undefined, "API#3", assert.fail);
+  placeTab("mine", "other#1", run);
+  placeTab("mine", "API#3", run);
+  assert.deepEqual(moves, [["window", "move", "-s", "reviews", "4", "--before", "2"]]);
+});
 
 test("Pi loads /skill:review-pr and makes it available for automatic selection", () => {
   const { skills, diagnostics } = loadSkillsFromDir({ dir: skillDir, source: "path" });
