@@ -1,20 +1,17 @@
 ---
 name: workspace-pm
-description: Maintain durable workspace project records and delegated implementation continuity through review and PR merge. Use when work depends on or changes plans, tasks, decisions, requirements, research, or handoffs.
+description: Use when work depends on or changes durable workspace records, or when you delegate implementation through PR merge.
 ---
 
 # Workspace PM
 
-Use `../pm` from the active workspace source directory. It is an independent Git repository.
-These steps apply only within assigned PM ownership. Read-only or source-only helpers return proposed record updates to the parent. This skill grants no additional write, commit, or lifecycle authority.
+Use `../pm` from the active workspace source directory. It is a separate Git repository. This skill grants no write, commit, or lifecycle authority. Use one assigned PM writer. Read-only and source-only helpers propose updates to the parent. The parent integrates durable findings.
 
-- Read its `README.md` when present, then inspect relevant files before work that depends on project records.
-- Update only relevant durable plans, tasks and status, decisions and rationale, requirements, research, and handoffs.
-- Update an existing record when possible. Add a concise Markdown file only when it has durable value.
-- Keep source code and deliverable documentation in the source repository, not `../pm`.
-- Do not store transient reasoning, copied conversation, generated logs, or secrets.
-- Integrate durable subagent findings in the parent session. Do not use concurrent PM writers.
-- Review the PM diff. Commit owned PM changes separately when authorized; otherwise report them to the parent.
+- Before work that depends on records, read `../pm/README.md` if present and the relevant records together. Reuse them until they change.
+- At a milestone, review round, or handoff, record changes to requirements, plans, tasks, status, decisions and rationale, or research. Skip routine progress. Link to commits and PRs instead of copying their contents. Save blockers, decisions, and open risks before a pause or handoff.
+- Prefer one existing record. Add a short Markdown file only when necessary. Batch related `edit` or `write` operations with `../pm/<file>` paths.
+- Review the PM diff once per checkpoint. When authorized, commit owned PM changes together, separately from source. Otherwise report them to the parent.
+- Keep code and deliverable documentation in the source repository. Do not store transient reasoning, conversations, logs, or secrets in PM.
 
 ## Delegated implementation
 
@@ -26,4 +23,4 @@ When you manage implementation through subagents:
 - Route accepted findings from independent reviewers and PR reviewers to the same implementation subagent. Reuse it for fixes and follow-up validation.
 - Stop it before merge only when the user explicitly ends the task, approves a replacement, or accepts a final non-merge disposition for every associated PR.
 - Keep independent reviewers separate from the implementation subagent. The manager owns feedback dispositions and directs accepted fixes.
-- Record PR feedback, dispositions, fixes, validation, and the implementation subagent's lifecycle in the durable task or handoff.
+- In the task or handoff, summarize each PR feedback round once. Include dispositions, fixes, validation, and open items. Record changes to the implementation subagent's assignment and lifecycle.

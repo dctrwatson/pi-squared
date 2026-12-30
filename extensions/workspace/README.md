@@ -69,6 +69,8 @@ A PR that uses the workspace branch as its head in the same repository becomes a
 
 When Pi owns a valid workspace, the extension appends stable coding guidance to the incoming system prompt. It limits work to agreed repositories, checkouts, and scope. A prepared workspace or tool access does not expand authority. It requires repository guidance and Git status before edits, protection for unrelated work, focused context retrieval, validation that meets repository requirements and fits the change, and reports of verified results and limits. It does not include a live branch, HEAD, Git status, assignment, time, or PM content. Plain Pi sessions receive no workspace guidance. Managed workspaces still expose the `workspace-pm` skill and the `Active workspace PM` hint.
 
+The `workspace-pm` skill groups related updates at milestones, review rounds, and handoffs. It does not require a progress log. Save decisions, blockers, and unresolved risks before you pause or transfer work.
+
 With `agent-tools` loaded, batch `edit` and `write` accept `../pm/<file>` from the active managed workspace's source directory. See [batch path rules](../../docs/file-tools.md#batch-paths-and-commit-rules).
 
 ## Launcher
