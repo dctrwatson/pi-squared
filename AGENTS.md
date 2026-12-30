@@ -1,4 +1,4 @@
-Pi extensions and skills repo. No build step. Run `npm run check` to apply safe Biome fixes and verify TypeScript. Run `npm run test:quick` by default. For `extensions/workspace` changes, run the affected workspace test because `test:quick` excludes workspace tests. Run `npm test` only when full-suite coverage is necessary.
+Pi extensions and skills repo. No build step. Run `npm run check` to apply safe Biome fixes, verify TypeScript, and check shell scripts. Run `npm run test:quick` by default. For `extensions/workspace` changes, run the affected workspace test because `test:quick` excludes workspace tests. Run `npm test` only when full-suite coverage is necessary.
 
 Use ASD-STE100 style for all technical prose, including documentation and code comments; preserve code, identifiers, literals, quotations, and fixed API/UI terms.
 
@@ -19,6 +19,13 @@ Do not use the `.pi` directory in this repo.
 - Check resource metadata, references, loading, and executable examples. Test safety
   through enforced behavior, not the presence of warning text. Text assertions and
   scripted model responses do not prove that a model follows instructions.
+
+## Bash
+
+Follow the [Google Shell Style Guide](https://google.github.io/styleguide/shellguide.html)
+for new and changed Bash code. Use `#!/usr/bin/env bash` and `set -euo pipefail`.
+Use the formatting rules in `.editorconfig`. Run `npm run fmt:shell` to apply them.
+Run `npm run check:shell` to check formatting with shfmt and lint with ShellCheck.
 
 ## TypeScript and code quality
 

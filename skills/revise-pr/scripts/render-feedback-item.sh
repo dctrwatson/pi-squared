@@ -4,11 +4,20 @@ set -euo pipefail
 usage() {
   echo "Usage: render-feedback-item.sh normalized-feedback.json <item-id>..." >&2
 }
-[ "$#" -ge 2 ] || { usage; exit 1; }
+[ "$#" -ge 2 ] || {
+  usage
+  exit 1
+}
 normalized="$1"
 shift
-command -v jq >/dev/null 2>&1 || { echo 'ERROR: Missing required command: jq' >&2; exit 1; }
-[ -r "$normalized" ] || { echo "ERROR: Normalized feedback is not readable: $normalized" >&2; exit 1; }
+command -v jq >/dev/null 2>&1 || {
+  echo 'ERROR: Missing required command: jq' >&2
+  exit 1
+}
+[ -r "$normalized" ] || {
+  echo "ERROR: Normalized feedback is not readable: $normalized" >&2
+  exit 1
+}
 requested=$(printf '%s\n' "$@" | jq -Rsc 'split("\n") | map(select(length > 0))')
 
 jq -r --argjson requested "$requested" '

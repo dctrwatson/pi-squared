@@ -77,11 +77,11 @@ pr_commit_records() {
 
 pr_write_commit_json() {
   local range="$1" repo_url="$2" output="$3"
-  pr_commit_records "$range" |
-    jq -Rs --arg repo_url "$repo_url" '
+  pr_commit_records "$range" \
+    | jq -Rs --arg repo_url "$repo_url" '
       split("\u0000") | [range(0; length - 1; 3) as $i |
         .[$i] as $sha | $sha[:7] as $short | "\($repo_url)/commit/\($sha)" as $url |
         {sha:$sha,short:$short,subject:.[$i+1],body:(.[$i+2] | sub("\n+$"; "")),
          url:$url,markdown:"[`\($short)`](\($url))"}
-      ]' > "$output"
+      ]' >"$output"
 }

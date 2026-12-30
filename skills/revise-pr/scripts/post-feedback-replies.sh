@@ -23,33 +23,48 @@ reply_bodies=()
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --state)
-      [ "$#" -ge 2 ] || { usage; exit 1; }
+      [ "$#" -ge 2 ] || {
+        usage
+        exit 1
+      }
       state_file="$2"
       shift 2
       ;;
     --expected-head)
-      [ "$#" -ge 2 ] || { usage; exit 1; }
+      [ "$#" -ge 2 ] || {
+        usage
+        exit 1
+      }
       inline_head="$2"
       shift 2
       ;;
     --reply)
-      [ "$#" -ge 3 ] || { usage; exit 1; }
+      [ "$#" -ge 3 ] || {
+        usage
+        exit 1
+      }
       [[ -n "$2" && "$2" != *$'\n'* ]] || pr_die "--reply requires an item ID"
       # A missing body must not consume --dry-run or another option.
       case "$3" in
-        --dry-run|--expected-head|--reply|--state|--results|--manifest|--help|-h) pr_die "Missing reply body before $3" ;;
+        --dry-run | --expected-head | --reply | --state | --results | --manifest | --help | -h) pr_die "Missing reply body before $3" ;;
       esac
       reply_ids+=("$2")
       reply_bodies+=("$3")
       shift 3
       ;;
     --manifest)
-      [ "$#" -ge 2 ] || { usage; exit 1; }
+      [ "$#" -ge 2 ] || {
+        usage
+        exit 1
+      }
       manifest_file="$2"
       shift 2
       ;;
     --results)
-      [ "$#" -ge 2 ] && [[ "$2" != --* ]] || { usage; exit 1; }
+      [ "$#" -ge 2 ] && [[ "$2" != --* ]] || {
+        usage
+        exit 1
+      }
       results_file="$2"
       shift 2
       ;;
@@ -57,19 +72,25 @@ while [ "$#" -gt 0 ]; do
       dry_run=true
       shift
       ;;
-    -h|--help)
+    -h | --help)
       usage
       exit 0
       ;;
     *) pr_die "Unknown argument: $1" ;;
   esac
 done
-[ -n "$state_file" ] || { usage; exit 1; }
+[ -n "$state_file" ] || {
+  usage
+  exit 1
+}
 if [ -n "$manifest_file" ]; then
   [ -z "$inline_head" ] && [ "${#reply_ids[@]}" -eq 0 ] || pr_die "Do not combine --manifest with inline replies"
   manifest_file=$(pr_existing_path "$manifest_file")
 else
-  [ -n "$inline_head" ] && [ "${#reply_ids[@]}" -gt 0 ] || { usage; exit 1; }
+  [ -n "$inline_head" ] && [ "${#reply_ids[@]}" -gt 0 ] || {
+    usage
+    exit 1
+  }
 fi
 pr_require_commands gh jq mktemp
 pr_require_gh_auth
@@ -95,15 +116,15 @@ if [ -z "$manifest_file" ]; then
     if [ "${reply_bodies[$index]}" = "-" ]; then
       [ "$stdin_used" = false ] || pr_die "Only one reply can read standard input"
       stdin_used=true
-      cat > "$body_path"
+      cat >"$body_path"
     else
-      printf '%s' "${reply_bodies[$index]}" > "$body_path"
+      printf '%s' "${reply_bodies[$index]}" >"$body_path"
     fi
     grep -q '[^[:space:]]' "$body_path" || pr_die "Empty reply for ${reply_ids[$index]}"
   done
   manifest_file="$directory/replies.json"
   printf '%s\n' "${reply_ids[@]}" | jq -Rn --arg head "$inline_head" '
-    {version:1,expected_head:$head,replies:([inputs] | to_entries | map({item_id:.value,body_file:"\(.key).md"}))}' > "$manifest_file"
+    {version:1,expected_head:$head,replies:([inputs] | to_entries | map({item_id:.value,body_file:"\(.key).md"}))}' >"$manifest_file"
   printf 'MANIFEST=%s\n' "$manifest_file"
 fi
 [ "$(pr_json_value "$manifest_file" '.version')" = "1" ] || pr_die "Unsupported reply manifest version"
@@ -140,7 +161,7 @@ if [ -e "$results_file" ]; then
 else
   mkdir -p "$(dirname "$results_file")"
   jq -n --arg repo "$repo" --argjson pr_number "$pr_number" --arg expected_head "$expected_head" \
-    '{version:1,repo:$repo,pr_number:$pr_number,expected_head:$expected_head,posted:[]}' > "$results_file"
+    '{version:1,repo:$repo,pr_number:$pr_number,expected_head:$expected_head,posted:[]}' >"$results_file"
 fi
 
 item_data() {
@@ -183,18 +204,18 @@ for ((index = 0; index < reply_count; index++)); do
   fi
 
   send_body="$queue/${#pending_ids[@]}"
-  cat "$body_path" > "$send_body"
+  cat "$body_path" >"$send_body"
   endpoint=""
   case "$kind" in
     thread)
       root_comment=$(jq -er '.root_comment_id' <<<"$data")
       endpoint="repos/$repo/pulls/$pr_number/comments/$root_comment/replies"
       ;;
-    issue-comment|review)
+    issue-comment | review)
       marker="<!-- pi-feedback:handled $item_id -->"
       if ! grep -Fq "$marker" "$send_body"; then
-        [ ! -s "$send_body" ] || printf '\n' >> "$send_body"
-        printf '%s\n' "$marker" >> "$send_body"
+        [ ! -s "$send_body" ] || printf '\n' >>"$send_body"
+        printf '%s\n' "$marker" >>"$send_body"
       fi
       endpoint="repos/$repo/issues/$pr_number/comments"
       ;;
@@ -218,12 +239,12 @@ for index in "${!pending_ids[@]}"; do
   fi
 
   verify_head
-  response=$(jq -Rs '{body:.}' < "$send_body" | gh api -X POST "$endpoint" --input -)
+  response=$(jq -Rs '{body:.}' <"$send_body" | gh api -X POST "$endpoint" --input -)
   url=$(jq -r '.html_url // .url // empty' <<<"$response")
   temporary=$(mktemp "$results_file.XXXXXX")
   jq --arg item_id "$item_id" --arg kind "$kind" --arg url "$url" \
     '.posted += [{item_id:$item_id,kind:$kind,url:(if $url == "" then null else $url end)}]' \
-    "$results_file" > "$temporary"
+    "$results_file" >"$temporary"
   mv "$temporary" "$results_file"
   printf 'POSTED=%s\n' "$item_id"
   if [ -n "$url" ]; then printf 'URL=%s\n' "$url"; fi

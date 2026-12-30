@@ -6,9 +6,17 @@ Requires Pi 1.10.0 or newer and Node.js 22.19.0 or newer.
 
 ## Validation
 
+Install [shfmt](https://github.com/mvdan/sh) and [ShellCheck](https://www.shellcheck.net/)
+on your `PATH` for development. On macOS, run `brew install shfmt shellcheck`.
+
 Run `npm run check` to apply safe Biome fixes, reject lint warnings and errors,
-and check TypeScript. Biome checks `extensions/**/*.ts`, `skills/**/*.ts`,
-`biome.json`, `package.json`, and `tsconfig.json`.
+check TypeScript, and run `npm run check:shell`. Biome checks `extensions/**/*.ts`,
+`skills/**/*.ts`, `biome.json`, `package.json`, and `tsconfig.json`.
+
+Run `npm run check:shell` to check shell formatting with shfmt and lint with ShellCheck.
+Run `npm run fmt:shell` to apply the formatting rules in `.editorconfig`.
+Both commands include the Bash launchers in `bin/`.
+
 Run `npm run test:quick` for the extension quick suite. Run `npm test` for all
 extension and skill tests.
 

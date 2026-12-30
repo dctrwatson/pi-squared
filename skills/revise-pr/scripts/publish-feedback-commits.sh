@@ -21,28 +21,40 @@ output_file=""
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --state)
-      [ "$#" -ge 2 ] || { usage >&2; exit 1; }
+      [ "$#" -ge 2 ] || {
+        usage >&2
+        exit 1
+      }
       state_file="$2"
       shift 2
       ;;
     --validated-head)
-      [ "$#" -ge 2 ] || { usage >&2; exit 1; }
+      [ "$#" -ge 2 ] || {
+        usage >&2
+        exit 1
+      }
       validated_head="$2"
       shift 2
       ;;
     --output)
-      [ "$#" -ge 2 ] || { usage >&2; exit 1; }
+      [ "$#" -ge 2 ] || {
+        usage >&2
+        exit 1
+      }
       output_file="$2"
       shift 2
       ;;
-    -h|--help)
+    -h | --help)
       usage
       exit 0
       ;;
     *) pr_die "Unknown argument: $1" ;;
   esac
 done
-[ -n "$state_file" ] || { usage >&2; exit 1; }
+[ -n "$state_file" ] || {
+  usage >&2
+  exit 1
+}
 pr_require_commands git gh jq mktemp sleep
 pr_require_repo
 pr_require_clean_tree
@@ -78,7 +90,7 @@ confirm_publication() {
   if [ -z "$output_file" ]; then output_file=$(pr_json_value "$pending_file" '.publication_output'); fi
   output_file=$(pr_absolute_path "$output_file")
   temporary=$(mktemp "$output_file.XXXXXX")
-  jq --arg head "$pending_head" '.published_head=$head | .publication_pending=false | del(.pending_head)' "$pending_file" > "$temporary"
+  jq --arg head "$pending_head" '.published_head=$head | .publication_pending=false | del(.pending_head)' "$pending_file" >"$temporary"
   mv "$temporary" "$output_file"
   printf 'PUBLISHED_HEAD=%s\n' "$pending_head"
   printf 'STATE=%s\n' "$output_file"
@@ -152,7 +164,7 @@ elif [ "$current_remote" != "$baseline" ]; then
       --arg backup_ref "$backup_ref" \
       --arg source_state "$state_file" \
       '.remote_head_sha=$baseline | .pr.head_sha=$baseline | .local_head=$local_head | .validation_required=true | .rebased=true | .rebase_in_progress=true | .rebase_backup=$backup_ref | .rebase_source_state=$source_state' \
-      "$state_file" > "$output_file"
+      "$state_file" >"$output_file"
     if ! GIT_SEQUENCE_EDITOR=: git rebase --onto "$current_remote" "$baseline"; then
       pr_die "Rebase stopped for conflicts. Resolve clear conflicts and continue, or run 'git rebase --abort'. After continuation, retry with state $output_file. Backup: $backup_ref"
     fi
@@ -162,7 +174,7 @@ elif [ "$current_remote" != "$baseline" ]; then
     --arg baseline "$current_remote" \
     --arg local_head "$rebased_head" \
     '.remote_head_sha=$baseline | .pr.head_sha=$baseline | .local_head=$local_head | .validation_required=true | .rebased=true | .rebase_in_progress=false' \
-    "$state_file" > "$output_file"
+    "$state_file" >"$output_file"
   printf 'REBASED_LOCAL_COMMITS\n'
   printf 'HEAD=%s\n' "$rebased_head"
   printf 'STATE=%s\n' "$output_file"
@@ -178,7 +190,7 @@ fi
 
 scratch=$(mktemp -d)
 trap 'rm -rf "$scratch"' EXIT
-pr_commit_records "$publication_base..$local_head" > "$scratch/records"
+pr_commit_records "$publication_base..$local_head" >"$scratch/records"
 before_count=0
 pi_count=0
 backup_ref=""
@@ -191,10 +203,10 @@ while IFS= read -r -d '' sha && IFS= read -r -d '' subject && IFS= read -r -d ''
   clean=${clean# }
   [ -n "$clean" ] || pr_die "Removing pi: would leave an empty commit subject"
   pi_count=$((pi_count + 1))
-  printf '%s\n' "$clean" > "$scratch/$sha"
-  if [ -n "$body" ]; then printf '\n%s' "$body" >> "$scratch/$sha"; fi
+  printf '%s\n' "$clean" >"$scratch/$sha"
+  if [ -n "$body" ]; then printf '\n%s' "$body" >>"$scratch/$sha"; fi
   printf 'exec git commit --amend --quiet --file %q\n' "$scratch/$sha"
-done < "$scratch/records" > "$scratch/todo"
+done <"$scratch/records" >"$scratch/todo"
 
 [ "$(git rev-parse HEAD)" = "$local_head" ] || pr_die "HEAD changed before prefix cleanup"
 if [ "$pi_count" -gt 0 ]; then
@@ -203,7 +215,7 @@ if [ "$pi_count" -gt 0 ]; then
   if [ "$pi_count" -eq 1 ] && [ -f "$scratch/$local_head" ]; then
     git commit --amend --only --quiet --file "$scratch/$local_head" || pr_die "Amend failed. Backup: $backup_ref"
   else
-    cat > "$scratch/editor" <<EOF
+    cat >"$scratch/editor" <<EOF
 #!/usr/bin/env bash
 cat $(printf '%q' "$scratch/todo") > "\$1"
 EOF
@@ -238,7 +250,7 @@ jq \
   --argjson history_rewritten "$history_rewritten" \
   --slurpfile commits "$commits_file" \
   'del(.published_head) | .local_head=$head | .pending_head=$head | .publication_pending=true | .publication_source_state=$source_state | .publication_output=$publication_output | .publication_base_sha=$publication_base | .history_rewritten=$history_rewritten | .validation_required=false | .rebase_in_progress=false | .prefix_cleanup_backup=(if $backup_ref == "" then null else $backup_ref end) | .published_history_backup=(if $published_history_backup == "" then null else $published_history_backup end) | .published_commits=$commits[0]' \
-  "$state_file" > "$pending_temporary"
+  "$state_file" >"$pending_temporary"
 mv "$pending_temporary" "$pending_file"
 printf 'PENDING_STATE=%s\n' "$pending_file"
 

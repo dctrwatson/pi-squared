@@ -30,7 +30,9 @@
     ]
   },
   "scripts": {
-    "check": "biome check --write --error-on-warnings . && node ./node_modules/typescript/bin/tsc --noEmit",
+    "check": "biome check --write --error-on-warnings . && node ./node_modules/typescript/bin/tsc --noEmit && npm run check:shell",
+    "check:shell": "bash scripts/shell.sh check",
+    "fmt:shell": "bash scripts/shell.sh fmt",
     "clean": "echo 'nothing to clean'",
     "build": "echo 'nothing to build'",
     "audit:prod": "node ./scripts/audit-prod.mjs",

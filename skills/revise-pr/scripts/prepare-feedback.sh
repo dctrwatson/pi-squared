@@ -25,7 +25,10 @@ selector=""
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --mode)
-      [ "$#" -ge 2 ] || { usage >&2; exit 1; }
+      [ "$#" -ge 2 ] || {
+        usage >&2
+        exit 1
+      }
       mode="$2"
       shift 2
       ;;
@@ -34,16 +37,22 @@ while [ "$#" -gt 0 ]; do
       shift
       ;;
     --repo)
-      [ "$#" -ge 2 ] || { usage >&2; exit 1; }
+      [ "$#" -ge 2 ] || {
+        usage >&2
+        exit 1
+      }
       repo_arg="$2"
       shift 2
       ;;
     --workdir)
-      [ "$#" -ge 2 ] || { usage >&2; exit 1; }
+      [ "$#" -ge 2 ] || {
+        usage >&2
+        exit 1
+      }
       workdir="$2"
       shift 2
       ;;
-    -h|--help)
+    -h | --help)
       usage
       exit 0
       ;;
@@ -55,7 +64,7 @@ while [ "$#" -gt 0 ]; do
       ;;
   esac
 done
-case "$mode" in execute|dry-run) ;; *) pr_die "Mode must be execute or dry-run" ;; esac
+case "$mode" in execute | dry-run) ;; *) pr_die "Mode must be execute or dry-run" ;; esac
 pr_require_commands git gh jq mktemp
 pr_require_repo
 pr_require_gh_auth
@@ -117,18 +126,19 @@ viewer=$(gh api user --jq '.login')
 workdir=$(pr_create_workdir "$workdir" pr-feedback)
 raw_dir="$workdir/raw"
 mkdir -p "$raw_dir"
-printf '%s\n' "$pr_json" > "$raw_dir/pr.json"
+printf '%s\n' "$pr_json" >"$raw_dir/pr.json"
 
 fetch_rest_array() {
   local endpoint="$1"
   local output="$2"
-  gh api --paginate "$endpoint?per_page=100" | jq -s 'add // []' > "$output"
+  gh api --paginate "$endpoint?per_page=100" | jq -s 'add // []' >"$output"
 }
 fetch_rest_array "repos/$repo/issues/$pr_number/comments" "$raw_dir/issue-comments.json"
 fetch_rest_array "repos/$repo/pulls/$pr_number/reviews" "$raw_dir/reviews.json"
 fetch_rest_array "repos/$repo/pulls/$pr_number/comments" "$raw_dir/review-comments.json"
 
-graphql_query=$(cat <<'EOF'
+graphql_query=$(
+  cat <<'EOF'
 query($owner: String!, $repo: String!, $number: Int!, $endCursor: String) {
   repository(owner: $owner, name: $repo) {
     pullRequest(number: $number) {
@@ -157,7 +167,7 @@ if gh api graphql --paginate \
   -F owner="$owner" \
   -F repo="$repo_name" \
   -F number="$pr_number" \
-  > "$raw_dir/thread-pages.jsonl" 2> "$raw_dir/thread-error.txt"; then
+  >"$raw_dir/thread-pages.jsonl" 2>"$raw_dir/thread-error.txt"; then
   jq -s '[.[].data.repository.pullRequest.reviewThreads.nodes[]? | {
     thread_id:.id,
     root_comment_id:(.comments.nodes[0].databaseId // null),
@@ -167,10 +177,10 @@ if gh api graphql --paginate \
     path:.path,
     line:.line,
     original_line:.originalLine
-  }]' "$raw_dir/thread-pages.jsonl" > "$raw_dir/thread-metadata.json"
+  }]' "$raw_dir/thread-pages.jsonl" >"$raw_dir/thread-metadata.json"
 else
-  graphql_error=$(tr '\n' ' ' < "$raw_dir/thread-error.txt" | sed 's/[[:space:]]\+/ /g; s/^ //; s/ $//')
-  printf '[]\n' > "$raw_dir/thread-metadata.json"
+  graphql_error=$(tr '\n' ' ' <"$raw_dir/thread-error.txt" | sed 's/[[:space:]]\+/ /g; s/^ //; s/ $//')
+  printf '[]\n' >"$raw_dir/thread-metadata.json"
 fi
 
 normalized="$workdir/normalized-feedback.json"
@@ -256,7 +266,7 @@ jq -n \
         outdated:($threads | map(select(.status == "outdated")) | length)
       }
     }
-' > "$normalized"
+' >"$normalized"
 
 worklist_json="$workdir/feedback-worklist.json"
 jq '
@@ -295,7 +305,7 @@ jq '
       ]
     }
   | .all_actionable = [.actionable_threads[],.actionable_reviews[],.actionable_comments[]]
-' "$normalized" > "$worklist_json"
+' "$normalized" >"$worklist_json"
 
 worklist_md="$workdir/feedback-worklist.md"
 {
@@ -332,7 +342,7 @@ EOF
       (if .summary == "" then "_No body_" else .summary end) +
       (if .url != null then " — " + .url else "" end)' "$worklist_json"
   fi
-} > "$worklist_md"
+} >"$worklist_md"
 
 state="$workdir/state.json"
 jq -n \
@@ -356,7 +366,7 @@ jq -n \
     branch:$branch,local_head:$local_head,remote_head_sha:$remote_head_sha,
     base_branch:$base_branch,base_sha:$base_sha,pr:($pr + {head_sha:$remote_head_sha}),
     workdir:$workdir,artifacts:{normalized:$normalized,worklist_json:$worklist_json,worklist_markdown:$worklist_md,raw:($workdir + "/raw")},
-    validation_required:false}' > "$state"
+    validation_required:false}' >"$state"
 
 printf 'WORKDIR=%s\n' "$workdir"
 printf 'STATE=%s\n' "$state"

@@ -31,7 +31,10 @@ references=()
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --mode)
-      [ "$#" -ge 2 ] || { usage >&2; exit 1; }
+      [ "$#" -ge 2 ] || {
+        usage >&2
+        exit 1
+      }
       mode="$2"
       shift 2
       ;;
@@ -40,31 +43,46 @@ while [ "$#" -gt 0 ]; do
       shift
       ;;
     --base)
-      [ "$#" -ge 2 ] || { usage >&2; exit 1; }
+      [ "$#" -ge 2 ] || {
+        usage >&2
+        exit 1
+      }
       base_arg="$2"
       shift 2
       ;;
     --pr-number)
-      [ "$#" -ge 2 ] || { usage >&2; exit 1; }
+      [ "$#" -ge 2 ] || {
+        usage >&2
+        exit 1
+      }
       pr_number="$2"
       shift 2
       ;;
     --reference)
-      [ "$#" -ge 2 ] || { usage >&2; exit 1; }
+      [ "$#" -ge 2 ] || {
+        usage >&2
+        exit 1
+      }
       references+=("$2")
       shift 2
       ;;
     --template)
-      [ "$#" -ge 2 ] || { usage >&2; exit 1; }
+      [ "$#" -ge 2 ] || {
+        usage >&2
+        exit 1
+      }
       template_selector="$2"
       shift 2
       ;;
     --workdir)
-      [ "$#" -ge 2 ] || { usage >&2; exit 1; }
+      [ "$#" -ge 2 ] || {
+        usage >&2
+        exit 1
+      }
       workdir="$2"
       shift 2
       ;;
-    -h|--help)
+    -h | --help)
       usage
       exit 0
       ;;
@@ -75,7 +93,7 @@ while [ "$#" -gt 0 ]; do
 done
 
 case "$mode" in
-  draft|publish|push|edit) ;;
+  draft | publish | push | edit) ;;
   *) pr_die "Mode must be draft, publish, push, or edit" ;;
 esac
 [ "${#references[@]}" -le 20 ] || pr_die "At most 20 GitHub references are supported"
@@ -174,7 +192,7 @@ if [ "$mode" != "edit" ]; then
 fi
 
 status_file="$workdir/status.txt"
-git status --short > "$status_file"
+git status --short >"$status_file"
 dirty=false
 if [ -s "$status_file" ]; then dirty=true; fi
 
@@ -184,31 +202,31 @@ diff_stat="$workdir/diff-stat.txt"
 diff_file="$workdir/diff.patch"
 if [ "$mode" != "edit" ]; then
   pr_write_commit_json "$merge_base..$head" "$repo_url" "$commits_file"
-  git diff --name-only "$merge_base...$head" > "$changed_files"
-  git diff --stat "$merge_base...$head" > "$diff_stat"
-  git diff "$merge_base...$head" > "$diff_file"
+  git diff --name-only "$merge_base...$head" >"$changed_files"
+  git diff --stat "$merge_base...$head" >"$diff_stat"
+  git diff "$merge_base...$head" >"$diff_file"
 fi
 existing_pr_file=""
 if [ "$existing_pr" != "null" ] && { [ "$mode" = "edit" ] || [ "$mode" = "publish" ]; }; then
   existing_pr_file="$workdir/existing-pr.json"
-  printf '%s\n' "$existing_pr" > "$existing_pr_file"
+  printf '%s\n' "$existing_pr" >"$existing_pr_file"
 fi
 
 recent_file="$workdir/recent-prs.json"
-printf '[]\n' > "$recent_file"
+printf '[]\n' >"$recent_file"
 if [ "$mode" = "draft" ] || [ "$mode" = "publish" ]; then
-  if ! gh pr list --repo "$repo" --state merged --limit 5 --json number,title,url > "$recent_file"; then
-    printf '[]\n' > "$recent_file"
+  if ! gh pr list --repo "$repo" --state merged --limit 5 --json number,title,url >"$recent_file"; then
+    printf '[]\n' >"$recent_file"
   fi
 fi
 
 is_template_path() {
   local candidate=${1,,}
   case "$candidate" in
-    pull_request_template.md|pull_request_template|.github/pull_request_template.md|.github/pull_request_template|docs/pull_request_template.md|docs/pull_request_template)
+    pull_request_template.md | pull_request_template | .github/pull_request_template.md | .github/pull_request_template | docs/pull_request_template.md | docs/pull_request_template)
       return 0
       ;;
-    pull_request_template/*.md|pull_request_template/*.markdown|.github/pull_request_template/*.md|.github/pull_request_template/*.markdown|docs/pull_request_template/*.md|docs/pull_request_template/*.markdown)
+    pull_request_template/*.md | pull_request_template/*.markdown | .github/pull_request_template/*.md | .github/pull_request_template/*.markdown | docs/pull_request_template/*.md | docs/pull_request_template/*.markdown)
       return 0
       ;;
   esac
@@ -216,19 +234,19 @@ is_template_path() {
 }
 
 template_records=$(mktemp)
-: > "$template_records"
+: >"$template_records"
 template_index=0
 while IFS= read -r template_path; do
   is_template_path "$template_path" || continue
   template_index=$((template_index + 1))
   artifact="$workdir/templates/$template_index-$(basename "$template_path")"
-  git show "$base_sha:$template_path" > "$artifact"
-  jq -cn --arg path "$template_path" --arg artifact "$artifact" '{path:$path,artifact:$artifact}' >> "$template_records"
+  git show "$base_sha:$template_path" >"$artifact"
+  jq -cn --arg path "$template_path" --arg artifact "$artifact" '{path:$path,artifact:$artifact}' >>"$template_records"
 done < <(if [ "$mode" = "draft" ] || [ "$mode" = "publish" ]; then
   git ls-tree -r --name-only "$base_sha" | grep -i 'pull_request_template'
 fi)
 templates_file="$workdir/templates.json"
-jq -s '.' "$template_records" > "$templates_file"
+jq -s '.' "$template_records" >"$templates_file"
 rm -f "$template_records"
 
 template_count=$(jq 'length' "$templates_file")
@@ -244,7 +262,7 @@ elif [ "$template_count" -eq 1 ]; then
 fi
 
 reference_records=$(mktemp)
-: > "$reference_records"
+: >"$reference_records"
 reference_index=0
 for reference in "${references[@]}"; do
   reference_index=$((reference_index + 1))
@@ -266,14 +284,14 @@ for reference in "${references[@]}"; do
 
   artifact="$workdir/references/$reference_index.json"
   if [ "$target_kind" = "pr" ]; then
-    gh pr view "$target_number" --repo "$target_repo" --json number,title,url,state,body,comments > "$artifact"
+    gh pr view "$target_number" --repo "$target_repo" --json number,title,url,state,body,comments >"$artifact"
   elif [ "$target_kind" = "issue" ]; then
-    gh issue view "$target_number" --repo "$target_repo" --json number,title,url,state,body,comments > "$artifact"
-  elif gh pr view "$target_number" --repo "$target_repo" --json number,title,url,state,body,comments > "$artifact" 2>/dev/null; then
+    gh issue view "$target_number" --repo "$target_repo" --json number,title,url,state,body,comments >"$artifact"
+  elif gh pr view "$target_number" --repo "$target_repo" --json number,title,url,state,body,comments >"$artifact" 2>/dev/null; then
     target_kind="pr"
   else
     target_kind="issue"
-    gh issue view "$target_number" --repo "$target_repo" --json number,title,url,state,body,comments > "$artifact"
+    gh issue view "$target_number" --repo "$target_repo" --json number,title,url,state,body,comments >"$artifact"
   fi
   canonical_number=$(jq -er '.number' "$artifact")
   title=$(jq -er '.title' "$artifact")
@@ -293,10 +311,10 @@ for reference in "${references[@]}"; do
     --arg url "$url" \
     --arg markdown "$markdown" \
     --arg artifact "$artifact" \
-    '{input:$input,kind:$kind,repo:$repo,number:$number,title:$title,url:$url,markdown:$markdown,artifact:$artifact}' >> "$reference_records"
+    '{input:$input,kind:$kind,repo:$repo,number:$number,title:$title,url:$url,markdown:$markdown,artifact:$artifact}' >>"$reference_records"
 done
 references_file="$workdir/references.json"
-jq -s '.' "$reference_records" > "$references_file"
+jq -s '.' "$reference_records" >"$references_file"
 rm -f "$reference_records"
 
 state_file="$workdir/state.json"
@@ -340,21 +358,21 @@ jq \
       else {commits:$commits_file,changed_files:$changed_files,diff_stat:$diff_stat,diff:$diff_file} +
         if $mode == "push" then {} else {recent_prs:$recent_file,templates:$templates_file} end
       end)
-  }' <<< "$existing_pr" > "$state_file"
+  }' <<<"$existing_pr" >"$state_file"
 
 context_file="$workdir/context.md"
 {
   printf '# %s: %s (%s) -> %s [%s]\n' "$repo" "$branch" "${head:0:12}" "$base" "$mode"
   if [ "$existing_pr" != "null" ]; then
-    jq -r '"- Existing PR: [#\(.number)](\(.url)) \(.title)"' <<< "$existing_pr"
+    jq -r '"- Existing PR: [#\(.number)](\(.url)) \(.title)"' <<<"$existing_pr"
   else
     echo '- Existing PR: none'
   fi
   if [ "$dirty" = true ]; then echo '- Working tree: dirty (see status artifact)'; else echo '- Working tree: clean'; fi
-  if [ -n "$existing_pr_file" ]; then printf -- '- Current text: `%s`\n' "$existing_pr_file"; fi
+  if [ -n "$existing_pr_file" ]; then printf -- "- Current text: \`%s\`\n" "$existing_pr_file"; fi
   if [ "$mode" != "edit" ]; then
     if [ -n "$remote_branch_sha" ]; then
-      printf -- '- Remote branch: `%s` (ancestor: %s)\n' "${remote_branch_sha:0:12}" "$remote_was_ancestor"
+      printf -- "- Remote branch: \`%s\` (ancestor: %s)\n" "${remote_branch_sha:0:12}" "$remote_was_ancestor"
     else
       echo '- Remote branch: not found'
     fi
@@ -380,8 +398,8 @@ context_file="$workdir/context.md"
       echo '- None'
     else
       jq -r '.[0:20][] | "- `" + .path + "` -> `" + .artifact + "`"' "$templates_file"
-      if [ "$template_count" -gt 20 ]; then printf -- '- ... %s more template(s); read `%s`\n' "$((template_count - 20))" "$templates_file"; fi
-      if [ "$selected_template" = "null" ] && [ "$template_count" -gt 1 ]; then echo '- Select one template if needed for the body; rerun with `--template`.'; fi
+      if [ "$template_count" -gt 20 ]; then printf -- "- ... %s more template(s); read \`%s\`\n" "$((template_count - 20))" "$templates_file"; fi
+      if [ "$selected_template" = "null" ] && [ "$template_count" -gt 1 ]; then echo "- Select one template if needed for the body; rerun with \`--template\`."; fi
     fi
   fi
   if [ "$(jq 'length' "$references_file")" -gt 0 ]; then
@@ -394,7 +412,7 @@ context_file="$workdir/context.md"
     echo 'Files beside STATE: commits.json, diff-stat.txt, changed-files.txt, diff.patch'
   fi
   printf 'STATE=%s\n' "$state_file"
-} > "$context_file"
+} >"$context_file"
 
 if [ "$summary" = true ]; then
   cat "$context_file"

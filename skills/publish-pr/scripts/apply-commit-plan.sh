@@ -9,7 +9,10 @@ usage() {
   echo "Usage: apply-commit-plan.sh <state.json> <plan.json> [output-state.json]" >&2
 }
 
-[ "$#" -ge 2 ] && [ "$#" -le 3 ] || { usage; exit 1; }
+[ "$#" -ge 2 ] && [ "$#" -le 3 ] || {
+  usage
+  exit 1
+}
 pr_require_commands git jq mktemp
 pr_require_repo
 pr_require_clean_tree
@@ -48,7 +51,7 @@ while IFS='|' read -r hash parents title; do
   commits+=("$hash")
   subject["$hash"]="$title"
   if [[ "$title" == pi:* ]]; then pi_commits+=("$hash"); fi
-done <<< "$history"
+done <<<"$history"
 
 group_count=$(jq '.groups | length' "$plan_file")
 if [ "${#pi_commits[@]}" -eq 0 ]; then
@@ -66,7 +69,7 @@ for ((group_index = 0; group_index < group_count; group_index++)); do
   if [[ "$message_file" != /* ]]; then message_file="$plan_dir/$message_file"; fi
   message_file=$(pr_existing_path "$message_file")
   first_line=""
-  IFS= read -r first_line < "$message_file" || true
+  IFS= read -r first_line <"$message_file" || true
   first_line=${first_line%$'\r'}
   [ -n "$first_line" ] || pr_die "Commit message for group $group_index is empty"
   [[ "$first_line" != pi:* ]] || pr_die "Commit message for group $group_index still starts with pi:"
@@ -105,7 +108,7 @@ mkdir -p "$output_directory"
 output_state=$(pr_absolute_path "$output_state")
 
 if [ "${#pi_commits[@]}" -eq 0 ]; then
-  jq '. + {prepared_head:.head,history_rewritten:false,requires_force:false,backup_ref:null}' "$state_file" > "$output_state"
+  jq '. + {prepared_head:.head,history_rewritten:false,requires_force:false,backup_ref:null}' "$state_file" >"$output_state"
   printf 'NO_REWRITE_NEEDED\n'
   printf 'STATE=%s\n' "$output_state"
   exit 0
@@ -127,13 +130,13 @@ else
   trap cleanup EXIT
 
   for hash in "${commits[@]}"; do
-    printf '%s %s\n' "${action[$hash]:-pick}" "$hash" >> "$todo_file"
+    printf '%s %s\n' "${action[$hash]:-pick}" "$hash" >>"$todo_file"
     if [ -n "${message_at_end[$hash]+set}" ]; then
-      printf 'exec git commit --amend --file %q\n' "${message_at_end[$hash]}" >> "$todo_file"
+      printf 'exec git commit --amend --file %q\n' "${message_at_end[$hash]}" >>"$todo_file"
     fi
   done
 
-  cat > "$editor_script" <<EOF
+  cat >"$editor_script" <<EOF
 #!/usr/bin/env bash
 cat $(printf '%q' "$todo_file") > "\$1"
 EOF
@@ -147,7 +150,7 @@ fi
 new_head=$(git rev-parse HEAD)
 [ "$(git rev-parse "$prepared_head^{tree}")" = "$(git rev-parse "$new_head^{tree}")" ] || pr_die "Commit cleanup changed the tree. Backup: $backup_ref"
 subjects=$(git log --no-show-signature --format='%s' "$merge_base..$new_head" --)
-if grep -q '^pi:' <<< "$subjects"; then pr_die "pi: commits remain after applying the plan. Backup: $backup_ref"; fi
+if grep -q '^pi:' <<<"$subjects"; then pr_die "pi: commits remain after applying the plan. Backup: $backup_ref"; fi
 
 remote_branch_sha=$(jq -r '.remote_branch_sha // empty' "$state_file")
 requires_force=false
@@ -161,7 +164,7 @@ jq \
   --arg plan "$plan_file" \
   --argjson requires_force "$requires_force" \
   '. + {prepared_head:$prepared_head,head:$head,history_rewritten:true,requires_force:$requires_force,backup_ref:$backup_ref,commit_plan:$plan}' \
-  "$state_file" > "$output_state"
+  "$state_file" >"$output_state"
 
 printf 'REWROTE_COMMITS\n'
 printf 'HEAD=%s\n' "$new_head"

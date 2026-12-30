@@ -8,7 +8,7 @@ pr_validate_title_file() {
   local file="$1"
   [ -r "$file" ] || pr_die "Title file is not readable: $file"
   local title extra
-  IFS= read -r title < "$file" || true
+  IFS= read -r title <"$file" || true
   title=${title%$'\r'}
   [ -n "$title" ] || pr_die "Title file is empty"
   extra=$(tail -n +2 "$file" | tr -d '\r\n')
