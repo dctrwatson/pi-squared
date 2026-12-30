@@ -142,7 +142,7 @@ async function shortLocalScript(t, cwd) {
 
 function createInput() {
   return { action: "create", persona: "rpc-worker", lifetime: "task", name: "rpc-child", purpose: "Test child RPC lifecycle",
-    prompt: "Complete the task through the child RPC process.", wait_for_result: false };
+    prompt: "Complete the task through the child RPC process.", delivery: "automatic" };
 }
 
 function waitInput(runId) {
@@ -283,7 +283,7 @@ test("explicit startup cancellation fences old dispatch and permits a new run", 
   assert.equal(cancelled.details.run.state, "cancelled");
   assert.equal(existsSync(join(harness.directory, "prompt-received.marker")), false);
   await rm(join(harness.directory, "startup-waiting.marker"));
-  const retry = await harness.call({ action: "prompt", id, prompt: "Retry after cancellation" });
+  const retry = await harness.call({ action: "prompt", id, prompt: "Retry after cancellation", delivery: "automatic" });
   assert.equal(retry.details.ok, true, retry.content[0]?.text);
   assert.notEqual(retry.details.run_id, cancelledRunId);
   await waitForMarker(harness.directory, "startup-waiting");

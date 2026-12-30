@@ -17,8 +17,10 @@ provider request or proves model behavior.
 | `skills`, `manual-skills`, workspace PM skill | Metadata at native discovery; full text on request or explicit selection | Task-specific procedures within existing authority |
 | `extensions/agent-tools/web-search.ts` | A web search request | Search without the parent conversation |
 
-Persona bodies load only for the selected child. Native skill discovery adds metadata,
-not skill bodies; Pi loads bodies on demand.
+Persona bodies load only for the selected child. The `subagent` tool lists required
+context for the first request. Its `help` action returns control and recovery
+instructions on demand. Native skill discovery adds metadata, not skill bodies;
+Pi loads bodies on demand.
 
 Pi helpers share the local checkout and use their own resource profile. A fork treats
 inherited history as background for the current delegated request.

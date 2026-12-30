@@ -38,7 +38,8 @@ These skills are not in the package skill list. Load them explicitly or attach t
 
 - [**worker**](extensions/subagents/personas/worker.md) — Executes bounded implementation and production tasks with explicit ownership.
 - [**reviewer**](extensions/subagents/personas/reviewer.md) — Reviews implementation changes for correctness and regressions.
-- [**explorer**](extensions/subagents/personas/explorer.md) — Finds and organizes relevant evidence with citations; leaves interpretation to the primary agent.
+- [**explorer**](extensions/subagents/personas/explorer.md) — Finds and organizes relevant evidence with citations.
+- [**analyst**](extensions/subagents/personas/analyst.md) — Gives independent diagnoses, compares options, and recommends actions with supporting evidence.
 - [**test-analyst**](extensions/subagents/personas/test-analyst.md) — Analyzes behavior and test coverage, running focused tests when useful.
 - [**doc-auditor**](extensions/subagents/personas/doc-auditor.md) — Audits repository and code documentation against the implementation.
 

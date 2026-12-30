@@ -65,17 +65,30 @@ Inspect only the assigned scope.
 test("one Pi lifecycle tool exposes ordered actions without runtime or result alias", async (t) => {
   const h = await harness(t);
   assert.deepEqual([...h.tools.keys()], ["subagent"]);
-  assert.deepEqual(h.tool.parameters.properties.action.enum, ["create", "list", "prompt", "wait", "send", "cancel", "status", "inspect", "stop", "report"]);
-  for (const field of ["runtime", "model", "thinking", "profile"]) assert.equal(Object.hasOwn(h.tool.parameters.properties, field), false);
+  assert.deepEqual(h.tool.parameters.properties.action.enum, ["create", "list", "prompt", "wait", "send", "cancel", "status", "inspect", "stop", "report", "help"]);
+  for (const field of ["runtime", "model", "thinking", "profile", "background", "wait_for_result"]) {
+    assert.equal(Object.hasOwn(h.tool.parameters.properties, field), false);
+  }
   assert.equal(h.tool.parameters.properties.target_contract.additionalProperties, false);
   assert.equal(h.tool.parameters.properties.context.maxLength, 8_000);
   assert.deepEqual(h.tool.parameters.properties.wait_for.enum, ["any", "all"]);
-  assert.equal(h.tool.parameters.properties.background.type, "boolean");
-  const definition = JSON.stringify({ parameters: h.tool.parameters, description: h.tool.description, promptGuidelines: h.tool.promptGuidelines });
+  assert.deepEqual(h.tool.parameters.properties.delivery.enum, ["automatic", "wait", "detached"]);
   assert.equal(h.tool.parameters.properties.after.maxLength, 256);
   assert.equal(h.tool.parameters.properties.tool_call_id.maxLength, 256);
-  assert.ok(Buffer.byteLength(definition) <= 4_500);
   for (const name of Object.keys(await import("../../extensions/subagents/index.ts"))) assert.doesNotMatch(name, /Cursor|CURSOR|SubagentRuntime/);
+});
+
+test("control and recovery help is available on demand outside the bundled tool definition", async (t) => {
+  const h = await harness(t, { personaDirectory: BUNDLED_PERSONA_DIRECTORY });
+  const { parameters, description, promptGuidelines } = h.tool;
+  const definition = JSON.stringify({ parameters, description, promptGuidelines });
+  assert.ok(Buffer.byteLength(definition) <= 4_000);
+  const help = await h.call({ action: "help" });
+  assert.equal(help.details.ok, true);
+  const text = help.content[0].text;
+  assert.ok(text.trim().length > 0 && Buffer.byteLength(text) <= 2_000);
+  assert.equal(definition.includes(JSON.stringify(text).slice(1, -1)), false);
+  assert.equal(h.entries.length, 0);
 });
 
 test("opt-in live-call allocation reaches the host for initial and retained prompts only", async (t) => {
@@ -176,15 +189,31 @@ test("validation is action-specific and rejects removed or misplaced fields", as
     [{ action: "create", persona: "scout", context: "only context" }, /context requires an accompanying prompt/],
     [{ action: "create", persona: "scout", lifetime: "one-shot" }, /one-shot.*initial prompt/],
     [{ action: "create", persona: "scout", prompt: "start" }, /requires context.*objective and scope/],
-    [{ action: "create", persona: "scout", wait_for_result: true }, /wait_for_result requires/],
-    [{ action: "create", persona: "scout", background: true }, /background requires a prompt/],
-    [{ action: "create", persona: "scout", background: "yes" }, /background must be boolean/],
-    [{ action: "wait", background: true }, /background is not valid for wait/],
   ]) {
     const result = await h.call(input);
     assert.equal(result.details.ok, false, JSON.stringify(input));
     assert.equal(result.details.error.code, "INVALID_INPUT", result.content[0].text);
     assert.match(result.content[0].text, expected);
+  }
+  assert.equal(h.entries.length, 0);
+});
+
+test("delivery is exclusive to new runs and rejects the former flags before creation", async (t) => {
+  const h = await harness(t);
+  const request = { action: "create", persona: "scout", prompt: "Inspect", context: "Local files" };
+  for (const input of [
+    { ...request, background: true },
+    { ...request, wait_for_result: false },
+    { ...request, delivery: "wait", background: false },
+    { ...request, delivery: true },
+    { ...request, delivery: "background" },
+    { action: "prompt", id: "child", prompt: "Continue", delivery: "unknown" },
+    { action: "wait", run_ids: ["run"], delivery: "wait" },
+    { action: "help", id: "child" },
+    ...["automatic", "wait", "detached"].map((delivery) => ({ action: "create", persona: "scout", delivery })),
+  ]) {
+    const result = await h.call(input);
+    assert.equal(result.details.error?.code, "INVALID_INPUT", JSON.stringify(input));
   }
   assert.equal(h.entries.length, 0);
 });
@@ -204,6 +233,9 @@ test("dormant create needs no context and returns visible child identity", async
   const listed = await h.call({ action: "list", limit: 1 });
   assert.equal(listed.details.subagents.length, 1);
   assert.ok(listed.content[0].text.includes(created.details.subagent.id));
+  // The list exposes the stored persona, but no run ID until dispatch.
+  assert.ok(listed.content[0].text.includes("persona=scout"));
+  assert.equal(listed.content[0].text.includes("run_id="), false);
   const status = await h.call({ action: "status", id: "evidence" });
   assert.equal(status.details.subagent.status, "dormant");
   const inspection = await h.call({ action: "inspect", id: "evidence" });
@@ -349,6 +381,7 @@ test("persona discovery rejects runtime fields and keeps model defaults and role
   const bundled = loadSubagentPersonas(BUNDLED_PERSONA_DIRECTORY);
   assert.deepEqual(bundled.diagnostics, []);
   assert.deepEqual(bundled.personas.map(({ name, model, thinking }) => ({ name, model, thinking })), [
+    { name: "analyst", model: "anthropic/claude-opus-5-6", thinking: "high" },
     { name: "doc-auditor", model: "anthropic/claude-sonnet-5-6", thinking: "medium" },
     { name: "explorer", model: "openai-codex/gpt-6.2-sol", thinking: "medium" },
     { name: "reviewer", model: "anthropic/claude-opus-5-6", thinking: "high" },
@@ -372,6 +405,18 @@ test("persona discovery rejects runtime fields and keeps model defaults and role
   await writeFile(join(directory, "explorer.md"), "---\nname: explorer\ndescription: Local explorer\n---\nInspect only.\n");
   const merged = loadSubagentPersonasFromDirectories([BUNDLED_PERSONA_DIRECTORY, directory]);
   assert.equal(merged.personas.find((persona) => persona.name === "explorer").description, "Local explorer");
+});
+
+test("the bundled analyst is available to humans and requires context for fresh model work", async (t) => {
+  const h = await harness(t, { personaDirectory: BUNDLED_PERSONA_DIRECTORY });
+  assert.ok(h.commands.has("subagent:analyst"));
+  const missing = await h.call({ action: "create", persona: "analyst", prompt: "Compare delivery modes" });
+  assert.equal(missing.details.error?.code, "INVALID_INPUT");
+  const created = await h.call({ action: "create", persona: "analyst" });
+  const child = created.details.subagent;
+  assert.equal(child.persona, "analyst");
+  assert.equal(child.model, "anthropic/claude-opus-5-6");
+  assert.equal(child.thinking, "high");
 });
 
 test("skills use exact discovered names and reject same-name persona conflicts", async (t) => {

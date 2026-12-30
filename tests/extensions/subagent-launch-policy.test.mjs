@@ -147,7 +147,7 @@ test("Pi launch policy is wired through the extension and runs for fresh and res
     lifetime: "task",
     prompt: "Start with the launch policy",
     context: " \r\n{\"launchToken\":\"synthetic-exact-context\"}\t ",
-    wait_for_result: true,
+    delivery: "wait",
     target_contract: { targets: ["src/change.ts"] },
   }, undefined, undefined, context);
 
@@ -381,7 +381,7 @@ test("tool request metadata is captured before create yields and also accompanie
     return { ...input };
   });
   const raw = " \r\n{\"hostToken\":\"exact-untrimmed\"} \t";
-  const params = { action: "create", persona: "probe", prompt: "Original task", context: raw };
+  const params = { action: "create", persona: "probe", prompt: "Original task", context: raw, delivery: "automatic" };
   const pending = h.tool.execute("create-native-call", params, undefined, undefined, h.context);
   params.context = "Caller changed the input after dispatch";
   const created = await pending;
@@ -397,7 +397,7 @@ test("tool request metadata is captured before create yields and also accompanie
   const dormant = await h.tool.execute("dormant-create", { action: "create", persona: "probe", purpose: "Dormant request" },
     undefined, undefined, h.context);
   const prompted = await h.tool.execute("prompt-native-call", { action: "prompt", id: dormant.details.subagent.id,
-    prompt: "First retained prompt", context: "\t exact follow-up context \r\n" }, undefined, undefined, h.context);
+    prompt: "First retained prompt", context: "\t exact follow-up context \r\n", delivery: "automatic" }, undefined, undefined, h.context);
   await h.tool.execute("wait-prompt", { action: "wait", run_ids: [prompted.details.run_id] }, undefined, undefined, h.context);
   assert.deepEqual(policies[1].input.requestContext, { action: "prompt", context: "\t exact follow-up context \r\n", toolCallId: "prompt-native-call" });
   assert.equal(policies[1].stored.lastRunId, prompted.details.run_id);

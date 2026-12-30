@@ -30,7 +30,11 @@ async function harness(t, responseFor = (text) => report(`Complete ${text}`), op
     return {
       runtime: "pi", displayName: "Fake Pi", capabilities,
       async start() { if (options.start) await options.start(); },
-      async stop() { log.stops++; busy = false; },
+      async stop() {
+        log.stops++;
+        busy = false;
+        await options.stop?.(log.stops);
+      },
       getDiagnostics() { return ""; },
       async getState() { return { connection: { runtime: "pi", id: "fake" }, thinkingLevel: "off", isStreaming: busy, isCompacting: false }; },
       async prompt(text) {
@@ -187,14 +191,63 @@ test("cancel stops a run but keeps the task available for a later prompt", async
   assert.notEqual(status.details.subagent.status, "stopped");
 });
 
-test("wait_for_result convenience sends visible IDs before startup", async (t) => {
+test("wait delivery exposes IDs before startup and list selects only the latest run", async (t) => {
   const h = await harness(t);
   const updates = [];
-  const complete = await h.start("convenience", { wait_for_result: true, lifetime: "task" }, undefined);
+  const complete = await h.start("convenience", { delivery: "wait" });
   assert.equal(complete.details.ok, true, complete.content[0].text);
-  const followup = await h.call({ action: "prompt", id: complete.details.subagent.id, prompt: "Follow up", wait_for_result: true }, undefined, (update) => updates.push(update));
-  assert.equal(followup.details.ok, true);
+  const id = complete.details.subagent.id;
+  const first = complete.details.runs[0];
+  assert.equal(first.state, "completed");
+  const followup = await h.call({ action: "prompt", id, prompt: "Follow up", delivery: "wait" },
+    undefined, (update) => updates.push(update));
+  const latest = followup.details.runs[0];
+  assert.equal(latest.state, "completed");
+  assert.ok(updates[0].content[0].text.includes(`run_id=${latest.id}`));
   assert.match(updates[0].content[0].text, /child_id=.*run_id=.*state=starting/);
+  const listed = await h.call({ action: "list" });
+  assert.equal(listed.details.subagents[0].runId, latest.id);
+  assert.ok(listed.content[0].text.includes(`child_id=${id}`));
+  assert.ok(listed.content[0].text.includes("persona=worker"));
+  assert.ok(listed.content[0].text.includes(`run_id=${latest.id}`));
+  assert.equal(listed.content[0].text.includes(first.id), false);
+});
+
+test("detached delivery applies to one follow-up, not the retained child", async (t) => {
+  const h = await harness(t);
+  const initial = await h.start("retained", { delivery: "wait" });
+  const id = initial.details.subagent.id;
+  h.events.get("before_agent_start")({ systemPromptOptions: {} });
+  const detached = await h.call({ action: "prompt", id, prompt: "Optional check", delivery: "detached" });
+  const notices = () => h.ctx.sessionManager.getBranch().filter((entry) => entry.customType === "subagent-background-completion");
+  await eventually(() => notices().length === 1);
+  assert.ok(notices()[0].data.includes(detached.details.run_id));
+  const boundary = { outcome: "completed", entries: [], message: { role: "assistant", content: [] } };
+  assert.equal(await h.events.get("turn_end")(boundary, h.ctx), undefined);
+  await h.wait(detached);
+  const next = await h.call({ action: "prompt", id, prompt: "Required check" });
+  await eventually(() => h.log.prompts.length === 3);
+  await new Promise(setImmediate);
+  const delivery = await h.events.get("turn_end")(boundary, h.ctx);
+  assert.deepEqual(delivery.entries[0].details.runIds, [next.details.run_id]);
+  assert.equal(notices().length, 1);
+});
+
+test("interrupted wait delivery leaves the original run available by ID", async (t) => {
+  const { promise, resolve } = Promise.withResolvers();
+  const h = await harness(t, () => promise);
+  const abort = new AbortController();
+  const started = h.call({ action: "create", persona: "worker", prompt: "Inspect", delivery: "wait" }, abort.signal);
+  await eventually(() => h.log.prompts.length === 1);
+  abort.abort();
+  const interrupted = await started;
+  assert.equal(interrupted.details.error.code, "CANCELLED");
+  assert.ok(interrupted.details.run_id);
+  resolve(report("Recovered result"));
+  const waited = await h.wait(interrupted);
+  assert.ok(waited.content[0].text.includes("Recovered result"));
+  assert.equal(h.log.aborts, 0);
+  assert.equal(h.log.prompts.length, 1);
 });
 
 test("one-shot complete reports stop only after delivery; all unsafe outcomes retain task context", async (t) => {
@@ -221,23 +274,69 @@ test("one-shot complete reports stop only after delivery; all unsafe outcomes re
   }
 });
 
-test("wait report aggregation has one global byte and line cap without partial reports", async (t) => {
+test("one-shot delivery includes a report that fits exactly with its cleanup notice", async (t) => {
+  let body = "sample";
+  const h = await harness(t, () => report(body));
+  const options = { lifetime: "one-shot", delivery: "wait" };
+  // Equal-length names and fixed-width IDs give the two responses the same overhead.
+  const sample = await h.start("sample-a", options);
+  const overhead = Buffer.byteLength(sample.content[0].text) - Buffer.byteLength(body);
+  body = "x".repeat(MAX_SUBAGENT_RESPONSE_BYTES - overhead);
+  const exact = await h.start("sample-b", options);
+  assert.equal(Buffer.byteLength(exact.content[0].text), MAX_SUBAGENT_RESPONSE_BYTES);
+  assert.ok(exact.content[0].text.includes(body));
+  assert.equal(exact.details.subagent.status, "stopped");
+});
+
+test("a repeated wait retries a failed one-shot stop without repeating the work", async (t) => {
+  const h = await harness(t, () => report("Saved findings"), {
+    stop(attempt) {
+      if (attempt === 1) throw new Error("stop failed\n".repeat(1_000));
+    },
+  });
+  const launch = await h.start("retry-cleanup", { lifetime: "one-shot" });
+  const status = { action: "status", id: launch.details.child_id };
+  const first = await h.wait(launch);
+  assert.ok(first.content[0].text.includes("Saved findings"));
+  assert.ok(first.content[0].text.includes("stop failed"));
+  assert.ok(first.content[0].text.split("\n").length <= MAX_SUBAGENT_RESPONSE_LINES);
+  assert.equal((await h.call(status)).details.subagent.status, "stopping");
+  const retry = await h.wait(launch);
+  assert.ok(retry.content[0].text.includes("Saved findings"));
+  assert.equal((await h.call(status)).details.subagent.status, "stopped");
+  assert.equal(h.log.stops, 2);
+  assert.equal(h.log.prompts.length, 1);
+});
+
+test("wait defers only the reports that exceed the shared byte or line limit", async (t) => {
   for (const mode of ["bytes", "lines"]) {
     await t.test(mode, async (t) => {
-      const response = mode === "bytes" ? `PRIVATE_HEAD${"界".repeat(3_000)}PRIVATE_TAIL` : `PRIVATE_HEAD\n${"line\n".repeat(240)}PRIVATE_TAIL`;
-      const h = await harness(t, () => report(response));
-      const a = await h.start("aggregate-a", { lifetime: "one-shot" });
-      const b = await h.start("aggregate-b", { lifetime: "one-shot" });
-      const waited = await h.call({ action: "wait", run_ids: [a.details.run_id, b.details.run_id] });
+      // Each report fits alone. Only the two smaller ones fit together.
+      const large = `LARGE_HEAD${mode === "bytes" ? "界".repeat(4_000) : "large\n".repeat(300)}LARGE_TAIL`;
+      const medium = `MEDIUM_HEAD${mode === "bytes" ? "é".repeat(3_000) : "medium\n".repeat(180)}MEDIUM_TAIL`;
+      const small = mode === "bytes" ? "small".repeat(1_000) : "small\n".repeat(120);
+      const bodies = { large, medium, small };
+      const h = await harness(t, (name) => report(bodies[name]));
+      const runs = await Promise.all(Object.keys(bodies).map((name) => h.start(name, { lifetime: "one-shot" })));
+      const run_ids = runs.map((launch) => launch.details.run_id);
+      const waited = await h.call({ action: "wait", run_ids });
       const text = waited.content[0].text;
       assert.ok(Buffer.byteLength(text) <= MAX_SUBAGENT_RESPONSE_BYTES);
       assert.ok(text.split("\n").length <= MAX_SUBAGENT_RESPONSE_LINES);
-      assert.match(text, /progressive discovery/);
-      assert.doesNotMatch(text, /PRIVATE_HEAD|PRIVATE_TAIL|界|\nline/);
-      const status = await h.call({ action: "status", id: a.details.child_id });
-      assert.equal(status.details.subagent.lifetime, "task");
-      assert.notEqual(status.details.subagent.status, "stopped");
+      assert.ok(text.includes(medium) && text.includes(small));
+      assert.ok(text.indexOf(medium) < text.indexOf(small));
+      assert.doesNotMatch(text, /LARGE_HEAD|LARGE_TAIL|界|large\n/);
+      assert.ok(text.includes(`run_id=${run_ids[0]}`));
+      assert.ok(text.includes(`report_sha256=${waited.details.runs[0].reportRef.sha256}`));
+      for (const [index, launch] of runs.entries()) {
+        const status = await h.call({ action: "status", id: launch.details.child_id });
+        assert.equal(status.details.subagent.lifetime, index === 0 ? "task" : "one-shot");
+        assert.equal(status.details.subagent.status === "stopped", index !== 0);
+      }
       assert.ok(JSON.stringify(waited.details).length < 4_000);
+      const recovered = await h.wait(runs[0]);
+      assert.ok(recovered.content[0].text.includes(large));
+      assert.equal(h.log.prompts.length, 3);
     });
   }
 });
@@ -362,7 +461,7 @@ test("a large-report discovery notice permits an index request", async (t) => {
   const h = await harness(t, (_text, history) => history.length === 1 ? report("x".repeat(20_000)) : report("1. Findings; 2. Evidence"));
   const first = await h.start("discovery-follow-up");
   assert.match((await h.wait(first)).content[0].text, /progressive discovery/);
-  const next = await h.call({ action: "prompt", id: first.details.child_id, prompt: "Return the section index", wait_for_result: true });
+  const next = await h.call({ action: "prompt", id: first.details.child_id, prompt: "Return the section index", delivery: "wait" });
   assert.equal(next.details.ok, true, next.content[0].text);
   assert.match(next.content[0].text, /1\. Findings/);
 });
