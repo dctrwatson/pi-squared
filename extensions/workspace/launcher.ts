@@ -1,12 +1,11 @@
 import { access } from "node:fs/promises";
 import { basename, dirname, isAbsolute } from "node:path";
-import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import type { ActivationOptions } from "./core.ts";
 import { parseNewWorkspace, parseWorkspaceDescribe, parseWorkspaceTarget, WorkspaceService } from "./core.ts";
 import { workspaceLabelText } from "./labels.ts";
 import { savedPullRequestLabels } from "./pr-display.ts";
 import { WorkspaceError } from "./process.ts";
-import { readWorkspaceRepositories } from "./registry.ts";
+import { readWorkspaceRepositories, workspaceAgentDir } from "./registry.ts";
 import type {
   NewWorkspaceOptions,
   WorkspaceDescribeOptions,
@@ -185,8 +184,9 @@ async function listWorkspaces(service: WorkspaceService, scope?: "global" | "loc
   let localCommonDir: string | undefined;
   if (local) {
     try {
-      localCommonDir = (await service.git.paths()).commonDir;
-      statuses.push(...(await service.list()));
+      const paths = await service.git.paths();
+      localCommonDir = paths.commonDir;
+      statuses.push(...(await service.list({ paths })));
     } catch (error) {
       skipped.push(`Skipped ${service.git.cwd}: ${error instanceof Error ? error.message : String(error)}.\n`);
     }
@@ -196,10 +196,11 @@ async function listWorkspaces(service: WorkspaceService, scope?: "global" | "loc
       if (entry.commonDir === localCommonDir) continue;
       await access(entry.primaryCwd);
       const repository = new WorkspaceService(entry.primaryCwd);
-      if ((await repository.git.paths()).commonDir !== entry.commonDir) {
+      const paths = await repository.git.paths();
+      if (paths.commonDir !== entry.commonDir) {
         throw new WorkspaceError("Repository path changed");
       }
-      statuses.push(...(await repository.list()));
+      statuses.push(...(await repository.list({ paths })));
     } catch (error) {
       if (error instanceof Error && "code" in error && error.code === "ENOENT") continue;
       skipped.push(`Skipped ${entry.primaryCwd}: ${error instanceof Error ? error.message : String(error)}.\n`);
@@ -405,7 +406,7 @@ export async function resolveLaunch(
     const result = await service.prune();
     return { action: "prune", ...result };
   }
-  if (!isAbsolute(getAgentDir())) {
+  if (!isAbsolute(await workspaceAgentDir())) {
     throw new WorkspaceError("PI_CODING_AGENT_DIR must resolve to an absolute path");
   }
   const requestedLeasePid = Number(process.env.PIW_LEASE_PID);
@@ -420,9 +421,7 @@ export async function resolveLaunch(
     const activation = await service.create(parsed.create, activationOptions);
     return { action: "launch", cwd: activation.record.cwd, session: activation.record.session, args: parsed.piArgs };
   }
-  const target = parsed.target
-    ? parseWorkspaceTarget(parsed.target)
-    : { type: "branch" as const, branch: await service.git.branch(cwd) };
+  const target = parsed.target ? parseWorkspaceTarget(parsed.target) : { type: "current" as const };
   if (!target) throw new WorkspaceError("A workspace target is required");
   if (parsed.expectedSession && target.type !== "branch") {
     throw new WorkspaceError("--expect-session requires an explicit local branch target");

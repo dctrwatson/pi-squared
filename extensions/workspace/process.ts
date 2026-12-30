@@ -28,11 +28,12 @@ export class NodeProcessRunner implements ProcessRunner {
       child.stdin.end(options.stdin);
       let stdout = "";
       let stderr = "";
-      child.stdout.on("data", (chunk: Buffer) => {
-        stdout += chunk.toString();
+      // A batch of Git config values can split a multibyte character between chunks.
+      child.stdout.setEncoding("utf8").on("data", (chunk: string) => {
+        stdout += chunk;
       });
-      child.stderr.on("data", (chunk: Buffer) => {
-        stderr += chunk.toString();
+      child.stderr.setEncoding("utf8").on("data", (chunk: string) => {
+        stderr += chunk;
       });
       child.on("error", reject);
       child.on("close", (code) => {

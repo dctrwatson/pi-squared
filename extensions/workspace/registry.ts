@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { mkdir, readdir, readFile, rename, unlink, writeFile } from "node:fs/promises";
+import { homedir } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
-import { getAgentDir } from "@earendil-works/pi-coding-agent";
 
 export interface WorkspaceRepository {
   version: 1;
@@ -9,8 +9,19 @@ export interface WorkspaceRepository {
   primaryCwd: string;
 }
 
-function registryRoot(): string {
-  return resolve(getAgentDir(), "workspace-repositories");
+// Keep ordinary launches independent of the Pi SDK. Let Pi expand nonstandard paths and package overrides.
+export async function workspaceAgentDir(): Promise<string> {
+  const dir = process.env.PI_CODING_AGENT_DIR;
+  if (!process.env.PI_PACKAGE_DIR) {
+    if (!dir) return join(homedir(), ".pi", "agent");
+    if (isAbsolute(dir)) return dir;
+  }
+  const { getAgentDir } = await import("@earendil-works/pi-coding-agent");
+  return getAgentDir();
+}
+
+async function registryRoot(): Promise<string> {
+  return resolve(await workspaceAgentDir(), "workspace-repositories");
 }
 
 function repositoryKey(commonDir: string): string {
@@ -18,7 +29,7 @@ function repositoryKey(commonDir: string): string {
 }
 
 export async function rememberWorkspaceRepository(commonDir: string, primaryCwd: string): Promise<void> {
-  const root = registryRoot();
+  const root = await registryRoot();
   const path = join(root, `${repositoryKey(commonDir)}.json`);
   const content = JSON.stringify({ version: 1, commonDir, primaryCwd } satisfies WorkspaceRepository);
   try {
@@ -37,7 +48,7 @@ export async function rememberWorkspaceRepository(commonDir: string, primaryCwd:
 }
 
 export async function readWorkspaceRepositories(): Promise<WorkspaceRepository[]> {
-  const root = registryRoot();
+  const root = await registryRoot();
   let names: string[];
   try {
     names = await readdir(root);

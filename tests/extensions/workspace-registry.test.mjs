@@ -1,9 +1,11 @@
 import { chmod, readdir, symlink } from "node:fs/promises";
+import { pathToFileURL } from "node:url";
+import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import {
   test, assert, execFileSync, mkdtemp, tmpdir, mkdir, readFile, realpath, writeFile, rm, join, resolve,
   WorkspaceService, repository, removeRepository, FakeSessions, mapWorkspace, git, switcher, resolveLaunch, formatWorkspaceList,
 } from "./workspace-test-support.mjs";
-import { readWorkspaceRepositories, rememberWorkspaceRepository } from "../../extensions/workspace/registry.ts";
+import { readWorkspaceRepositories, rememberWorkspaceRepository, workspaceAgentDir } from "../../extensions/workspace/registry.ts";
 
 async function isolatedRegistry(t) {
   const root = await mkdtemp(join(tmpdir(), "pi-workspace-registry-"));
@@ -20,6 +22,17 @@ async function isolatedRegistry(t) {
 function piw(cwd, ...args) {
   return execFileSync(resolve(process.cwd(), "bin/piw"), args, { cwd, encoding: "utf8" });
 }
+
+test("the launcher follows Pi's current agent directory without caching a previous profile", async (t) => {
+  const outside = await isolatedRegistry(t);
+  const path = join(outside, "agent profile");
+  delete process.env.PI_CODING_AGENT_DIR;
+  assert.equal(await workspaceAgentDir(), getAgentDir());
+  for (const dir of [path, "~/agent profile", pathToFileURL(path).href, "relative", outside]) {
+    process.env.PI_CODING_AGENT_DIR = dir;
+    assert.equal(await workspaceAgentDir(), getAgentDir());
+  }
+});
 
 test("bare piw and --list outside a repository show an empty global list", async (t) => {
   const outside = await isolatedRegistry(t);

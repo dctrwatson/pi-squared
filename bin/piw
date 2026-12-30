@@ -1,56 +1,34 @@
-#!/usr/bin/env bash
-set -euo pipefail
+#!/usr/bin/env node
+import { writeSync } from "node:fs";
+import { enableCompileCache, flushCompileCache } from "node:module";
 
-# Pi's OSC 7577 command starts Pi without the workspace lease.
-terminal_resume="${OSC7577_TOKEN:+yes}"
-unset OSC7577_TOKEN
+// Pi's OSC 7577 command starts Pi without the workspace lease.
+const terminalResume = process.env.OSC7577_TOKEN;
+delete process.env.OSC7577_TOKEN;
+delete process.env.PIW_LEASE_PID;
 
-SOURCE="${BASH_SOURCE[0]}"
-while [ -L "$SOURCE" ]; do
-  DIR="$(cd -P "$(dirname "$SOURCE")" >/dev/null 2>&1 && pwd)"
-  TARGET="$(readlink "$SOURCE")"
-  if [[ "$TARGET" == /* ]]; then
-    SOURCE="$TARGET"
-  else
-    SOURCE="$DIR/$TARGET"
-  fi
-done
-SCRIPT_DIR="$(cd -P "$(dirname "$SOURCE")" >/dev/null 2>&1 && pwd)"
-
-plan="$(PIW_LEASE_PID="$$" node --experimental-strip-types "$SCRIPT_DIR/../extensions/workspace/launcher.ts" "$@")"
-action="$(PIW_PLAN="$plan" node --input-type=module -e 'process.stdout.write(JSON.parse(process.env.PIW_PLAN).action ?? "")')"
-if [[ "$action" == "prune" ]]; then
-  PIW_PLAN="$plan" node --input-type=module -e '
-const plan = JSON.parse(process.env.PIW_PLAN);
-if (plan.pruned.length === 0) console.log("No workspace was pruned.");
-for (const branch of plan.pruned) console.log(`Pruned ${branch}.`);
-for (const entry of plan.skipped) console.log(`Skipped ${entry.branch}: ${entry.reason}.`);
-'
-  exit 0
-fi
-if [[ "$action" == "list" || "$action" == "describe" || "$action" == "help" ]]; then
-  PIW_PLAN="$plan" node --input-type=module -e 'process.stdout.write(JSON.parse(process.env.PIW_PLAN).output)'
-  exit 0
-fi
-if [[ "$action" != "launch" ]]; then
-  echo "piw: launcher returned an invalid action" >&2
-  exit 1
-fi
-fields=()
-while IFS= read -r -d '' field; do
-  fields+=("$field")
-done < <(PIW_PLAN="$plan" node --input-type=module -e '
-const plan = JSON.parse(process.env.PIW_PLAN);
-for (const value of [plan.cwd, plan.session, ...plan.args]) process.stdout.write(`${value}\0`);
-')
-
-if ((${#fields[@]} < 2)); then
-  echo "piw: launcher returned an invalid workspace" >&2
-  exit 1
-fi
-
-cd -- "${fields[0]}"
-if [[ "$terminal_resume" == "yes" ]]; then
-  echo "piw: Terminal auto-resume is unavailable for workspaces. Resume with piw --expect-session and the original Pi options." >&2
-fi
-exec pi --session "${fields[1]}" "${fields[@]:2}"
+try {
+  enableCompileCache();
+  const { resolveLaunch } = await import("../extensions/workspace/launcher.ts");
+  // execve skips exit handlers. Save the launcher now, before a new session loads the full Pi SDK.
+  flushCompileCache();
+  const plan = await resolveLaunch(process.argv.slice(2));
+  if (plan.action === "launch") {
+    process.chdir(plan.cwd);
+    process.env.PWD = process.cwd();
+    if (terminalResume) {
+      writeSync(2, "piw: Terminal auto-resume is unavailable for workspaces. Resume with piw --expect-session and the original Pi options.\n");
+    }
+    // Keep the lease PID. Pass arguments to Pi without shell expansion.
+    process.execve("/usr/bin/env", ["env", "pi", "--session", plan.session, ...plan.args], process.env);
+  } else if (plan.action === "prune") {
+    if (plan.pruned.length === 0) console.log("No workspace was pruned.");
+    for (const branch of plan.pruned) console.log(`Pruned ${branch}.`);
+    for (const entry of plan.skipped) console.log(`Skipped ${entry.branch}: ${entry.reason}.`);
+  } else {
+    process.stdout.write(plan.output);
+  }
+} catch (error) {
+  process.stderr.write(`piw: ${error instanceof Error ? error.message : String(error)}\n`);
+  process.exitCode = 1;
+}

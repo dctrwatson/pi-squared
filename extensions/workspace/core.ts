@@ -3,7 +3,7 @@ import { constants } from "node:fs";
 import { access, rm } from "node:fs/promises";
 import { hostname } from "node:os";
 import { dirname, join, resolve } from "node:path";
-import { canonicalPath, GitRepository } from "./git.ts";
+import { canonicalPath, GitRepository, type RepositoryPaths } from "./git.ts";
 import { normalizeWorkspaceLabels } from "./labels.ts";
 import { WorkspaceError } from "./process.ts";
 import {
@@ -15,7 +15,7 @@ import {
   type WorkspaceSessionSnapshot,
   workspaceMetadata,
 } from "./sessions.ts";
-import { stableHash, type WorkspaceRecordSnapshot, WorkspaceState } from "./state.ts";
+import { stableHash, type WorkspaceConfigSnapshot, type WorkspaceRecordSnapshot, WorkspaceState } from "./state.ts";
 import type {
   Activation,
   LeaseRecord,
@@ -53,6 +53,17 @@ export interface ActivationOptions {
   leasePid?: number;
   expectedSession?: string;
   preparedCandidate?: WorkspaceLaunchCandidate;
+}
+
+interface ActivationSnapshot {
+  paths: RepositoryPaths;
+  config: WorkspaceConfigSnapshot;
+  binding?: WorkspaceRecordSnapshot;
+}
+
+interface ListingChecks {
+  localBranches: ReadonlySet<string>;
+  checkoutBranches: Map<string, string>;
 }
 
 interface BranchMutation {
@@ -287,8 +298,8 @@ export class WorkspaceService {
     this.sessions = options.sessions ?? new PiSessionStore();
   }
 
-  async state(): Promise<WorkspaceState> {
-    const paths = await this.git.paths();
+  async state(knownPaths?: RepositoryPaths): Promise<WorkspaceState> {
+    const paths = knownPaths ?? (await this.git.paths());
     return new WorkspaceState(this.git, paths.commonDir, paths.primaryCwd);
   }
 
@@ -492,6 +503,7 @@ export class WorkspaceService {
     record: WorkspaceRecord,
     state: WorkspaceState,
     snapshot?: WorkspaceRecordSnapshot,
+    listing?: ListingChecks,
   ): Promise<boolean> {
     if (!(await this.recordMatchesRepository(record, state))) return false;
     const prs = record.prs ?? [];
@@ -501,10 +513,13 @@ export class WorkspaceService {
       !prs.every((pr) => isPullRequest(pr) && prUrls.some((url) => sameUrl(pr.url, url)))
     )
       return false;
-    if (!(await pathExists(record.cwd)) || !(await this.git.localBranchOid(record.branch))) return false;
+    if (!(await pathExists(record.cwd))) return false;
+    // On a case-insensitive volume, Git can resolve names that differ from the listed ref.
+    if (!listing?.localBranches.has(record.branch) && !(await this.git.localBranchOid(record.branch))) return false;
     try {
       const primary = await samePath(record.cwd, state.primaryCwd);
-      const branch = await this.git.branch(record.cwd);
+      const branch = listing?.checkoutBranches.get(record.cwd) ?? (await this.git.branch(record.cwd));
+      listing?.checkoutBranches.set(record.cwd, branch);
       if (!primary && branch !== record.branch) return false;
     } catch {
       return false;
@@ -555,12 +570,17 @@ export class WorkspaceService {
     branch: string,
     expectedSession: string,
     record: WorkspaceRecord | undefined,
+    snapshot?: WorkspaceRecordSnapshot,
   ): Promise<WorkspaceRecord> {
     if (!record || resolve(record.session) !== resolve(expectedSession)) {
       throw new WorkspaceError(`Expected session does not match the local ${branch} workspace binding`);
     }
     const metadata = workspaceMetadata(record.repository, record.branch, record.cwd, record.prs);
-    if (!(await this.sessions.validate(record.session, metadata))) {
+    const valid =
+      snapshot && this.sessions.validateSnapshot
+        ? await this.sessions.validateSnapshot(snapshot.session, metadata)
+        : await this.sessions.validate(record.session, metadata);
+    if (!valid) {
       throw new WorkspaceError(`Expected session is not valid for the local ${branch} workspace binding`);
     }
     return record;
@@ -570,19 +590,29 @@ export class WorkspaceService {
     state: WorkspaceState,
     cwd: string,
     ownerPid: number,
+    config?: WorkspaceConfigSnapshot,
   ): Promise<{ record: WorkspaceRecord; lease: LeaseRecord } | undefined> {
-    for (const record of await state.listWorkspaces()) {
-      if (!(await samePath(record.cwd, cwd))) continue;
-      const lease = await state.readLease(record.session);
+    const bindings = config ?? (await state.readWorkspaceConfig());
+    // Only a live lease can block the checkout. Do not open inactive session histories.
+    for (const branch of new Set(bindings.sessionBranches)) {
+      const session = bindings.get(state.sessionKey(branch));
+      if (!session) continue;
+      const lease = await state.readLease(session);
       if (!lease || !(await state.processIsLive(lease))) continue;
       if (lease.pid === ownerPid && lease.hostname === hostname()) continue;
-      return { record, lease };
+      const snapshot = await state.getWorkspaceSnapshot(branch, bindings);
+      if (snapshot && (await samePath(snapshot.record.cwd, cwd))) return { record: snapshot.record, lease };
     }
     return undefined;
   }
 
-  private async assertCheckoutAvailable(state: WorkspaceState, cwd: string, ownerPid: number): Promise<void> {
-    const active = await this.liveWorkspaceAt(state, cwd, ownerPid);
+  private async assertCheckoutAvailable(
+    state: WorkspaceState,
+    cwd: string,
+    ownerPid: number,
+    config?: WorkspaceConfigSnapshot,
+  ): Promise<void> {
+    const active = await this.liveWorkspaceAt(state, cwd, ownerPid, config);
     if (active) throw new WorkspaceError(`Workspace ${active.record.branch} is active in another Pi session`);
   }
 
@@ -596,9 +626,8 @@ export class WorkspaceService {
     }
   }
 
-  private async mutableCheckoutForActivation(branch: string, parallel: boolean): Promise<string | undefined> {
-    const paths = await this.git.paths();
-    const worktree = await this.git.findWorktree(branch);
+  private mutableCheckoutForActivation(paths: RepositoryPaths, branch: string, parallel: boolean): string | undefined {
+    const worktree = paths.worktrees.find((entry) => entry.branch === branch);
     if (worktree) return worktree.cwd;
     return parallel ? undefined : paths.primaryCwd;
   }
@@ -608,8 +637,9 @@ export class WorkspaceService {
     parallel: boolean,
     ownerPid = process.pid,
   ): Promise<{ record: WorkspaceRecord; lease: LeaseRecord } | undefined> {
-    const state = await this.state();
-    const cwd = await this.mutableCheckoutForActivation(branch, parallel);
+    const paths = await this.git.paths();
+    const state = await this.state(paths);
+    const cwd = this.mutableCheckoutForActivation(paths, branch, parallel);
     return cwd ? this.liveWorkspaceAt(state, cwd, ownerPid) : undefined;
   }
 
@@ -618,11 +648,12 @@ export class WorkspaceService {
     candidates: readonly WorkspaceStatus[],
     parallel: boolean,
     ownerPid = process.pid,
+    repository?: RepositoryPaths,
   ): Promise<Set<string>> {
     if (candidates.length === 0) return new Set();
-    const [paths, worktrees] = await Promise.all([this.git.paths(), this.git.worktrees()]);
+    const paths = repository ?? (await this.git.paths());
     const worktreeByBranch = new Map<string, string>();
-    for (const worktree of worktrees) {
+    for (const worktree of paths.worktrees) {
       if (worktree.branch && !worktreeByBranch.has(worktree.branch))
         worktreeByBranch.set(worktree.branch, worktree.cwd);
     }
@@ -736,35 +767,53 @@ export class WorkspaceService {
     });
   }
 
-  async list(): Promise<WorkspaceStatus[]> {
-    const state = await this.state();
+  async list(options: { forPicker?: boolean; paths?: RepositoryPaths } = {}): Promise<WorkspaceStatus[]> {
+    const paths = options.paths ?? (await this.git.paths());
+    const state = await this.state(paths);
     const snapshots = await state.listWorkspaceSnapshots();
+    if (snapshots.length === 0) return [];
+    const heads = await this.git.run(["for-each-ref", "--format=%(refname:strip=2)", "refs/heads/"]);
+    const checks: ListingChecks = { localBranches: new Set(heads.split("\n")), checkoutBranches: new Map() };
     const result: WorkspaceStatus[] = [];
     for (const snapshot of snapshots) {
       const { record } = snapshot;
-      const stale = !(await this.recordIsValid(record, state, snapshot));
-      let dirty = false;
-      if (!stale) {
-        const status = await this.git.tryRun(
-          ["status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignore-submodules=none"],
-          record.cwd,
-        );
-        dirty = !status.ok || Boolean(status.stdout);
-      }
+      const stale = !(await this.recordIsValid(record, state, snapshot, checks));
       const lease = await state.readLease(record.session);
       const active = lease !== undefined && (await state.processIsLive(lease));
       result.push({
         record,
         placement: await this.placement(record, state.primaryCwd),
         recency: await state.sessionRecency(record.session),
-        dirty,
+        dirty: false,
         stale,
         active,
         ...(active && lease ? { activeLease: lease } : {}),
       });
     }
-    if (snapshots.length > 0) await state.rememberRepository();
-    return result.sort((left, right) => (right.recency ?? 0) - (left.recency ?? 0));
+    // The picker does not show a dirty flag for active workspaces or offer blocked checkouts.
+    let visible = result;
+    if (options.forPicker) {
+      const candidates = result.filter((status) => !status.active && !status.stale);
+      const blocked = await this.activationBlockers(result, candidates, false, process.pid, paths);
+      visible = result.filter((status) => status.active || status.stale || !blocked.has(status.record.branch));
+    }
+    const dirtyByCheckout = new Map<string, boolean>();
+    for (const status of visible) {
+      if (status.stale || (options.forPicker && status.active)) continue;
+      const cwd = status.record.cwd;
+      let dirty = dirtyByCheckout.get(cwd);
+      if (dirty === undefined) {
+        const probe = await this.git.tryRun(
+          ["status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignore-submodules=none"],
+          cwd,
+        );
+        dirty = !probe.ok || Boolean(probe.stdout);
+        dirtyByCheckout.set(cwd, dirty);
+      }
+      status.dirty = dirty;
+    }
+    await state.rememberRepository();
+    return visible.sort((left, right) => (right.recency ?? 0) - (left.recency ?? 0));
   }
 
   async prune(): Promise<PruneResult> {
@@ -1177,7 +1226,7 @@ export class WorkspaceService {
 
   async currentMetadata(session?: string): Promise<WorkspaceMetadata> {
     const paths = await this.git.paths();
-    const state = new WorkspaceState(this.git, paths.commonDir, paths.primaryCwd);
+    const state = await this.state(paths);
     const branch = await this.git.branch(paths.currentCwd);
     const current = await canonicalPath(paths.currentCwd);
     const existing = await state.getWorkspace(branch);
@@ -1195,10 +1244,12 @@ export class WorkspaceService {
   async registerCurrent(
     session: string | undefined,
     metadataAlreadyBound = false,
+    startup?: { state: WorkspaceState; metadata: WorkspaceMetadata },
   ): Promise<WorkspaceRecord | undefined> {
     if (!session) return undefined;
-    const state = await this.state();
-    const currentMetadata = await this.currentMetadata(session);
+    // Session start just wrote this metadata. Check the lease again before we reuse it.
+    const state = startup?.state ?? (await this.state());
+    const currentMetadata = startup?.metadata ?? (await this.currentMetadata(session));
     const currentRecord: WorkspaceRecord = {
       version: 2,
       repository: currentMetadata.repository,
@@ -1314,31 +1365,42 @@ export class WorkspaceService {
     });
   }
 
-  async activate(target: WorkspaceTarget, options: ActivationOptions): Promise<Activation> {
-    const state = await this.state();
+  async activate(target: WorkspaceTarget | { type: "current" }, options: ActivationOptions): Promise<Activation> {
+    const repository = await this.git.paths();
+    const state = await this.state(repository);
     return state.withMutationLock(async () => {
       if (options.expectedSession && target.type !== "branch") {
         throw new WorkspaceError("Expected session requires an explicit local branch target");
       }
       const detail = target.type === "pr" ? await this.pullRequest(target) : undefined;
-      const branch = detail?.branch ?? (target.type === "branch" ? target.branch : undefined);
+      // A concurrent command can switch branches before we get the lock. Resolve --current under the lock.
+      const [worktrees, config] = await Promise.all([this.git.worktrees(), state.readWorkspaceConfig()]);
+      if (worktrees[0]?.cwd !== repository.primaryCwd) throw new WorkspaceError("The primary checkout changed");
+      const paths = { ...repository, worktrees };
+      const branch =
+        target.type === "current"
+          ? (worktrees.find((entry) => entry.cwd === paths.currentCwd)?.branch ??
+            (await this.git.branch(paths.currentCwd)))
+          : target.type === "branch"
+            ? target.branch
+            : detail?.branch;
       if (!branch) throw new WorkspaceError("Pull request has no branch");
       if (options.preparedCandidate && (target.type !== "branch" || options.preparedCandidate.branch !== branch)) {
         throw new WorkspaceError("Prepared activation requires its explicit local branch target");
       }
       const pr = detail ? this.pullRequestIdentity(detail) : undefined;
-      const paths = await this.git.paths();
       const preparedExisting = options.preparedCandidate
         ? await this.preparedWorkspaceForActivation(state, options.preparedCandidate, paths.currentCwd)
         : undefined;
-      const stored = options.preparedCandidate ? undefined : await state.getWorkspace(branch);
+      const binding = options.preparedCandidate ? undefined : await state.getWorkspaceSnapshot(branch, config);
+      const stored = binding?.record;
       const existing = options.preparedCandidate
         ? preparedExisting
         : stored?.branch === branch && (await this.recordMatchesRepository(stored, state))
           ? stored
           : undefined;
       const expected = options.expectedSession
-        ? await this.requireExpectedSession(branch, options.expectedSession, existing)
+        ? await this.requireExpectedSession(branch, options.expectedSession, existing, binding)
         : undefined;
       if (pr && existing && !existing.prs?.some((linked) => isPullRequest(linked) && samePullRequest(linked, pr))) {
         throw new WorkspaceError(`Pull request #${pr.number} is not linked to workspace ${branch}`);
@@ -1350,17 +1412,17 @@ export class WorkspaceService {
       if (lease && (await state.processIsLive(lease)) && !ownLease) {
         throw new WorkspaceError(`Workspace ${branch} is active in another Pi session`);
       }
-      const mutableCheckout = await this.mutableCheckoutForActivation(branch, options.parallel);
+      const mutableCheckout = this.mutableCheckoutForActivation(paths, branch, options.parallel);
       // Pi can fork a missing-directory session to another path without its workspace lease.
       if (mutableCheckout && !(await pathExists(mutableCheckout))) {
         throw new WorkspaceError(
           `Registered workspace checkout is missing: ${mutableCheckout}. Restore the directory, or inspect git worktree list and remove stale registrations with git worktree prune. Then retry without --worktree to use the primary checkout.`,
         );
       }
-      if (mutableCheckout) await this.assertCheckoutAvailable(state, mutableCheckout, ownerPid);
+      if (mutableCheckout) await this.assertCheckoutAvailable(state, mutableCheckout, ownerPid, config);
       const rollback: Rollback = {
         primary: paths.primaryCwd,
-        previousPrimaryBranch: await this.git.branch(paths.primaryCwd),
+        previousPrimaryBranch: worktrees[0].branch ?? (await this.git.branch(paths.primaryCwd)),
       };
       let activation: { result: Activation; rollback: Rollback } | undefined;
       try {
@@ -1376,6 +1438,7 @@ export class WorkspaceService {
           detail,
           trustedPullRequest,
           rollback,
+          { paths, config, binding },
           expected,
         );
         await state.acquireLeaseLocked(activation.result.record, ownerPid);
@@ -1393,9 +1456,9 @@ export class WorkspaceService {
   async create(options: NewWorkspaceOptions, activation: ActivationOptions): Promise<Activation> {
     const labels = normalizeWorkspaceLabels(options);
     if (options.pm && !options.parallel) throw new WorkspaceError("A PM worktree requires a managed workspace");
-    const state = await this.state();
+    const paths = await this.git.paths();
+    const state = await this.state(paths);
     return state.withMutationLock(async () => {
-      const paths = await this.git.paths();
       const primary = paths.primaryCwd;
       const from =
         options.from === undefined
@@ -1425,13 +1488,14 @@ export class WorkspaceService {
           await this.git.createBranch(options.branch, from, primary);
           cwd = primary;
         }
+        const config = await state.readWorkspaceConfig();
         const record = {
-          ...(await this.createRecord(state, options.branch, cwd, undefined, baseBranch, from)),
+          ...(await this.createRecord(state, options.branch, cwd, undefined, baseBranch, from, config)),
           ...labels,
         };
         rollback.record = record;
         rollback.createdSession = record.session;
-        rollback.config = await state.snapshot([
+        rollback.config = config.snapshot([
           state.sessionKey(options.branch),
           state.prKey(options.branch),
           state.nameKey(options.branch),
@@ -1548,6 +1612,17 @@ export class WorkspaceService {
     return { metadata, session, created: !existing || session !== existing.session };
   }
 
+  private async reusableBinding(binding: WorkspaceRecordSnapshot, cwd: string): Promise<WorkspaceRecord | undefined> {
+    const { record, session } = binding;
+    if (!this.sessions.validateSnapshot || record.cwd !== cwd) return undefined;
+    const { prs = [], prUrls = [] } = record;
+    if (prs.length !== prUrls.length || !prs.every((pr, index) => isPullRequest(pr) && pr.url === prUrls[index])) {
+      return undefined;
+    }
+    const metadata = workspaceMetadata(record.repository, record.branch, cwd, prs);
+    return (await this.sessions.validateSnapshot(session, metadata)) ? record : undefined;
+  }
+
   private async prepareActivationBranch(
     state: WorkspaceState,
     branch: string,
@@ -1557,12 +1632,15 @@ export class WorkspaceService {
     detail: PullRequestDetails | undefined,
     trustedPullRequest: boolean,
     rollback: Rollback,
+    snapshot: ActivationSnapshot,
     expected?: WorkspaceRecord,
   ): Promise<{ result: Activation; rollback: Rollback }> {
     const primary = rollback.primary;
     if (!primary) throw new WorkspaceError("Git did not report a primary checkout");
-    const current = (await this.git.paths()).currentCwd;
-    const worktree = await this.git.findWorktree(branch);
+    // A PR update can wait for user input or change a checkout. Read Git again after it.
+    const paths = detail ? await this.git.paths() : snapshot.paths;
+    const current = paths.currentCwd;
+    const worktree = paths.worktrees.find((entry) => entry.branch === branch);
     if (expected) {
       const selectedCwd = worktree?.cwd ?? primary;
       if ((parallel && selectedCwd === primary) || !(await samePath(expected.cwd, selectedCwd))) {
@@ -1573,7 +1651,7 @@ export class WorkspaceService {
     let needsPrCheckout = detail !== undefined && !trustedPullRequest;
     let createdSession = false;
 
-    if (worktree?.cwd && (await this.git.isManagedWorktree(worktree.cwd))) {
+    if (worktree?.cwd && (await this.git.isManagedWorktree(worktree.cwd, paths))) {
       if (!existing || !(await samePath(existing.cwd, worktree.cwd))) {
         if (!detail || !existing) {
           throw new WorkspaceError(`Branch ${branch} is already checked out in another worktree`);
@@ -1614,11 +1692,22 @@ export class WorkspaceService {
     }
 
     if (detail && needsPrCheckout) await this.checkoutPullRequest(detail, cwd);
+    // Checkout hooks can change local config. Take a new rollback snapshot after a checkout or PR update.
+    const config = !detail && worktree ? snapshot.config : await state.readWorkspaceConfig();
     let record: WorkspaceRecord;
-    if (expected) {
-      record = expected;
-      rollback.config = await state.snapshot([state.lastKey]);
+    const resume =
+      expected ??
+      (!detail && worktree && existing && snapshot.binding
+        ? await this.reusableBinding(snapshot.binding, cwd)
+        : undefined);
+    if (resume) {
+      // The saved repository path can be a symlink after a move. Leases use the current canonical path.
+      record = { ...resume, repository: state.commonDir };
       await state.rememberRepository();
+      if (config.get(state.lastKey) !== branch) {
+        rollback.config = config.snapshot([state.lastKey]);
+        await state.putLast(record);
+      }
     } else {
       const { metadata, session, created } = await this.sessionForWorkspace(state, branch, cwd, pr, existing);
       createdSession = created;
@@ -1627,17 +1716,17 @@ export class WorkspaceService {
         version: 2,
         repository: state.commonDir,
         branch,
-        ...(await state.getWorkspaceLabels(branch)),
+        ...(await state.getWorkspaceLabels(branch, config)),
         session,
         cwd: await canonicalPath(cwd),
         ...workspacePullRequestFields(metadata.prs),
         updatedAt: now(),
       };
       rollback.record = record;
-      rollback.config = await state.snapshot([state.sessionKey(branch), state.prKey(branch), state.lastKey]);
+      rollback.config = config.snapshot([state.sessionKey(branch), state.prKey(branch), state.lastKey]);
       await state.putWorkspace(record);
+      await state.putLast(record);
     }
-    await state.putLast(record);
     return {
       result: {
         record,
@@ -1723,8 +1812,9 @@ export class WorkspaceService {
     prs: PullRequest[] | undefined,
     baseBranch?: string,
     baseOid?: string,
+    config?: WorkspaceConfigSnapshot,
   ): Promise<WorkspaceRecord> {
-    const labels = await state.getWorkspaceLabels(branch);
+    const labels = await state.getWorkspaceLabels(branch, config);
     const canonicalCwd = await canonicalPath(cwd);
     const session = await this.sessions.create(workspaceMetadata(state.commonDir, branch, canonicalCwd, prs));
     return {

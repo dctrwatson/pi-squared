@@ -17,33 +17,35 @@ export interface WorkspaceRecordSnapshot {
   session: WorkspaceSessionSnapshot | undefined;
 }
 
-interface WorkspaceConfigValues {
-  session?: string;
-  prUrls?: string[];
-  baseBranch?: string;
-  baseOid?: string;
-  name?: string;
-  description?: string;
-}
+// Preserve all raw values for rollback. Git uses the last value for a single-key lookup.
+export class WorkspaceConfigSnapshot {
+  readonly sessionBranches: string[] = [];
+  private readonly values = new Map<string, string[]>();
 
-const WORKSPACE_CONFIG_SUFFIXES: readonly (readonly [string, keyof WorkspaceConfigValues])[] = [
-  [".pi-workspace-session", "session"],
-  [".pi-workspace-pr", "prUrls"],
-  [".pi-workspace-base", "baseBranch"],
-  [".pi-workspace-base-oid", "baseOid"],
-  [".pi-workspace-name", "name"],
-  [".pi-workspace-description", "description"],
-];
-
-function workspaceConfigEntry(key: string): { branch: string; field: keyof WorkspaceConfigValues } | undefined {
-  const prefix = "branch.";
-  if (!key.startsWith(prefix)) return undefined;
-  for (const [suffix, field] of WORKSPACE_CONFIG_SUFFIXES) {
-    if (!key.endsWith(suffix)) continue;
-    const branch = key.slice(prefix.length, -suffix.length);
-    return branch ? { branch, field } : undefined;
+  constructor(output: string) {
+    for (const entry of output.split("\0")) {
+      if (!entry) continue;
+      const separator = entry.indexOf("\n");
+      const key = separator === -1 ? entry : entry.slice(0, separator);
+      const values = this.values.get(key) ?? [];
+      values.push(separator === -1 ? "" : entry.slice(separator + 1));
+      this.values.set(key, values);
+      const branch = /^branch\.(.+)\.pi-workspace-session$/s.exec(key)?.[1];
+      if (branch) this.sessionBranches.push(branch);
+    }
   }
-  return undefined;
+
+  get(key: string): string | undefined {
+    return this.values.get(key)?.at(-1)?.trim();
+  }
+
+  getAll(key: string): string[] {
+    return this.values.get(key) ?? [];
+  }
+
+  snapshot(keys: readonly string[]): Map<string, string[]> {
+    return new Map(keys.map((key) => [key, this.getAll(key)]));
+  }
 }
 
 interface MutationLockOwner {
@@ -188,13 +190,10 @@ export class WorkspaceState {
     }
   }
 
-  async getWorkspaceLabels(branch: string): Promise<WorkspaceLabels> {
-    const [storedName, storedDescription] = await Promise.all([
-      this.getConfig(this.nameKey(branch)),
-      this.getConfig(this.descriptionKey(branch)),
-    ]);
-    const name = workspaceLabelText(storedName);
-    const description = workspaceLabelText(storedDescription);
+  async getWorkspaceLabels(branch: string, config?: WorkspaceConfigSnapshot): Promise<WorkspaceLabels> {
+    const snapshot = config ?? (await this.readWorkspaceConfig());
+    const name = workspaceLabelText(snapshot.get(this.nameKey(branch)));
+    const description = workspaceLabelText(snapshot.get(this.descriptionKey(branch)));
     return { ...(name ? { name } : {}), ...(description ? { description } : {}) };
   }
 
@@ -211,35 +210,22 @@ export class WorkspaceState {
   }
 
   async getWorkspace(branch: string): Promise<WorkspaceRecord | undefined> {
-    return (await this.getWorkspaceSnapshot(branch))?.record;
+    return (await this.getWorkspaceSnapshot(branch, await this.readWorkspaceConfig()))?.record;
   }
 
-  private async getWorkspaceSnapshot(
+  async getWorkspaceSnapshot(
     branch: string,
-    config?: WorkspaceConfigValues,
+    config: WorkspaceConfigSnapshot,
   ): Promise<WorkspaceRecordSnapshot | undefined> {
-    const session = config ? config.session : await this.getConfig(this.sessionKey(branch));
+    const session = config.get(this.sessionKey(branch));
     if (!session) return undefined;
     const stored = await readWorkspaceSession(session);
-    let prUrls: string[] | undefined;
-    let baseBranch: string | undefined;
-    let baseOid: string | undefined;
-    let labels: WorkspaceLabels;
-    if (config) {
-      ({ prUrls, baseBranch, baseOid } = config);
-      const name = workspaceLabelText(config.name);
-      const description = workspaceLabelText(config.description);
-      labels = { ...(name ? { name } : {}), ...(description ? { description } : {}) };
-    } else {
-      [prUrls, baseBranch, baseOid, labels] = await Promise.all([
-        this.getConfigValues(this.prKey(branch)),
-        this.getConfig(this.baseKey(branch)),
-        this.getConfig(this.baseOidKey(branch)),
-        this.getWorkspaceLabels(branch),
-      ]);
-    }
+    const prUrls = config.getAll(this.prKey(branch));
+    const baseBranch = config.get(this.baseKey(branch));
+    const baseOid = config.get(this.baseOidKey(branch));
+    const labels = await this.getWorkspaceLabels(branch, config);
     const metadata = stored?.metadata;
-    const prs = metadata?.prs?.filter((pr) => prUrls?.some((url) => sameUrl(pr.url, url)));
+    const prs = metadata?.prs?.filter((pr) => prUrls.some((url) => sameUrl(pr.url, url)));
     return {
       record: {
         version: 2,
@@ -298,39 +284,27 @@ export class WorkspaceState {
     return (await this.listWorkspaceSnapshots()).map((snapshot) => snapshot.record);
   }
 
-  async listWorkspaceSnapshots(): Promise<WorkspaceRecordSnapshot[]> {
-    const result = await this.git.tryRun([
+  async readWorkspaceConfig(): Promise<WorkspaceConfigSnapshot> {
+    const args = [
       "config",
       "--local",
       "--null",
       "--get-regexp",
-      "^branch\\..*\\.pi-workspace-(session|pr|base|base-oid|name|description)$",
-    ]);
-    if (!result.ok) return [];
-    const configByBranch = new Map<string, WorkspaceConfigValues>();
-    const sessionBranches: string[] = [];
-    for (const entry of result.stdout.split("\0")) {
-      const separator = entry.indexOf("\n");
-      const parsed = workspaceConfigEntry(separator === -1 ? entry : entry.slice(0, separator));
-      if (!parsed) continue;
-      const config = configByBranch.get(parsed.branch) ?? {};
-      if (parsed.field === "prUrls") {
-        config.prUrls ??= [];
-        config.prUrls.push(separator === -1 ? "" : entry.slice(separator + 1));
-      } else if (separator !== -1) {
-        config[parsed.field] = entry.slice(separator + 1).trim();
-      } else {
-        continue;
-      }
-      configByBranch.set(parsed.branch, config);
-      if (parsed.field === "session") sessionBranches.push(parsed.branch);
-    }
+      "^branch\\..*\\.pi-workspace-(session|pr|base|base-oid|name|description)$|^pi-workspace\\.last$",
+    ];
+    const result = await this.git.runner.run("git", args, { cwd: this.git.cwd });
+    if (result.code !== 0 && (result.code !== 1 || result.stderr)) throw conciseProcessError("git", args, result);
+    return new WorkspaceConfigSnapshot(result.stdout);
+  }
+
+  async listWorkspaceSnapshots(): Promise<WorkspaceRecordSnapshot[]> {
+    const config = await this.readWorkspaceConfig();
     const snapshots: WorkspaceRecordSnapshot[] = [];
     const snapshotsByBranch = new Map<string, Promise<WorkspaceRecordSnapshot | undefined>>();
-    for (const branch of sessionBranches) {
+    for (const branch of config.sessionBranches) {
       let snapshot = snapshotsByBranch.get(branch);
       if (!snapshot) {
-        snapshot = this.getWorkspaceSnapshot(branch, configByBranch.get(branch));
+        snapshot = this.getWorkspaceSnapshot(branch, config);
         snapshotsByBranch.set(branch, snapshot);
       }
       const record = await snapshot;
@@ -498,7 +472,7 @@ export class WorkspaceState {
     }
   }
 
-  private async acquireProcessMutationLock(): Promise<() => Promise<void>> {
+  private async acquireProcessMutationLock(): Promise<() => Promise<boolean>> {
     const owner: MutationLockOwner = {
       version: 1,
       pid: process.pid,
@@ -510,9 +484,7 @@ export class WorkspaceState {
     const zeroOid = "0".repeat(ownerOid.length);
     for (let attempt = 0; attempt < 4; attempt++) {
       if (await this.git.updateRef(this.mutationLockRef, ownerOid, zeroOid)) {
-        return async () => {
-          await this.git.updateRef(this.mutationLockRef, undefined, ownerOid);
-        };
+        return () => this.git.updateRef(this.mutationLockRef, undefined, ownerOid);
       }
       const currentOid = await this.git.refOid(this.mutationLockRef);
       if (!currentOid) continue;
@@ -527,11 +499,17 @@ export class WorkspaceState {
 
   async withMutationLock<T>(operation: () => Promise<T>): Promise<T> {
     const release = await this.acquireProcessMutationLock();
+    let result: T;
+    let released: boolean;
     try {
-      return await operation();
+      result = await operation();
     } finally {
-      await release();
+      // Retry a temporary Git ref conflict. Never start Pi with the launcher's PID and an unreleased lock.
+      released = (await release()) || (await release());
     }
+    if (!released)
+      throw new WorkspaceError("Workspace operation completed, but Git could not release the workspace lock");
+    return result;
   }
 
   async sessionRecency(session: string): Promise<number | undefined> {

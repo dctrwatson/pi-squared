@@ -1,3 +1,6 @@
+import fs, { symlink } from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
+
 import {
   test,
   assert,
@@ -177,6 +180,74 @@ test("piw --current uses the primary checkout branch", async () => {
   }
 });
 
+test("resume reads only the target history once and does not rewrite an unchanged binding", async (t) => {
+  const root = await repository();
+  t.after(() => removeRepository(root));
+  const service = new WorkspaceService(root);
+  const sessions = new FakeSessions(root);
+  git(root, "branch", "other");
+  const { record: other } = await mapWorkspace(service, sessions, "other", root);
+  const { state, record } = await mapWorkspace(service, sessions, "main", root);
+  await writeFile(join(root, ".git", "config.lock"), "");
+
+  const reads = t.mock.method(fs, "readFile");
+  syncBuiltinESMExports();
+  try {
+    for (const args of [["--current"], ["--expect-session", record.session, "main"]]) {
+      reads.mock.resetCalls();
+      const plan = await resolveLaunch(args, root);
+      assert.equal(plan.session, record.session);
+      const histories = reads.mock.calls.map(({ arguments: [path] }) => path).filter((path) => path.endsWith(".jsonl"));
+      assert.deepEqual(histories, [record.session]);
+      await state.releaseLease(record);
+    }
+
+    // A live lease on a different binding to this checkout must still block resume.
+    await state.acquireLease(other);
+    await assert.rejects(service.activate({ type: "current" }, {
+      parallel: false, leasePid: process.pid + 1, switchSession: switcher([]),
+    }));
+    assert.equal(await state.readLease(record.session), undefined);
+    assert.equal((await state.readLease(other.session))?.pid, process.pid);
+  } finally {
+    reads.mock.restore();
+    syncBuiltinESMExports();
+  }
+});
+
+test("piw --current uses the branch at lock acquisition", async (t) => {
+  const root = await repository();
+  t.after(() => removeRepository(root));
+  git(root, "branch", "next");
+  const service = new WorkspaceService(root);
+  const sessions = new FakeSessions(root);
+  await mapWorkspace(service, sessions, "main", root);
+  const { record } = await mapWorkspace(service, sessions, "next", root);
+  const updateRef = service.git.updateRef.bind(service.git);
+  t.mock.method(service.git, "updateRef", (ref, value, old) => {
+    if (value) git(root, "checkout", "next");
+    return updateRef(ref, value, old);
+  });
+  const activated = await service.activate({ type: "current" }, { parallel: false, switchSession: switcher([]) });
+  assert.equal(activated.record.session, record.session);
+  assert.equal(git(root, "branch", "--show-current"), "next");
+});
+
+test("resume uses the canonical Git directory for the lease when saved metadata uses an alias", async (t) => {
+  const root = await repository();
+  t.after(() => removeRepository(root));
+  const service = new WorkspaceService(root);
+  const sessions = new FakeSessions(root);
+  const { state, record } = await mapWorkspace(service, sessions, "main", root);
+  const alias = join(root, "old-common-dir");
+  await symlink(state.commonDir, alias, "dir");
+  await sessions.rebind(record.session, workspaceMetadata(alias, record.branch, record.cwd));
+
+  const plan = await resolveLaunch(["--current"], root);
+  assert.equal(plan.session, record.session);
+  assert.equal((await state.readLease(record.session))?.repository, state.commonDir);
+});
+
 test("the branch launcher reuses a legacy single-PR workspace without gh", async () => {
   const root = await repository();
   try {
@@ -252,7 +323,7 @@ test("piw --current uses the current secondary checkout branch", async () => {
   }
 });
 
-test("piw preserves its Bash lease owner when it execs Pi", async () => {
+test("piw preserves its lease owner when it execs Pi", async () => {
   const root = await repository();
   try {
     git(root, "branch", "feature");

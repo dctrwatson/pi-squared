@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
-import { SessionManager } from "@earendil-works/pi-coding-agent";
+import type { SessionManager } from "@earendil-works/pi-coding-agent";
 import { canonicalPath } from "./git.ts";
 import { WorkspaceError } from "./process.ts";
 import type { PullRequest, WorkspaceMetadata } from "./types.ts";
@@ -129,26 +129,21 @@ export async function workspaceMetadataMatches(left: WorkspaceMetadata, right: W
 export async function readWorkspaceSession(session: string): Promise<WorkspaceSessionSnapshot | undefined> {
   try {
     const content = await readFile(session, "utf8");
-    const entries = content
-      .split("\n")
-      .filter(Boolean)
-      .map(
-        (line) =>
-          JSON.parse(line) as {
-            type?: string;
-            cwd?: unknown;
-            customType?: unknown;
-            data?: ParsedWorkspaceMetadata;
-          },
-      );
-    const header = entries[0];
-    if (header?.type !== "session" || typeof header.cwd !== "string") return undefined;
-    const metadata = entries
-      .filter((entry) => entry.type === "custom" && entry.customType === WORKSPACE_SESSION_TYPE)
-      .map((entry) => toMetadata(entry.data ?? {}))
-      .filter((entry): entry is WorkspaceMetadata => entry !== undefined)
-      .at(-1);
-    return { header: header as SessionHeader, ...(metadata ? { metadata } : {}) };
+    let header: SessionHeader | undefined;
+    let metadata: WorkspaceMetadata | undefined;
+    // Check every JSON line, but do not retain messages or tool output while we look for the last binding.
+    for (const line of content.split("\n")) {
+      if (!line) continue;
+      const entry: { type?: string; cwd?: unknown; customType?: unknown; data?: ParsedWorkspaceMetadata } =
+        JSON.parse(line);
+      if (!header) {
+        if (entry.type !== "session" || typeof entry.cwd !== "string") return undefined;
+        header = entry as SessionHeader;
+      } else if (entry.type === "custom" && entry.customType === WORKSPACE_SESSION_TYPE) {
+        metadata = toMetadata(entry.data ?? {}) ?? metadata;
+      }
+    }
+    return header ? { header, ...(metadata ? { metadata } : {}) } : undefined;
   } catch {
     return undefined;
   }
@@ -191,6 +186,7 @@ export class PiSessionStore implements SessionStore {
   }
 
   async create(metadata: WorkspaceMetadata): Promise<string> {
+    const { SessionManager } = await import("@earendil-works/pi-coding-agent");
     const manager = SessionManager.create(metadata.cwd, this.sessionDir);
     const path = await ensurePersisted(manager);
     const persisted = SessionManager.open(path);
@@ -202,6 +198,7 @@ export class PiSessionStore implements SessionStore {
   }
 
   async fork(source: string, metadata: WorkspaceMetadata): Promise<string> {
+    const { SessionManager } = await import("@earendil-works/pi-coding-agent");
     const manager = SessionManager.forkFrom(source, metadata.cwd, this.sessionDir);
     const path = await ensurePersisted(manager);
     const persisted = SessionManager.open(path);
@@ -215,6 +212,7 @@ export class PiSessionStore implements SessionStore {
   async bind(session: string, expected: WorkspaceMetadata): Promise<boolean> {
     const current = await readWorkspaceSession(session);
     if (!current || (await canonicalPath(current.header.cwd)) !== (await canonicalPath(expected.cwd))) return false;
+    const { SessionManager } = await import("@earendil-works/pi-coding-agent");
     if (current.metadata) {
       if (!(await workspaceMetadataMatches(current.metadata, expected))) return false;
       try {
@@ -245,6 +243,7 @@ export class PiSessionStore implements SessionStore {
     )
       return false;
     try {
+      const { SessionManager } = await import("@earendil-works/pi-coding-agent");
       SessionManager.open(session).appendCustomEntry(WORKSPACE_SESSION_TYPE, expected);
     } catch {
       return false;

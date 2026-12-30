@@ -532,14 +532,9 @@ export function staleWorkspaceTarget(status: WorkspaceStatus): NonNullable<Retur
 }
 
 export async function picker(service: WorkspaceService, ctx: ExtensionCommandContext): Promise<void> {
-  const statuses = await service.list();
+  const statuses = await service.list({ forPicker: true });
   const active = statuses.filter((status) => status.active);
-  const candidates = statuses.filter((status) => !status.active && !status.stale);
-  const blocked =
-    candidates.length > 0 ? await service.activationBlockers(statuses, candidates, false) : new Set<string>();
-  const selectable = statuses.filter(
-    (status) => !status.active && (status.stale || !blocked.has(status.record.branch)),
-  );
+  const selectable = statuses.filter((status) => !status.active);
   if (active.length > 0) ctx.ui.notify(`Active workspaces: ${activeWorkspaceText(active)}`, "info");
   const newAction = "New workspace…";
   const promoteAction = "Promote current workspace…";
@@ -946,11 +941,11 @@ export default function workspaceExtension(pi: ExtensionAPI, options: WorkspaceE
         pi.appendEntry(WORKSPACE_SESSION_NAME_TYPE, { branch: metadata.branch });
       }
       pi.appendEntry(WORKSPACE_SESSION_TYPE, metadata);
-      const record = await service.registerCurrent(session, true);
+      const record = await service.registerCurrent(session, true, { state, metadata });
       if (!record) return;
       owned = { branch: record.branch, cwd: record.cwd, session: record.session };
       registerPrLinkTool(true);
-      if (await service.git.isManagedWorktree(record.cwd)) {
+      if (await service.git.isManagedWorktree(record.cwd, state)) {
         pmRoot = await managedWorkspacePmRoot(service, record.cwd);
         if (!pmRoot) ctx.ui.notify("Workspace PM repository is unavailable; PM guidance is disabled.", "warning");
       }

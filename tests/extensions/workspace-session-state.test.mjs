@@ -540,6 +540,25 @@ test("stale claims and Git mutation locks admit one concurrent owner", async () 
   }
 });
 
+test("a mutation can recover from a temporary ref conflict but cannot succeed with a stuck lock", async (t) => {
+  const root = await repository();
+  t.after(() => removeRepository(root));
+  const service = new WorkspaceService(root);
+  const state = await service.state();
+  const update = service.git.updateRef.bind(service.git);
+  let conflicts = 1;
+  t.mock.method(service.git, "updateRef", async (ref, value, old) => {
+    if (ref === state.mutationLockRef && value === undefined && conflicts-- > 0) return false;
+    return update(ref, value, old);
+  });
+  await state.withMutationLock(async () => undefined);
+  assert.equal(await service.git.refOid(state.mutationLockRef), undefined);
+
+  conflicts = Infinity;
+  await assert.rejects(state.withMutationLock(async () => undefined));
+  assert.ok(await service.git.refOid(state.mutationLockRef));
+});
+
 test("Git mutation locks reject a separate Node process", async () => {
   const root = await repository();
   const stateUrl = new URL("../../extensions/workspace/state.ts", import.meta.url).href;
@@ -1031,6 +1050,17 @@ test("workspace config snapshots preserve branch case, multiline values, and dup
   }
 });
 
+test("a large workspace config batch preserves UTF-8 across process output chunks", async (t) => {
+  const root = await repository();
+  t.after(() => removeRepository(root));
+  const state = await new WorkspaceService(root).state();
+  const description = "東京".repeat(40_000);
+  await writeFile(join(state.commonDir, "config"), `\n[branch "main"]\n\tpi-workspace-description = ${description}\n`, {
+    flag: "a",
+  });
+  assert.equal((await state.getWorkspaceLabels("main")).description, description);
+});
+
 test("workspace listing validates session metadata from its existing snapshot", async () => {
   const root = await repository();
   try {
@@ -1065,6 +1095,18 @@ test("workspace listing validates session metadata from its existing snapshot", 
   }
 });
 
+test("workspace listing defers to Git when the case of a loose ref differs from the binding", async (t) => {
+  const root = await repository();
+  t.after(() => removeRepository(root));
+  git(root, "branch", "feature");
+  const service = new WorkspaceService(root);
+  await mapWorkspace(service, new FakeSessions(root), "Feature", root);
+  // The same ref can resolve on a case-insensitive volume but not on a case-sensitive one.
+  const exists = gitSucceeds(root, "rev-parse", "--verify", "--quiet", "refs/heads/Feature");
+  const [status] = await service.list();
+  assert.equal(status.stale, !exists);
+});
+
 test("workspace listing keeps malformed session JSON stale", async () => {
   const root = await repository();
   try {
@@ -1074,17 +1116,22 @@ test("workspace listing keeps malformed session JSON stale", async () => {
       parallel: true,
       switchSession: switcher([]),
     });
-    await writeFile(created.record.session, '{"type":"session","cwd":"/repo"}\nnot-json\n');
+    const state = await service.state();
+    await state.releaseLease(created.record);
+    // A valid binding before a truncated entry must not make the history safe to resume.
+    await writeFile(created.record.session, '{"type":"message"', { flag: "a" });
 
     const status = (await service.list()).find((entry) => entry.record.branch === created.record.branch);
-
     assert.equal(status?.stale, true);
+    await assert.rejects(resolveLaunch(["--expect-session", created.record.session, created.record.branch], root));
+    assert.equal(await state.readLease(created.record.session), undefined);
+    assert.equal(await state.getConfig(state.sessionKey(created.record.branch)), created.record.session);
   } finally {
     await removeRepository(root);
   }
 });
 
-test("the local picker enumerates workspace records once and keeps Git reads linear", async (t) => {
+test("the local picker shares checkout checks and skips status for blocked or active rows", async (t) => {
   const root = await repository();
   try {
     class CountingSessions extends PiSessionStore {
@@ -1121,7 +1168,7 @@ test("the local picker enumerates workspace records once and keeps Git reads lin
             if (args[0] === "rev-parse" && args[1] === "--show-toplevel") pathQueries++;
             if (args[0] === "rev-parse" && args[1] === "--git-common-dir") commonDirFallbackQueries++;
             if (args[0] === "symbolic-ref") branchQueries++;
-            if (args[0] === "rev-parse" && args[1] === "--verify" && args[2] === "--quiet") localBranchQueries++;
+            if (args[0] === "for-each-ref") localBranchQueries++;
             if (args[0] === "status") statusQueries++;
           }
           return nodeRunner.run(command, args, options);
@@ -1172,15 +1219,21 @@ test("the local picker enumerates workspace records once and keeps Git reads lin
 
     assert.equal(choices.length, 2, "an active session blocks the other bindings to its checkout");
     assert.equal(workspaceQueries, 1, "one NUL-delimited config query reads all workspace keys");
-    assert.equal(worktreeQueries, 3, "the picker discovers worktrees once for listing and twice for blocker targets");
-    assert.equal(pathQueries, 2, "repository paths are discovered once for listing and once for blocker targets");
-    assert.equal(branchQueries, count, "each checkout branch is read once");
-    assert.equal(localBranchQueries, count, "each local branch binding is checked once");
-    assert.equal(statusQueries, count);
+    assert.equal(worktreeQueries, 1, "the picker uses the same checkout list for blockers");
+    assert.equal(pathQueries, 1);
+    assert.equal(branchQueries, 1, "the bindings share one checkout");
+    assert.equal(localBranchQueries, 1, "one local ref query checks the bindings");
+    assert.equal(statusQueries, 0, "none of these rows can show a dirty flag");
     assert.equal(sessions.validations, 0, "workspace listing does not parse each session a second time");
     assert.equal(sessions.snapshotValidations, count, "each session uses its parsed list snapshot once");
-    assert.equal(gitCalls, 3 * count + 8 + commonDirFallbackQueries, `measured Git calls: ${gitCalls} for ${count} records`);
-    t.diagnostic(`${count} workspaces: ${gitCalls} Git processes, ${workspaceQueries} config query, ${worktreeQueries} worktree reads, ${pathQueries} path discoveries, ${branchQueries} branch reads, ${sessions.snapshotValidations} session snapshots, ${sessions.validations} session reparses.`);
+    assert.ok(gitCalls <= 6 + commonDirFallbackQueries, `measured Git calls: ${gitCalls} for ${count} records`);
+    t.diagnostic(`${count} workspaces: ${gitCalls} Git processes, ${sessions.snapshotValidations} session snapshots, ${sessions.validations} session reparses.`);
+
+    await writeFile(join(root, "untracked"), "dirty\n");
+    const statuses = await service.list();
+    assert.equal(statuses.length, count, "the CLI list still includes blocked and active rows");
+    assert.ok(statuses.every((status) => status.dirty));
+    assert.equal(statusQueries, 1, "all rows show the live status of the same checkout");
   } finally {
     await removeRepository(root);
   }

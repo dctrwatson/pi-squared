@@ -9,6 +9,7 @@ export interface RepositoryPaths {
   commonDir: string;
   primaryCwd: string;
   currentCwd: string;
+  worktrees: readonly Worktree[];
 }
 
 async function existingPath(path: string): Promise<boolean> {
@@ -76,18 +77,21 @@ export class GitRepository {
   }
 
   async paths(): Promise<RepositoryPaths> {
-    const topLevel = await this.run(["rev-parse", "--show-toplevel"]);
-    const formattedCommonDir = await this.tryRun(["rev-parse", "--path-format=absolute", "--git-common-dir"]);
+    const [topLevel, formattedCommonDir, worktrees] = await Promise.all([
+      this.run(["rev-parse", "--show-toplevel"]),
+      this.tryRun(["rev-parse", "--path-format=absolute", "--git-common-dir"]),
+      this.worktrees(),
+    ]);
     const commonDirValue = formattedCommonDir.ok
       ? formattedCommonDir.stdout.trim()
       : await this.run(["rev-parse", "--git-common-dir"]);
-    const worktrees = await this.worktrees();
     const primary = worktrees[0];
     if (!primary) throw new WorkspaceError("Git did not report a primary checkout");
     return {
       commonDir: await canonicalPath(resolve(topLevel, commonDirValue)),
       primaryCwd: await canonicalPath(primary.cwd),
       currentCwd: await canonicalPath(topLevel),
+      worktrees,
     };
   }
 
@@ -281,8 +285,12 @@ export class GitRepository {
     return (await this.worktrees()).find((worktree) => worktree.branch === branch);
   }
 
-  async isManagedWorktree(cwd: string): Promise<boolean> {
-    const [resolved, paths] = await Promise.all([canonicalPath(cwd), this.paths()]);
+  async isManagedWorktree(
+    cwd: string,
+    knownPaths?: Pick<RepositoryPaths, "commonDir" | "primaryCwd">,
+  ): Promise<boolean> {
+    const resolved = await canonicalPath(cwd);
+    const paths = knownPaths ?? (await this.paths());
     const workspace = dirname(resolved);
     const root = dirname(workspace);
     return (

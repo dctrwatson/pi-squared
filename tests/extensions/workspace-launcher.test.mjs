@@ -285,8 +285,12 @@ console.log(JSON.stringify({
       PATH: `${fakeBin}:${process.env.PATH ?? ""}`,
       PI_CODING_AGENT_DIR: agentDir,
       OSC7577_TOKEN: "test-terminal-token",
+      PIW_LEASE_PID: String(process.pid), // The CLI must not claim its parent's lease.
     };
-    const piArgs = ["--no-extensions", "-e", "./review extension.ts", "-t", "read,grep", "--no-approve"];
+    const piArgs = [
+      "--no-extensions", "-e", "./review extension.ts", "-t", "read,grep", "--no-approve",
+      "--", "", "line 1\nline 2", "literal $HOME * ' `quote`",
+    ];
     const launch = (args, cwd = root) => spawnSync(piw, ["--profile", "review", ...args, "--", ...piArgs], {
       cwd,
       env,
