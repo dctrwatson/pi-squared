@@ -1,5 +1,5 @@
 ---
-name: address-pr-feedback
+name: revise-pr
 description: Address GitHub PR feedback end to end. Inspect reviews, make scoped fixes, publish approved changes, and reply. Do not use for analysis or reply drafts alone.
 compatibility: Requires Bash 5.3+, git, jq, GitHub CLI (`gh`), and a same-repository GitHub PR checkout on macOS or Linux.
 ---

@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 
 const repoRoot = resolve(import.meta.dirname, "../..");
-const skillDir = join(repoRoot, "skills/address-pr-feedback");
+const skillDir = join(repoRoot, "skills/revise-pr");
 const scripts = join(skillDir, "scripts");
 const realGit = execFileSync("which", ["git"], { encoding: "utf8" }).trim();
 
