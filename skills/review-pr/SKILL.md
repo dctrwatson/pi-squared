@@ -58,10 +58,13 @@ and the updated recommendation.
 Answer the user's question first. Link the PR and reviewed commit. For a merge decision, recommend one of:
 
 - **Approve:** No material blockers. Non-blocking feedback can remain.
-- **Withhold approval:** A material question or check remains open. State what would resolve it.
+- **No change:** Leave the review state as is. If a material question or check remains open, state what would resolve it.
 - **Request changes:** A confirmed defect requires a change before merge.
 
-Give findings stable numbers. List the most severe first. Link the affected lines and explain the failure scenario,
+Use the review decision to show whether a change is required before merge. Write plain comments without priority
+labels such as `[P1]`. Use `nit:` only for trivial preferences.
+
+Give findings stable numbers in the report. List the most severe first. Link the affected lines and explain the failure scenario,
 evidence, and impact. Distinguish new defects from existing behavior. Separate merge blockers from rollout prerequisites,
 questions, and optional improvements. State when there are no findings. Identify material limits on verification.
 

@@ -7,11 +7,11 @@ use only the requested action:
 
 | Request | GitHub review event |
 |---|---|
-| Post feedback or leave comments | `COMMENT` |
+| Post feedback or leave comments with no change to the vote | `COMMENT` |
 | Respond to a question or comment | None. Reply in the original discussion. |
 | Approve, with or without comments | `APPROVE` |
 | Request changes | `REQUEST_CHANGES` |
-| Withhold approval or skip | None. Comment only if separately requested. |
+| No change, withhold approval, or skip | None. Comment only if separately requested. |
 
 Do not infer a vote from the severity of a finding. Do not substitute approval for dismissal of a prior review.
 Replies, thread resolution, CI triggers, and merges need separate authorization.
