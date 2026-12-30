@@ -4,7 +4,7 @@ Pi children receive concise instructions from [completion.ts](completion.ts). Th
 
 ## Final report
 
-Call `subagent_report` once when the assigned request is finished. Do not continue the task after reporting. This child-only tool accepts:
+End each request with one `subagent_report` call. Call it alone, even for a one-line follow-up. Plain text alone does not complete the run. This child-only tool accepts:
 
 - `outcome`: `completed`, `failed`, or `blocked`.
 - `summary`: A nonempty concise task summary.
@@ -55,7 +55,7 @@ No reproduction does not show no bug. Exit 137 alone does not establish OOM. A l
 
 ## Follow-up and progressive disclosure
 
-Return only requested sections or new evidence, changes, and validation, with material limits. Do not repeat the full investigation or completed work. A completed detail request does not resolve an earlier blocker without new evidence.
+A follow-up can ask for clarification or evidence without a new assignment. Answer from retained evidence when possible. Return only the requested detail or new evidence, changes, and validation, with material limits. Do not repeat completed work. A completed detail request does not resolve an earlier blocker without new evidence.
 
 For extensive results, return a decisive overview and numbered section index. Keep key findings, constraints, negative knowledge, and validation limits in the overview. If further sections remain, put this marker first in `result`, after blocker lines if blocked:
 
@@ -69,4 +69,4 @@ Each parent `wait` response or automatic result batch has a 16 KiB and 400-line 
 
 Blocked, failed, interrupted, incomplete, deferred, and `DETAILS_AVAILABLE` one-shots retain task context. A deferred report does not prevent cleanup of other one-shots. Keep the child until the parent has the required evidence. A normal task or persistent child does not stop merely because it returned a report. Repeatable waits do not rerun work or charge usage again. Parent details contain bounded run references and summaries, not unlimited report history.
 
-These are transport and delivery limits, not work budgets. There are no automatic worktrees or sandbox boundaries. Give each child a small normal dispatch with its scope and project instructions, not a full transcript. Reload or restart existing child processes to apply changed system guidance.
+These are transport and delivery limits, not work budgets. There are no automatic worktrees or sandbox boundaries. Give each child a small normal dispatch with its scope and project instructions, not a full transcript. Use `/reload` in the parent after you change the shared completion guidance. To use a changed persona, also create a new child. A retained child keeps its original persona.

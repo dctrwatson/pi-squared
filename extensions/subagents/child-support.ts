@@ -11,8 +11,8 @@ export default function childSupport(pi: ExtensionAPI): void {
   pi.registerTool({
     name: SUBAGENT_REPORT_TOOL_NAME,
     label: "Subagent report",
-    description: "Submit the final task report. Put the exact requested output in result. Call this tool alone, last.",
-    promptGuidelines: ["Finish each task with subagent_report. Use result for the exact requested output format."],
+    description: "End every request, including follow-ups. Put exact output in result. Call this tool alone, last.",
+    promptGuidelines: ["Finish each request with subagent_report, even for a short answer."],
     parameters: SubagentReportSchema,
     exposure: "model-only",
     executionMode: "sequential",

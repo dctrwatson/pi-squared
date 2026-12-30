@@ -12,18 +12,18 @@ Select by the delegated output, not by tool use or the full user request. List u
 
 | Output | Persona | Limits |
 | --- | --- | --- |
-| Relevant evidence and source locations | `explorer` | No diagnosis, option comparisons, recommendations, edits, or state-changing workflows. |
+| Factual answers, code paths, and source locations | `explorer` | Inspection only. No diagnosis, evaluation of options, or recommendations. |
 | Independent diagnosis, option comparison, or recommendation | `analyst` | No edits, tests, state changes, or final decisions. |
-| Actionable implementation defects | `reviewer` | No fixes, edits, or test execution. |
-| Testability, coverage, or focused test results | `test-analyst` | Focused tests allowed; no edits. |
-| Documentation defects for current behavior | `doc-auditor` | No future designs, rewriting, or edits. |
-| Assigned implementation changes or state-changing workflow | `worker` | Explicit ownership; preserve concurrent work; validate. |
+| Actionable defects in a specific change | `reviewer` | Verify the target first. No proposed fixes, edits, or test execution. |
+| Testability, coverage, test cases, or focused test results | `test-analyst` | Focused tests allowed. No edits or snapshot updates. |
+| Documentation defects for current behavior | `doc-auditor` | Inspection only. No future designs or rewriting. |
+| Assigned implementation changes or state-changing workflow | `worker` | Explicit ownership. Preserve concurrent work and validate. |
 
-Use `explorer` to collect evidence. Use `analyst` for an independent assessment of a technical question. Give it the scope, constraints, and decision criteria. For an independent opinion, start with fresh context and omit your preferred answer. The primary agent evaluates the advice and retains the decision. Use `reviewer` for defects in an implementation and `test-analyst` for test coverage. Do not use `worker` for investigation alone.
+For example, ask `explorer` which retry setting takes precedence. Ask `analyst` whether to change that order. Give it the scope, constraints, and decision criteria. For an independent opinion, start with fresh context and omit your preferred answer. The primary agent makes the decision.
 
-For example, for an upgrade, ask `explorer` to locate local settings and upstream defaults. Ask `analyst` which settings to migrate, what could go wrong, and what evidence would change the recommendation.
+Give `reviewer` the intended diff or revisions. An unavailable target blocks review. Ask `test-analyst` which failures the tests would detect. Ask `doc-auditor` if the guide is accurate for its audience. A conflict with the code can indicate an implementation defect, not a documentation error.
 
-Give a worker its objective, acceptance criteria, owned files or responsibilities, constraints, and required validation. Normal dispatch text is sufficient; no separate ownership declaration is required.
+Do not assign a worker an investigation alone. Give it the objective, acceptance criteria, owned files or responsibilities, constraints, concurrent work, and required checks. Normal dispatch text is sufficient. You can ask the same worker about its work without assigning another change. A question does not grant permission to edit.
 
 Bundled initial settings:
 
@@ -70,10 +70,10 @@ subagent({
 subagent({
   action: "create",
   persona: "worker",
-  name: "auth-fix",
-  purpose: "Apply the assigned authentication fix",
-  context: "Own src/auth.ts and its focused test. Preserve concurrent changes. Validate the changed behavior.",
-  prompt: "Implement the assigned fix and run its focused test.",
+  name: "retry-fix",
+  purpose: "Preserve a retry count of zero",
+  context: "Own src/retry.ts and its unit test. Preserve concurrent changes and the default of three retries.",
+  prompt: "Make zero disable retries. Add a regression test and run the unit test file.",
 })
 // Use the returned run_id if you need to inspect or correct active work.
 subagent({ action: "inspect", id: "<run-id>", max_bytes: 3500 })
@@ -81,7 +81,7 @@ subagent({ action: "send", id: "<run-id>", prompt: "Use the newly supplied test 
 // Wait only if the required result has not arrived.
 subagent({ action: "wait", run_ids: ["<run-id>"] })
 // In a later turn, use the child name or ID for the next request.
-subagent({ action: "prompt", id: "auth-fix", prompt: "Validate the integration change." })
+subagent({ action: "prompt", id: "retry-fix", prompt: "Which assertion detects the regression?" })
 ```
 
 ### Start, wait, and cancel
@@ -172,7 +172,7 @@ subagent_report({
 })
 ```
 
-Only `outcome` and `summary` are required. Call once at task completion, then do not continue the task. Put exact JSON, ordered findings, citations, or other requested formats in `result`. The acknowledgement includes a SHA-256 digest and `structure checked, claims unverified`. It does not echo the report body. Structure is validated; the extension does not verify the truth of a claim. A completed review can find defects. An unrun required check is not a pass. Persona limits remain in effect.
+Only `outcome` and `summary` are required. Each request ends with one `subagent_report` call, including a short follow-up. Plain text alone does not complete a run. Put exact JSON, ordered findings, citations, or other requested formats in `result`. The acknowledgement includes a SHA-256 digest and `structure checked, claims unverified`. It does not echo the report body. Structure is validated; the extension does not verify the truth of a claim. A completed review can find defects. An unrun required check is not a pass. Persona limits remain in effect.
 
 For extensive reports, return a decisive overview and numbered section index. Put `DETAILS_AVAILABLE: <index>` first in `result` when sections remain, after `BLOCKED`/`NEEDS` if blocked, unless an exact format forbids it. Request named sections from the same child without repeating the task.
 
@@ -294,7 +294,7 @@ exited.
 
 ## Personas and child launch
 
-Bundled personas load from `extensions/subagents/personas/`. User personas in `~/.pi/agent/personas/` load afterward and override matching names. Reload after changes.
+Bundled personas load from `extensions/subagents/personas/`. User personas in `~/.pi/agent/personas/` load afterward and override matching names. The parent sees the description and context requirements. The Markdown body supplies the child system prompt. After a persona change, use `/reload` and create a new child. Retained children keep their original persona, even after restore.
 
 ```markdown
 ---

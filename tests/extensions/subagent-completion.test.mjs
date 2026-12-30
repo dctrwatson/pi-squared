@@ -12,7 +12,7 @@ function appendedSystemPrompt(args) {
 function occurrences(text, value) { return text.split(value).length - 1; }
 
 test("completion guidance stays within its byte budget", () => {
-  assert.ok(Buffer.byteLength(SUBAGENT_COMPLETION_GUIDANCE) <= 2_600);
+  assert.ok(Buffer.byteLength(SUBAGENT_COMPLETION_GUIDANCE) <= 1_800);
 });
 
 test("details marker parser accepts only a leading section index", () => {
