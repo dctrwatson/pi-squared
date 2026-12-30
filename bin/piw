@@ -22,8 +22,14 @@ try {
     // Keep the lease PID. Pass arguments to Pi without shell expansion.
     process.execve("/usr/bin/env", ["env", "pi", "--session", plan.session, ...plan.args], process.env);
   } else if (plan.action === "prune") {
-    if (plan.pruned.length === 0) console.log("No workspace was pruned.");
-    for (const branch of plan.pruned) console.log(`Pruned ${branch}.`);
+    if (plan.wouldPrune !== undefined) {
+      if (plan.wouldPrune.length === 0) console.log("No workspace would be pruned.");
+      for (const branch of plan.wouldPrune) console.log(`Would prune ${branch}.`);
+    } else {
+      if (plan.pruned.length === 0) console.log("No workspace was pruned.");
+      for (const branch of plan.pruned) console.log(`Pruned ${branch}.`);
+      for (const { branch, path } of plan.retainedPm ?? []) console.log(`Kept PM data for ${branch} at ${path}`);
+    }
     for (const entry of plan.skipped) console.log(`Skipped ${entry.branch}: ${entry.reason}.`);
   } else {
     process.stdout.write(plan.output);

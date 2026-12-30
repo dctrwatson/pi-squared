@@ -5,11 +5,11 @@ description: Use when work depends on or changes durable workspace records, or w
 
 # Workspace PM
 
-Use `../pm` from the active workspace source directory. It is a separate Git repository. This skill grants no write, commit, or lifecycle authority. Use one assigned PM writer. Read-only and source-only helpers propose updates to the parent. The parent integrates durable findings.
+Use the `Active workspace PM` path for reads and Git commands. It is a separate Git repository. In an adopted worktree, `../pm/` is a batch tool alias only. This skill grants no write, commit, or lifecycle authority. Use one assigned PM writer. Read-only and source-only helpers propose updates to the parent. The parent integrates durable findings.
 
-- Before work that depends on records, read `../pm/README.md` if present and the relevant records together. Reuse them until they change.
+- Before work that depends on records, read the PM `README.md` if present and the relevant records together. Reuse them until they change.
 - At a milestone, review round, or handoff, record changes to requirements, plans, tasks, status, decisions and rationale, or research. Skip routine progress. Link to commits and PRs instead of copying their contents. Save blockers, decisions, and open risks before a pause or handoff.
-- Prefer one existing record. Add a short Markdown file only when necessary. Batch related `edit` or `write` operations with `../pm/<file>` paths.
+- Prefer one existing record. Add a short Markdown file only when necessary. From the source root, batch related `edit` or `write` operations with `../pm/<file>` paths.
 - Review the PM diff once per checkpoint. When authorized, commit owned PM changes together, separately from source. Otherwise report them to the parent.
 - Keep code and deliverable documentation in the source repository. Do not store transient reasoning, conversations, logs, or secrets in PM.
 

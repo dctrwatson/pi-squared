@@ -9,7 +9,6 @@ import {
   WorkspaceService,
   parseCommandWords,
   parseNewWorkspace,
-  parseWorkspaceMerge,
   parseWorkspaceTarget,
 } from "../../extensions/workspace/core.ts";
 import { GitRepository } from "../../extensions/workspace/git.ts";
@@ -17,7 +16,7 @@ import { NodeProcessRunner } from "../../extensions/workspace/process.ts";
 import { stableHash } from "../../extensions/workspace/state.ts";
 import { PiSessionStore, samePullRequests, workspaceMetadata } from "../../extensions/workspace/sessions.ts";
 import { WORKSPACE_LAUNCH_CAPABILITIES, formatWorkspaceList, parseLauncherArguments, resolveLaunch, validateForwardedPiArguments } from "../../extensions/workspace/launcher.ts";
-import workspaceExtension, { CREATE_WORKSPACE_TOOL, WORKSPACE_MERGE_FINALIZE_TOOL, WORKSPACE_PM_SKILL_PATH, handleWorkspace, picker, staleWorkspaceTarget } from "../../extensions/workspace/index.ts";
+import workspaceExtension, { CREATE_WORKSPACE_TOOL, WORKSPACE_PM_SKILL_PATH, handleWorkspace, picker, staleWorkspaceTarget } from "../../extensions/workspace/index.ts";
 
 function git(cwd, ...args) {
   return execFileSync("git", args, { cwd, encoding: "utf8" }).trim();
@@ -171,14 +170,12 @@ export {
   dirname,
   parseCommandWords,
   parseNewWorkspace,
-  parseWorkspaceMerge,
   parseWorkspaceTarget,
   stableHash,
   parseLauncherArguments,
   formatWorkspaceList,
   workspaceExtension,
   CREATE_WORKSPACE_TOOL,
-  WORKSPACE_MERGE_FINALIZE_TOOL,
   handleWorkspace,
   spawnSync,
   utimes,

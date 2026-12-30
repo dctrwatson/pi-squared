@@ -46,6 +46,8 @@ test("piw help has separate command forms, defaults, options, and examples", asy
   assert.match(plan.output, /\n  piw --current \[launch options\]/);
   assert.match(plan.output, /\n  piw new <branch>/);
   assert.match(plan.output, /\n  piw describe \[branch\] <label options>/);
+  // The usage line shows the supported command syntax.
+  assert.match(plan.output, /^  piw prune \[--dry-run\]$/m);
   assert.match(plan.output, /List workspaces \(does not start Pi\):/);
   assert.match(plan.output, /Inside a Git worktree: list this repository's workspaces/);
   assert.match(plan.output, /Outside a Git worktree: list all known workspaces/);
@@ -96,6 +98,37 @@ test("piw forwards help after -- to Pi", () => {
       parallel: false, current: true, piArgs: [flag],
     });
   }
+});
+
+test("piw reserves its --dry-run option for prune", () => {
+  assert.deepEqual(parseLauncherArguments(["prune"]), { parallel: false, prune: true, piArgs: [] });
+  for (const args of [["prune", "--dry-run"], ["--dry-run", "prune"]]) {
+    assert.deepEqual(parseLauncherArguments(args), { parallel: false, prune: true, dryRun: true, piArgs: [] });
+  }
+  for (const args of [[], ["--list"], ["--current"], ["feature"], ["new", "feature"], ["describe", "--name", "Feature"]]) {
+    assert.throws(() => parseLauncherArguments([...args, "--dry-run"]), { name: "WorkspaceError" });
+  }
+  for (const args of [
+    ["--dry-run", "--dry-run"], ["--dry-run=true"], ["--worktree"], ["--local"], ["--current"], ["feature"],
+    ["--profile", "review"], ["--expect-session", "session.jsonl"], ["--"], ["--", "--dry-run"],
+  ]) {
+    assert.throws(() => parseLauncherArguments(["prune", ...args]), { name: "WorkspaceError" });
+  }
+  assert.deepEqual(parseLauncherArguments(["--current", "--", "--dry-run"]), {
+    parallel: false, current: true, piArgs: ["--dry-run"],
+  });
+});
+
+test("piw forwards dry-run and preserves the service result in the prune plan", async (t) => {
+  const skipped = [{ branch: "active", reason: "Active lease" }];
+  const dryRun = { pruned: [], wouldPrune: ["feature"], skipped };
+  const realRun = { pruned: ["feature"], skipped, retainedPm: [{ branch: "feature", path: "/pm/feature" }] };
+  const prune = t.mock.method(WorkspaceService.prototype, "prune", async (options) =>
+    options?.dryRun ? dryRun : realRun,
+  );
+  assert.deepEqual(await resolveLaunch(["prune", "--dry-run"]), { action: "prune", ...dryRun });
+  assert.deepEqual(await resolveLaunch(["prune"]), { action: "prune", ...realRun });
+  assert.deepEqual(prune.mock.calls.map(({ arguments: args }) => args), [[{ dryRun: true }], []]);
 });
 
 test("piw --current uses the current branch without gh", async () => {

@@ -34,6 +34,7 @@ export interface WorkspaceRecord extends WorkspaceLabels {
   branch: string;
   baseBranch?: string;
   baseOid?: string;
+  worktreeId?: string;
   session: string;
   cwd: string;
   prs?: PullRequest[];
@@ -69,6 +70,7 @@ export interface Worktree {
   cwd: string;
   branch?: string;
   detached: boolean;
+  locked?: boolean;
 }
 
 export interface WorkspaceStatus {
@@ -96,43 +98,9 @@ export interface WorkspaceLaunchCandidate {
 
 export interface PruneResult {
   pruned: string[];
+  wouldPrune?: string[];
+  retainedPm?: Array<{ branch: string; path: string }>;
   skipped: Array<{ branch: string; reason: string }>;
-}
-
-export type WorkspaceMergeMode = "ff" | "squash";
-
-export interface WorkspaceMergeOptions {
-  base: string;
-  mode: WorkspaceMergeMode;
-}
-
-export interface WorkspaceMergePlan extends WorkspaceMergeOptions {
-  operationId: string;
-  source: string;
-  sourceCwd: string;
-  sourceOid: string;
-  primaryCwd: string;
-  session: string;
-  baseOid: string;
-  recoveryRef: string;
-}
-
-export interface WorkspaceMergeResult {
-  source: string;
-  base: string;
-  baseOid: string;
-  session: string;
-}
-
-export interface WorkspaceMergeCleanup extends WorkspaceMergeResult {
-  phase: "prepared" | "merged";
-  sourceCwd: string;
-  sourceOid: string;
-  initialSourceOid: string;
-  primaryCwd: string;
-  preMergeBaseOid: string;
-  recoveryRef: string;
-  finalRecoveryRef?: string;
 }
 
 export interface PullRequestDivergence {

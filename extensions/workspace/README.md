@@ -1,16 +1,26 @@
 # Workspace extension
 
-Use this extension to bind a Git branch to one Pi session. A workspace can also have pull request links and a managed Git worktree.
+Use this extension to bind a Git branch to one Pi session. Use `piw new <branch>` to start a workspace, or run `/ws adopt` in an existing linked worktree. Both give you a session lease, GitHub PR links, and a separate Git repository for project records (PM).
 
 Install this package as a global Pi package. Put `bin/piw` on your `PATH`. The launcher requires the workspace extension.
+
+## From a plain Pi session to a workspace
+
+1. Start `pi` at the root of a linked Git worktree, for example after `gwt feature/example`. Work as usual. Pi does not create workspace records.
+2. After you send a message, run `/ws adopt` to keep this conversation and enable workspace features. You do not need to commit, stash, switch directories, or restart Pi. The command does not fork the session or change the index or files. It initializes an empty PM repository. It does not create plans or logs.
+3. Resume with `piw --current` in the worktree or `piw <branch>` from the primary checkout. Ask Pi to link the branch's PR if it is not already linked.
+4. Merge the PR on GitHub. Close Pi and return to the primary checkout. Run `piw prune --dry-run`, then `piw prune` to remove eligible worktrees. Keep the PM path that `piw` prints.
+
+Adoption requires a saved conversation on a local branch. It refuses a primary or detached checkout, a conflicting lease, or a different saved conversation on the branch. You can repeat the command in the same conversation. You can also adopt a worktree after you start its bound session with `piw --current`. A binding alone does not give Pi permission to remove an ordinary worktree.
 
 ## Commands
 
 - `/workspace` and `/ws` open the local workspace picker.
 - `/ws <branch>` switches to a local branch workspace.
-- `/ws branch:<branch>` forces a local branch target. Use it for a branch named `new`, `describe`, `prune`, or a pull request number.
+- `/ws branch:<branch>` forces a local branch target. Use it for a branch named `adopt`, `new`, `describe`, `merge`, `prune`, or a pull request number.
+- `/ws adopt` binds the current conversation to its linked worktree and enables PM.
 - `/ws <number>`, `/ws #<number>`, and `/ws <pull-request-url>` open a GitHub pull request workspace. URLs can end in `/files`, `/commits`, `/checks`, or `/conversation`.
-- `/ws <target> --worktree` and `/ws --worktree <target>` use a managed worktree when the target is not already in one.
+- `/ws <target> --worktree` and `/ws --worktree <target>` request a separate worktree. They do not adopt an existing linked checkout.
 - `/ws --worktree` promotes the clean, non-`main` primary workspace into a managed worktree. Pi forks its session for the new working directory.
 - `/ws new` starts a fresh Pi session and binds it to the current branch workspace. It replaces the branch's saved workspace-session binding.
 - `/ws new <branch>` creates a branch in a managed worktree and switches the current Pi session.
@@ -18,9 +28,7 @@ Install this package as a global Pi package. Put `bin/piw` on your `PATH`. The l
 - `/ws new <branch> --name <text> --description <text>` sets optional workspace labels as it creates the branch. You can use either label on its own.
 - `/ws new <branch> --no-worktree` creates the branch in the primary checkout instead. The explicit `--worktree` option remains supported.
 - `/ws describe [branch] --name <text> --description <text>` updates labels for an existing workspace on a local branch. You can use either label on its own. The branch must already have workspace state; this command does not create a workspace. If you omit `branch`, the command uses the current branch. Use an empty quoted value, such as `--name ""`, to clear a label. This command does not launch or switch Pi. It does not change sessions or leases.
-- `/ws merge <base-branch>` asks Pi to group the work into logical commits, run checks, fast-forward the base branch, and remove the managed workspace.
-- `/ws merge <base-branch> --squash` creates one commit on the base branch before it removes the managed workspace.
-- `/ws prune` removes inactive managed workspaces when their remote branch no longer exists or their work is integrated into the recorded local base branch.
+- `piw prune [--dry-run]` checks GitHub and removes eligible worktrees in the local repository. It does not start Pi.
 - `piw` and `piw --list` show workspace status without starting Pi. Inside a Git worktree, they list local workspaces. Outside one, they list all known workspaces.
 - `piw --global` lists all known workspaces. `piw --local` requires a Git worktree and lists only its workspaces.
 - `piw --current` starts Pi on the branch in the current checkout.
@@ -33,11 +41,11 @@ Workspace names and descriptions identify purpose. They do not change branch ide
 
 Local and global `piw` lists include a `NAME` column when a listed workspace has a name and a `DESCRIPTION` column when a listed workspace has a description. Each column appears only when at least one listed workspace has that label.
 
-Run `/workspace --help` or `/ws -h` to show runtime syntax. Both aliases accept either exact help flag. Help does not open the picker. Argument completion offers `new`, `describe`, `merge`, `prune`, and `--worktree`. It also offers local branch and known pull request targets, valid `new`, `describe`, and `merge` options, and local `--from` refs. It does not complete label values as branches or refs. Type `branch:` to complete an explicit local branch target. Completion uses local Git and workspace state only.
+Run `/workspace --help` or `/ws -h` to show runtime syntax. Both aliases accept either exact help flag. Help does not open the picker. Argument completion offers `new`, `adopt`, `describe`, and `--worktree`. It also offers local branch and known pull request targets, valid `new` and `describe` options, and local `--from` refs. It does not complete label values as branches or refs. Type `branch:` to complete an explicit local branch target. Completion uses local Git and workspace state only.
 
-Without `--from`, `/ws new <branch>` and `piw new <branch>` use only `refs/heads/main`. They fail when that local branch is absent. They do not fetch or use `origin/main`. The workspace records the local base branch and its initial commit for merge checks.
+Without `--from`, `/ws new <branch>` and `piw new <branch>` use only `refs/heads/main`. They fail when that local branch is absent. They do not fetch or use `origin/main`. The workspace records the local base branch and its initial commit.
 
-`/ws merge` is an agent workflow. Pi reviews the source work and commits it in logical groups. For the default mode, Pi rebases the source when necessary and the finalizer uses a fast-forward merge. With `--squash`, the finalizer creates the squash commit in a temporary worktree. Before it merges, the finalizer asks for confirmation. Pi saves recovery refs and cleanup state, merges the base, and requests shutdown. During shutdown, it removes the source worktree, PM directory or symlink, workspace binding, lease, local source branch, and recovery state. It preserves the Pi session file and an external PM worktree. If Pi exits before cleanup starts, run `/ws merge <base-branch>` again from the source workspace to resume it. The base branch must be clean and checked out in the primary checkout.
+`/ws merge` and `/ws prune` are retired. Pi does not merge branches or remove worktrees on exit. Use GitHub for merges and `piw prune` for cleanup.
 
 The picker reads local Git, session, and lease state only. It does not call `gh`. Active workspaces appear in a status message and are not choices. Picker rows and `piw` lists show PR numbers for tracked links and full URLs for references. When you select a stale workspace with tracked links, the picker shows a `/ws #N` repair command for each tracked link. These explicit commands can contact GitHub.
 
@@ -67,11 +75,11 @@ A PR that uses the workspace branch as its head in the same repository becomes a
 
 ## Prompt guidance
 
-When Pi owns a valid workspace, the extension appends stable coding guidance to the incoming system prompt. It limits work to agreed repositories, checkouts, and scope. A prepared workspace or tool access does not expand authority. It requires repository guidance and Git status before edits, protection for unrelated work, focused context retrieval, validation that meets repository requirements and fits the change, and reports of verified results and limits. It does not include a live branch, HEAD, Git status, assignment, time, or PM content. Plain Pi sessions receive no workspace guidance. Managed workspaces still expose the `workspace-pm` skill and the `Active workspace PM` hint.
+When Pi owns a valid workspace, the extension appends stable coding guidance to the incoming system prompt. It limits work to agreed repositories, checkouts, and scope. A prepared workspace or tool access does not expand authority. It requires repository guidance and Git status before edits, protection for unrelated work, focused context retrieval, validation that meets repository requirements and fits the change, and reports of verified results and limits. It does not include a live branch, HEAD, Git status, assignment, time, or PM content. Plain Pi sessions receive no workspace guidance. Workspaces with PM expose the `workspace-pm` skill and the `Active workspace PM` path. After adoption, the model can load the skill on the next turn. Pi adds the native `/skill:workspace-pm` command at the next resource discovery.
 
 The `workspace-pm` skill groups related updates at milestones, review rounds, and handoffs. It does not require a progress log. Save decisions, blockers, and unresolved risks before you pause or transfer work.
 
-With `agent-tools` loaded, batch `edit` and `write` accept `../pm/<file>` from the active managed workspace's source directory. See [batch path rules](../../docs/file-tools.md#batch-paths-and-commit-rules).
+With `agent-tools` loaded, batch `edit` and `write` accept `../pm/<file>` from the active workspace's source directory. In an adopted checkout this is a tool alias, not a filesystem path. Use the `Active workspace PM` path for `read`, shell commands, and Git. See [batch path rules](../../docs/file-tools.md#batch-paths-and-commit-rules).
 
 ## Launcher
 
@@ -91,7 +99,8 @@ piw new feature/example --from current
 piw new feature/example --from current --name "Auth review" --description "Review sign-in changes"
 piw describe feature/example --name "Auth review" --description "Review sign-in changes"
 piw describe feature/example --name "" # Clear the workspace name
-piw prune                   # Remove workspaces for deleted remote branches
+piw prune --dry-run         # Check eligibility without changing workspace state
+piw prune                   # Remove worktrees after GitHub confirms the merges
 piw --list                  # Use the same list scope as bare piw
 piw --current -- --model anthropic/claude-sonnet-4-5
 piw --profile custom feature/example -- --no-extensions -e /path/to/extension
@@ -158,12 +167,12 @@ The extension stores workspace bindings and labels in shared local Git config:
 - `branch.<branch>.pi-workspace-pr` is a list of canonical PR URLs. The extension stores one value per link in local Git config only.
 - `branch.<branch>.pi-workspace-base` is the local base branch when it is known.
 - `branch.<branch>.pi-workspace-base-oid` is the base commit at workspace creation.
-- `branch.<branch>.pi-workspace-merge-cleanup` is temporary recovery state after a workspace merge.
+- `branch.<branch>.pi-workspace-id` identifies a worktree that Pi created or that you adopted.
 - `pi-workspace.last` is the last branch name.
 
 Session headers and `pi-workspace` custom session metadata contain the detailed workspace validation data. Labels are branch config, not branch identity. Git branch rename moves branch-scoped config, including labels. Clearing a label removes its config value. `piw describe` and `/ws describe` update labels only; they do not launch or switch Pi, change a session name, or alter leases or sessions. Lease names use the central session path, so a rename keeps its live lease. New managed worktrees are at `<git-common-dir>/pi-workspaces/<12-character-branch-hash>/src`. The extension initializes an empty Git repository at the sibling `pm` path for durable project records. When `create_workspace` gets `pm`, that sibling path is a symlink to the specified existing PM worktree. While its workspace is active, the `workspace-pm` skill is available for plans, tasks, decisions, and related records. New workspaces need no Git exclude entry. Lease files remain below `<git-common-dir>/pi-workspaces/.state`. A private Git ref provides the operation lock.
 
-`/ws prune` and `piw prune` first check the recorded local base branch. They recognize a normal merge by Git ancestry. They recognize an exact squash merge by comparing the complete source patch with commits on the base branch. If local integration is not proven, they use `git ls-remote` to check each managed branch. They use its configured remote, `origin`, or the only configured remote. They skip active or dirty workspaces when neither local integration nor remote deletion is proven. Pruning removes the `src` worktree, its sibling `pm` repository or symlink, and the workspace binding. It preserves the local branch, Pi session, and any external PM worktree.
+Adoption puts PM in `<git-common-dir>/pi-workspaces/pm/<workspace-id>`. It does not use or change a sibling `pm` directory. Pi records the ID in the worktree's Git administration directory and in branch config. A replacement worktree at the same path does not inherit the ID. A plain Pi session with this extension in an existing workspace protects the checkout from pruning without taking its session lease.
 
 In a normal checkout, the Git common directory is `<repo>/.git`. Search tools that skip `.git` do not show managed workspaces when run from the primary checkout. Options such as `rg --hidden` can include these files. Search from the workspace's `src` directory to include its source files. `git clean -ffdx` from the primary checkout does not remove these workspaces.
 
@@ -175,6 +184,14 @@ Activation rejects a registered checkout whose directory is missing before it ch
 
 The extension refuses branch changes when the target checkout has staged, unstaged, untracked, dirty-submodule, merge, or rebase state. It does not stash. It does not reset a trusted PR branch without the explicit reset action. It uses `gh pr view` for explicit pull request targets and PR links. It uses `gh pr checkout` only for explicit pull request targets. GitHub CLI authentication and normal GitHub CLI behavior still apply.
 
+## Prune after PR merge
+
+`piw prune --dry-run` reports candidates and reasons for skipped workspaces without changing bindings, leases, worktrees, or PM. `piw prune` checks again. It uses `gh repo view` and `gh pr view` to verify the repository, branch, and merge state of every tracked PR. All tracked PRs must be merged. At least one merged head commit must match the current local tip. Reference links do not count. A local merge or a deleted remote branch is not proof of a PR merge.
+
+Prune skips the primary and current checkouts, ordinary worktrees, active sessions, locked or changed checkouts, dirty source or PM repositories, and uncertain state. Ignored source files also block removal. Move or remove them first. If another workspace links to a sibling PM repository, prune the dependent workspace first. If GitHub is unavailable, retry after you restore access. Pi leaves recovery data from older unfinished workspace merges for manual inspection.
+
+Prune removes only the Git worktree and workspace binding. It keeps the local branch and the session file. It keeps adopted PM in place and moves a local sibling PM repository to `<git-common-dir>/pi-workspaces/pm/<id>` when possible. If the sibling is a link, prune removes only the link. It prints the retained PM path.
+
 ## Limits
 
-The extension supports macOS and Linux. `launch_pi` requires macOS and Ghostty. `/ws` requires Pi TUI mode. It requires Git. It requires GitHub CLI only for explicit pull request targets and PR links. It cannot recover a lease when it cannot prove that the recorded local process has ended. Remove such state only after you verify that no Pi session owns the workspace.
+The extension supports macOS and Linux. `launch_pi` requires macOS and Ghostty. `/ws` requires Pi TUI mode. It requires Git. It requires GitHub CLI for explicit pull request targets, PR links, and prune checks. It cannot recover a lease when it cannot prove that the recorded local process has ended. Remove such state only after you verify that no Pi session owns the workspace.

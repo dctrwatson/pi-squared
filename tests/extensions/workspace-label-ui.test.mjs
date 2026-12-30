@@ -62,7 +62,7 @@ test("workspace label completions keep values out of branch and ref suggestions"
   const values = async (prefix) => (await command.getArgumentCompletions(prefix))?.map((item) => item.value) ?? null;
 
   assert.deepEqual(await values(""), [
-    "--help", "-h", "new", "describe", "merge", "prune", "--worktree",
+    "--help", "-h", "new", "adopt", "describe", "--worktree",
     "feature/auth", "main", "branch:describe",
   ]);
   assert.deepEqual(await values("new "), [

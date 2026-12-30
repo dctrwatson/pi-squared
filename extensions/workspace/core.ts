@@ -1,10 +1,12 @@
 import { randomUUID } from "node:crypto";
 import { constants } from "node:fs";
-import { access, rm } from "node:fs/promises";
+import { access, mkdir, realpath, rm, unlink } from "node:fs/promises";
 import { hostname } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { dirname, join, resolve, sep } from "node:path";
+import type { WorkspacePmRoot } from "../shared/workspace-pm.ts";
 import { canonicalPath, GitRepository, type RepositoryPaths } from "./git.ts";
 import { normalizeWorkspaceLabels } from "./labels.ts";
+import { assertNoPlainSession, claimWorktree, durablePmPath, retainWorkspacePm, workspacePmRoot } from "./pm.ts";
 import { WorkspaceError } from "./process.ts";
 import {
   PiSessionStore,
@@ -31,10 +33,6 @@ import type {
   WorkspaceDescribeOptions,
   WorkspaceLabels,
   WorkspaceLaunchCandidate,
-  WorkspaceMergeCleanup,
-  WorkspaceMergeOptions,
-  WorkspaceMergePlan,
-  WorkspaceMergeResult,
   WorkspaceMetadata,
   WorkspaceRecord,
   WorkspaceStatus,
@@ -79,6 +77,7 @@ interface Rollback {
   createdSession?: string;
   createdWorktree?: string;
   createdWorkspace?: string;
+  worktreeId?: string;
   primary?: string;
   previousPrimaryBranch?: string;
   createdBranch?: string;
@@ -271,24 +270,6 @@ export function parseNewWorkspace(words: string[], command = "/ws new"): NewWork
   return { branch, ...(from ? { from } : {}), ...normalizeWorkspaceLabels(labels), parallel: parallel ?? true };
 }
 
-export function parseWorkspaceMerge(words: string[], command = "/ws merge"): WorkspaceMergeOptions {
-  let base: string | undefined;
-  let mode: WorkspaceMergeOptions["mode"] = "ff";
-  for (const word of words) {
-    if (word === "--squash") {
-      mode = "squash";
-      continue;
-    }
-    if (word.startsWith("--")) throw new WorkspaceError(`Unknown workspace merge option: ${word}`);
-    if (base) throw new WorkspaceError(`${command} accepts one base branch`);
-    const target = parseWorkspaceTarget(word);
-    if (!target || target.type !== "branch") throw new WorkspaceError(`${command} requires a local base branch`);
-    base = target.branch;
-  }
-  if (!base) throw new WorkspaceError(`${command} requires a base branch`);
-  return { base, mode };
-}
-
 export class WorkspaceService {
   readonly git: GitRepository;
   readonly sessions: SessionStore;
@@ -300,7 +281,7 @@ export class WorkspaceService {
 
   async state(knownPaths?: RepositoryPaths): Promise<WorkspaceState> {
     const paths = knownPaths ?? (await this.git.paths());
-    return new WorkspaceState(this.git, paths.commonDir, paths.primaryCwd);
+    return new WorkspaceState(this.git, paths.commonDir, paths.primaryCwd, paths.currentCwd);
   }
 
   private async githubRepository(required: boolean): Promise<string | undefined> {
@@ -318,14 +299,16 @@ export class WorkspaceService {
 
   private async lookupPullRequest(
     target: Extract<WorkspaceTarget, { type: "pr" }>,
+    requireMerged = false,
   ): Promise<PullRequestDetails | PullRequestReference> {
     const identifier = target.url ? canonicalPullRequestUrl(target.url) : String(target.number);
     if (!identifier || !Number.isSafeInteger(target.number) || target.number <= 0) {
       throw new WorkspaceError("A valid GitHub pull request URL or number is required");
     }
+    const fields = "number,url,headRefName,headRefOid,headRepository";
     const result = await this.git.runner.run(
       "gh",
-      ["pr", "view", identifier, "--json", "number,url,headRefName,headRefOid,headRepository"],
+      ["pr", "view", identifier, "--json", requireMerged ? `${fields},state` : fields],
       { cwd: this.git.cwd },
     );
     if (result.code !== 0)
@@ -345,6 +328,7 @@ export class WorkspaceService {
     ) {
       throw new WorkspaceError("Pull request URL or number does not match the selected pull request");
     }
+    if (requireMerged && parsed.state !== "MERGED") throw new WorkspaceError(`PR #${number} is not confirmed merged`);
     const identity = { number, url, baseRepository: resolvedBase };
     if (
       typeof parsed.headRefName !== "string" ||
@@ -616,16 +600,6 @@ export class WorkspaceService {
     if (active) throw new WorkspaceError(`Workspace ${active.record.branch} is active in another Pi session`);
   }
 
-  private async assertMergeBaseAvailable(state: WorkspaceState, cwd: string, sourceSession: string): Promise<void> {
-    for (const record of await state.listWorkspaces()) {
-      if (resolve(record.session) === resolve(sourceSession) || !(await samePath(record.cwd, cwd))) continue;
-      const lease = await state.readLease(record.session);
-      if (lease && (await state.processIsLive(lease))) {
-        throw new WorkspaceError(`Workspace ${record.branch} is active in another Pi session`);
-      }
-    }
-  }
-
   private mutableCheckoutForActivation(paths: RepositoryPaths, branch: string, parallel: boolean): string | undefined {
     const worktree = paths.worktrees.find((entry) => entry.branch === branch);
     if (worktree) return worktree.cwd;
@@ -816,412 +790,226 @@ export class WorkspaceService {
     return visible.sort((left, right) => (right.recency ?? 0) - (left.recency ?? 0));
   }
 
-  async prune(): Promise<PruneResult> {
-    const state = await this.state();
-    const currentCwd = (await this.git.paths()).currentCwd;
-    return state.withMutationLock(async () => {
-      const result: PruneResult = { pruned: [], skipped: [] };
-      for (const record of await state.listWorkspaces()) {
-        if (!(await this.git.isManagedWorktree(record.cwd))) continue;
-        if (await samePath(record.cwd, currentCwd)) {
-          result.skipped.push({ branch: record.branch, reason: "workspace is the current checkout" });
-          continue;
-        }
-        const worktree = await this.git.findWorktree(record.branch);
-        if (worktree && !(await samePath(worktree.cwd, record.cwd))) {
-          result.skipped.push({ branch: record.branch, reason: "branch is checked out elsewhere" });
-          continue;
-        }
-        if (!worktree && (await pathExists(record.cwd))) {
-          result.skipped.push({ branch: record.branch, reason: "managed worktree is unavailable" });
-          continue;
-        }
-        const lease = await state.readLease(record.session);
-        if (lease && (await state.processIsLive(lease))) {
-          result.skipped.push({ branch: record.branch, reason: "workspace is active" });
-          continue;
-        }
-        if (lease) await state.removeKnownStaleLease(record.session);
-        let integrated = false;
-        if (record.baseBranch && record.baseBranch !== record.branch) {
-          try {
-            const [sourceOid, baseOid] = await Promise.all([
-              this.git.localBranchOid(record.branch),
-              this.git.localBranchOid(record.baseBranch),
-            ]);
-            integrated = Boolean(
-              sourceOid &&
-                baseOid &&
-                record.baseOid &&
-                sourceOid !== record.baseOid &&
-                (await this.git.integrationIntoBase(sourceOid, baseOid)),
-            );
-          } catch {
-            // A remote deletion can still prove that the workspace is ready to prune.
-          }
-        }
-        if (!integrated) {
-          let remote: string | undefined;
-          let remoteExists: boolean;
-          try {
-            remote = await this.git.remoteForBranch(record.branch);
-            if (!remote) {
-              const base = record.baseBranch
-                ? ` and is not integrated into ${record.baseBranch}`
-                : " and has no recorded base branch";
-              result.skipped.push({ branch: record.branch, reason: `no remote is configured${base}` });
-              continue;
-            }
-            remoteExists = await this.git.remoteBranchExists(remote, record.branch);
-          } catch (error) {
-            result.skipped.push({
-              branch: record.branch,
-              reason: `could not verify remote: ${error instanceof Error ? error.message : String(error)}`,
-            });
-            continue;
-          }
-          if (remoteExists) {
-            const base = record.baseBranch ? ` and branch is not integrated into ${record.baseBranch}` : "";
-            result.skipped.push({ branch: record.branch, reason: `remote branch exists on ${remote}${base}` });
-            continue;
-          }
-        }
-        const workspace = dirname(record.cwd);
-        const workspacePm = join(workspace, "pm");
-        try {
-          if (worktree) await this.git.assertClean(record.cwd);
-          if (await pathExists(workspacePm)) await this.git.assertClean(workspacePm);
-          if (worktree) await this.git.removeWorktree(record.cwd);
-          await rm(workspace, { recursive: true, force: true });
-          await state.removeWorkspace(record.branch);
-          result.pruned.push(record.branch);
-        } catch (error) {
-          result.skipped.push({
-            branch: record.branch,
-            reason: error instanceof Error ? error.message : String(error),
-          });
-        }
-      }
-      return result;
-    });
-  }
-
-  async pendingMergeCleanup(base: string, session: string | undefined): Promise<WorkspaceMergeCleanup | undefined> {
-    if (!session) return undefined;
-    const state = await this.state();
+  async prune(options: { dryRun?: boolean } = {}): Promise<PruneResult> {
     const paths = await this.git.paths();
-    const source = await this.git.branch(paths.currentCwd);
-    const cleanup = await state.getMergeCleanup(source);
-    if (!cleanup) return undefined;
-    if (cleanup.base !== base) throw new WorkspaceError(`Workspace cleanup is pending for base branch ${cleanup.base}`);
-    if (resolve(cleanup.session) !== resolve(session) || !(await samePath(cleanup.sourceCwd, paths.currentCwd))) {
-      throw new WorkspaceError("The pending workspace cleanup belongs to another Pi session");
+    const state = await this.state(paths);
+    const result: PruneResult = { pruned: [], skipped: [], ...(options.dryRun ? { wouldPrune: [] } : {}) };
+    let repository: Promise<string | undefined> | undefined;
+    for (const { record } of await state.listWorkspaceSnapshots()) {
+      const { branch, cwd, session } = record;
+      if (
+        cwd === paths.primaryCwd ||
+        (record.worktreeId === undefined && !(await this.git.isManagedWorktree(cwd, paths)))
+      )
+        continue;
+      try {
+        if (cwd === paths.currentCwd) throw new WorkspaceError("workspace is the current checkout");
+        const lease = await state.readLease(session, true);
+        if (lease && (await state.processIsLive(lease))) throw new WorkspaceError("workspace is active");
+        const tracked = record.prs?.filter((pr) => !pr.referenceOnly);
+        if (!tracked?.length) throw new WorkspaceError("no tracked pull request");
+        const tip = await this.git.localBranchOid(branch);
+        if (!tip) throw new WorkspaceError("local branch is missing");
+        // Do not hold the repository lock during network calls. A reference cannot authorize checkout removal.
+        repository ??= this.githubRepository(true);
+        const local = await repository;
+        let mergedTip = false;
+        for (const pr of tracked) {
+          if (
+            !local ||
+            !sameRepository(local, pr.baseRepository) ||
+            !sameRepository(local, pr.headRepository) ||
+            pr.headRef !== branch
+          ) {
+            throw new WorkspaceError(`PR #${pr.number} does not track this repository and branch`);
+          }
+          const current = await this.lookupPullRequest({ type: "pr", number: pr.number, url: pr.url }, true);
+          if (current.referenceOnly || !samePullRequest(pr, current)) {
+            throw new WorkspaceError(`Cannot verify the head of PR #${pr.number}`);
+          }
+          if (current.headOid === tip) mergedTip = true;
+        }
+        if (!mergedTip) throw new WorkspaceError("no merged PR matches the local branch tip");
+        if (options.dryRun) {
+          await this.checkPrune(state, record, tip);
+          result.wouldPrune?.push(branch);
+          continue;
+        }
+        await state.withMutationLock(async () => {
+          const pm = await this.checkPrune(state, record, tip);
+          // Keep the binding intact if Git refuses or the user interrupts worktree removal.
+          await this.git.removeWorktree(cwd);
+          result.pruned.push(branch);
+          result.retainedPm ??= [];
+          result.retainedPm.push({ branch, path: await retainWorkspacePm(state, pm) });
+          await state.removeKnownStaleLease(session);
+          await state.removeWorkspace(branch);
+        });
+      } catch (error) {
+        const reason = error instanceof Error ? error.message : String(error);
+        if (result.pruned.includes(branch)) {
+          throw new WorkspaceError(`Removed ${branch}, but workspace cleanup is incomplete: ${reason}`);
+        }
+        result.skipped.push({ branch, reason });
+      }
     }
-    const [sourceOid, baseOid] = await Promise.all([this.git.localBranchOid(source), this.git.localBranchOid(base)]);
-    if (sourceOid !== cleanup.sourceOid)
-      throw new WorkspaceError("The source branch changed after the pending workspace merge");
-    const expectedBaseOids =
-      cleanup.phase === "merged" ? [cleanup.baseOid] : [cleanup.preMergeBaseOid, cleanup.baseOid];
-    if (!baseOid || !expectedBaseOids.includes(baseOid)) {
-      throw new WorkspaceError("The base branch changed after the pending workspace merge");
-    }
-    return cleanup;
+    return result;
   }
 
-  async resumeMergeCleanup(cleanup: WorkspaceMergeCleanup, ownerPid = process.pid): Promise<WorkspaceMergeCleanup> {
-    const git = new GitRepository(cleanup.primaryCwd, this.git.runner);
-    const paths = await git.paths();
-    const state = new WorkspaceState(git, paths.commonDir, paths.primaryCwd);
-    return state.withMutationLock(async () => {
-      const record = await state.getWorkspace(cleanup.source);
-      if (!record || resolve(record.session) !== resolve(cleanup.session)) {
-        throw new WorkspaceError("The pending workspace cleanup is stale");
+  private async checkPrune(state: WorkspaceState, expected: WorkspaceRecord, tip: string): Promise<WorkspacePmRoot> {
+    const { branch, cwd, session } = expected;
+    const [paths, config] = await Promise.all([this.git.paths(), state.readWorkspaceConfig()]);
+    const worktrees = paths.worktrees.filter((worktree) => worktree.branch === branch);
+    if (
+      paths.commonDir !== state.commonDir ||
+      paths.primaryCwd === cwd ||
+      paths.currentCwd === cwd ||
+      worktrees.length !== 1 ||
+      worktrees[0]?.cwd !== cwd ||
+      worktrees[0].locked ||
+      paths.worktrees.some((entry) => entry.cwd.startsWith(cwd + sep))
+    ) {
+      throw new WorkspaceError("worktree is locked, nested, missing, or has changed");
+    }
+    if (config.getAll(`branch.${branch}.pi-workspace-merge-cleanup`).length) {
+      throw new WorkspaceError("an earlier workspace merge needs manual inspection");
+    }
+    const binding = await state.getWorkspaceSnapshot(branch, config);
+    const record = binding?.record;
+    if (
+      !record ||
+      record.session !== session ||
+      record.cwd !== cwd ||
+      record.worktreeId !== expected.worktreeId ||
+      config.getAll(state.sessionKey(branch)).length !== 1 ||
+      config.getAll(state.worktreeIdKey(branch)).length > 1 ||
+      !samePullRequests(expected.prs, record.prs) ||
+      !(await this.recordIsValid(record, state, binding))
+    ) {
+      throw new WorkspaceError("workspace binding is invalid or changed");
+    }
+    const lease = await state.readLease(session, true);
+    if (lease && (await state.processIsLive(lease))) throw new WorkspaceError("workspace is active");
+    await this.assertCheckoutAvailable(state, cwd, -1, config);
+    const pm = await workspacePmRoot(state, record);
+    if (!pm || pm.root === cwd || pm.root.startsWith(cwd + sep) || (await realpath(session)).startsWith(cwd + sep)) {
+      throw new WorkspaceError("cannot preserve the PM repository or session");
+    }
+    if (pm.alias === pm.root && pm.alias === join(dirname(cwd), "pm")) {
+      // Moving this repository must not break another workspace's PM link.
+      for (const other of paths.worktrees) {
+        if (other.cwd === cwd || !(await this.git.isManagedWorktree(other.cwd, paths))) continue;
+        if ((await canonicalPath(join(dirname(other.cwd), "pm"))) === pm.root) {
+          throw new WorkspaceError("another workspace uses this PM repository");
+        }
       }
-      const lease = await state.readLease(record.session);
-      if (!lease || lease.pid !== ownerPid || lease.hostname !== hostname() || lease.session !== record.session) {
-        throw new WorkspaceError("The current Pi process does not own this workspace");
-      }
-      const baseWorktree = await git.findWorktree(cleanup.base);
-      if (!baseWorktree || !(await samePath(baseWorktree.cwd, paths.primaryCwd))) {
-        throw new WorkspaceError(`Base branch ${cleanup.base} must be checked out in the primary checkout`);
-      }
-      await this.assertMergeBaseAvailable(state, baseWorktree.cwd, record.session);
-      const [sourceOid, baseOid] = await Promise.all([
-        git.localBranchOid(cleanup.source),
-        git.localBranchOid(cleanup.base),
-      ]);
-      if (sourceOid !== cleanup.sourceOid)
-        throw new WorkspaceError("The source branch changed before workspace cleanup");
-      if (baseOid === cleanup.preMergeBaseOid) {
-        await git.assertClean(baseWorktree.cwd);
-        await git.fastForward(baseWorktree.cwd, cleanup.baseOid);
-      } else if (baseOid !== cleanup.baseOid) {
-        throw new WorkspaceError("The base branch changed before workspace cleanup");
-      }
-      const merged = { ...cleanup, phase: "merged" as const };
-      await state.putMergeCleanup(merged);
-      return merged;
-    });
+    }
+    await assertNoPlainSession(state, cwd);
+    await this.git.assertClean(pm.root, "pm");
+    await this.git.assertClean(cwd, "source");
+    if ((await this.git.branch(cwd)) !== branch || (await this.git.branchOid(cwd)) !== tip) {
+      throw new WorkspaceError("the checkout changed during the PR check");
+    }
+    return pm;
   }
 
-  async prepareMerge(
-    options: WorkspaceMergeOptions,
-    session: string | undefined,
-    ownerPid = process.pid,
-  ): Promise<WorkspaceMergePlan> {
-    if (!session) throw new WorkspaceError("The current Pi session is not persisted");
+  async adopt(
+    session: string,
+    sessionId: string,
+    appendMetadata: (metadata: WorkspaceMetadata) => void,
+  ): Promise<{ record: WorkspaceRecord; pm: WorkspacePmRoot }> {
     const state = await this.state();
     return state.withMutationLock(async () => {
       const paths = await this.git.paths();
-      const source = await this.git.branch(paths.currentCwd);
-      if (source === options.base) throw new WorkspaceError("A workspace cannot merge into itself");
-      const record = await state.getWorkspace(source);
+      const cwd = paths.currentCwd;
+      const branch = await this.git.branch(cwd);
       if (
-        !record ||
-        !(await samePath(record.cwd, paths.currentCwd)) ||
-        !(await this.git.isManagedWorktree(record.cwd))
+        paths.commonDir !== state.commonDir ||
+        !paths.worktrees.slice(1).some((w) => w.cwd === cwd && w.branch === branch)
       ) {
-        throw new WorkspaceError("/ws merge requires the current managed workspace");
+        throw new WorkspaceError("Run /ws adopt in a linked Git worktree on a local branch");
       }
-      if (resolve(record.session) !== resolve(session))
-        throw new WorkspaceError("The current session does not own this workspace");
-      const lease = await state.readLease(record.session);
-      if (!lease || lease.pid !== ownerPid || lease.hostname !== hostname() || lease.session !== record.session) {
-        throw new WorkspaceError("The current Pi process does not own this workspace");
+      await this.git.assertLocalBranch(branch);
+      const config = await state.readWorkspaceConfig();
+      const file = resolve(session);
+      const stored = await readWorkspaceSession(file);
+      // Pi creates the file on the first conversation message. Do not pre-create it behind the live manager.
+      if (!stored) throw new WorkspaceError("No readable conversation yet. Send a message before /ws adopt.");
+      if (stored.header.id !== sessionId || !(await samePath(stored.header.cwd, cwd))) {
+        throw new WorkspaceError("Start Pi at the worktree root to adopt this conversation");
       }
-      const [sourceOid, baseOid] = await Promise.all([
-        this.git.localBranchOid(source),
-        this.git.localBranchOid(options.base),
-      ]);
-      if (!sourceOid) throw new WorkspaceError(`Local branch does not exist: ${source}`);
-      if (!baseOid) throw new WorkspaceError(`Local base branch does not exist: ${options.base}`);
-      const baseWorktree = await this.git.findWorktree(options.base);
-      if (!baseWorktree || !(await samePath(baseWorktree.cwd, paths.primaryCwd))) {
-        throw new WorkspaceError(`Base branch ${options.base} must be checked out in the primary checkout`);
-      }
-      await this.assertMergeBaseAvailable(state, baseWorktree.cwd, record.session);
-      await this.git.assertClean(baseWorktree.cwd);
-      if (!record.baseBranch || (record.baseBranch === options.base && !record.baseOid)) {
-        const recordedBaseOid = record.baseOid ?? (await this.git.mergeBase(sourceOid, baseOid)) ?? baseOid;
-        await state.putWorkspace({ ...record, baseBranch: options.base, baseOid: recordedBaseOid, updatedAt: now() });
-      }
-      const operationId = randomUUID();
-      const recoveryRef = `refs/pi-workspace/recovery/${stableHash(source, 32)}/${Date.now()}-${operationId}`;
-      if (!(await this.git.updateRef(recoveryRef, sourceOid, "0".repeat(sourceOid.length)))) {
-        throw new WorkspaceError("Could not create a workspace merge recovery ref");
-      }
-      return {
-        ...options,
-        operationId,
-        source,
-        sourceCwd: record.cwd,
-        sourceOid,
-        primaryCwd: paths.primaryCwd,
-        session: record.session,
-        baseOid,
-        recoveryRef,
-      };
-    });
-  }
-
-  private async createSquashCommit(
-    git: GitRepository,
-    state: WorkspaceState,
-    plan: WorkspaceMergePlan,
-    sourceOid: string,
-  ): Promise<string> {
-    const temporary = join(state.root, `.merge-${plan.operationId}`);
-    let worktreeAdded = false;
-    try {
-      await git.addDetachedWorktree(temporary, plan.baseOid);
-      worktreeAdded = true;
-      await git.run(["merge", "--squash", "--no-commit", sourceOid], temporary);
-      await git.run(["commit", "-m", `Merge branch '${plan.source}' into ${plan.base}`], temporary);
-      // Wait for Git before the finally block removes the temporary worktree.
-      return await git.branchOid(temporary);
-    } finally {
-      if (worktreeAdded) {
-        try {
-          await git.removeWorktreeForce(temporary);
-        } catch {
-          // The temporary checkout contains no unique source commits.
-        }
-      }
-      await rm(temporary, { recursive: true, force: true });
-    }
-  }
-
-  async cancelMerge(plan: WorkspaceMergePlan): Promise<void> {
-    const git = new GitRepository(plan.primaryCwd, this.git.runner);
-    await git.updateRef(plan.recoveryRef, undefined, plan.sourceOid);
-  }
-
-  async mergeWorkspace(plan: WorkspaceMergePlan, ownerPid = process.pid): Promise<WorkspaceMergeCleanup> {
-    const git = new GitRepository(plan.primaryCwd, this.git.runner);
-    const paths = await git.paths();
-    if (!(await samePath(paths.primaryCwd, plan.primaryCwd))) throw new WorkspaceError("The merge repository changed");
-    const state = new WorkspaceState(git, paths.commonDir, paths.primaryCwd);
-    return state.withMutationLock(async () => {
-      const record = await state.getWorkspace(plan.source);
-      if (
-        !record ||
-        resolve(record.session) !== resolve(plan.session) ||
-        !(await samePath(record.cwd, plan.sourceCwd))
-      ) {
-        throw new WorkspaceError("The pending workspace merge is stale");
-      }
-      const lease = await state.readLease(record.session);
-      if (!lease || lease.pid !== ownerPid || lease.hostname !== hostname() || lease.session !== record.session) {
-        throw new WorkspaceError("The current Pi process does not own this workspace");
-      }
-      const baseWorktree = await git.findWorktree(plan.base);
-      if (!baseWorktree || !(await samePath(baseWorktree.cwd, paths.primaryCwd))) {
-        throw new WorkspaceError(`Base branch ${plan.base} must be checked out in the primary checkout`);
-      }
-      await this.assertMergeBaseAvailable(state, baseWorktree.cwd, record.session);
-      const [sourceOid, baseOid, recoveryOid] = await Promise.all([
-        git.localBranchOid(plan.source),
-        git.localBranchOid(plan.base),
-        git.refOid(plan.recoveryRef),
-      ]);
-      if (!sourceOid || !baseOid) throw new WorkspaceError("A merge branch no longer exists");
-      if (recoveryOid !== plan.sourceOid) throw new WorkspaceError("The workspace merge recovery ref changed");
-      if (baseOid !== plan.baseOid) throw new WorkspaceError(`Base branch ${plan.base} changed; run /ws merge again`);
-      if ((await git.branch(record.cwd)) !== plan.source)
-        throw new WorkspaceError("The source worktree changed branches");
-      const workspacePm = join(dirname(record.cwd), "pm");
-      await git.assertClean(record.cwd);
-      if (await pathExists(workspacePm)) await git.assertClean(workspacePm);
-      await git.assertClean(baseWorktree.cwd);
-
-      let mergedOid: string;
-      if (plan.mode === "ff") {
-        if (!(await git.isAncestor(baseOid, sourceOid))) {
-          throw new WorkspaceError(
-            `Branch ${plan.source} must be rebased onto ${plan.base} before a fast-forward merge`,
-          );
-        }
-        mergedOid = sourceOid;
-      } else {
-        mergedOid = await this.createSquashCommit(git, state, plan, sourceOid);
-      }
-      let finalRecoveryRef: string | undefined;
-      if (sourceOid !== plan.sourceOid) {
-        finalRecoveryRef = `${plan.recoveryRef}-final`;
-        if (!(await git.updateRef(finalRecoveryRef, sourceOid, "0".repeat(sourceOid.length)))) {
-          throw new WorkspaceError("Could not create the final workspace merge recovery ref");
-        }
-      }
-      const cleanup: WorkspaceMergeCleanup = {
-        phase: "prepared",
-        source: plan.source,
-        base: plan.base,
-        baseOid: mergedOid,
-        session: plan.session,
-        sourceCwd: plan.sourceCwd,
-        sourceOid,
-        initialSourceOid: plan.sourceOid,
-        primaryCwd: plan.primaryCwd,
-        preMergeBaseOid: baseOid,
-        recoveryRef: plan.recoveryRef,
-        ...(finalRecoveryRef ? { finalRecoveryRef } : {}),
-      };
-      await state.putMergeCleanup(cleanup);
-      try {
-        await git.fastForward(baseWorktree.cwd, mergedOid);
-      } catch (error) {
-        await state.removeMergeCleanup(plan.source);
-        throw error;
-      }
-      const merged = { ...cleanup, phase: "merged" as const };
-      await state.putMergeCleanup(merged);
-      return merged;
-    });
-  }
-
-  async cleanupMergedWorkspace(
-    cleanup: WorkspaceMergeCleanup,
-    options: { ownerPid?: number; beforeRemove?: () => void } = {},
-  ): Promise<WorkspaceMergeResult> {
-    const ownerPid = options.ownerPid ?? process.pid;
-    if (cleanup.phase !== "merged") throw new WorkspaceError("The base merge is not complete");
-    const git = new GitRepository(cleanup.primaryCwd, this.git.runner);
-    const paths = await git.paths();
-    const state = new WorkspaceState(git, paths.commonDir, paths.primaryCwd);
-    return state.withMutationLock(async () => {
-      const record = await state.getWorkspace(cleanup.source);
-      if (
-        !record ||
-        resolve(record.session) !== resolve(cleanup.session) ||
-        !(await samePath(record.cwd, cleanup.sourceCwd))
-      ) {
-        throw new WorkspaceError("The merged workspace cleanup is stale");
-      }
-      const lease = await state.readLease(record.session);
-      if (!lease || lease.pid !== ownerPid || lease.hostname !== hostname() || lease.session !== record.session) {
-        throw new WorkspaceError("The current Pi process does not own this workspace");
-      }
-      const [sourceOid, baseOid] = await Promise.all([
-        git.localBranchOid(cleanup.source),
-        git.localBranchOid(cleanup.base),
-      ]);
-      if (sourceOid !== cleanup.sourceOid || baseOid !== cleanup.baseOid) {
-        throw new WorkspaceError("A merge branch changed before workspace cleanup");
-      }
-      if ((await git.branch(record.cwd)) !== cleanup.source)
-        throw new WorkspaceError("The source worktree changed branches");
-      const workspace = dirname(record.cwd);
-      const workspacePm = join(workspace, "pm");
-      await git.assertClean(record.cwd);
-      if (await pathExists(workspacePm)) await git.assertClean(workspacePm);
-      options.beforeRemove?.();
-      if (await samePath(process.cwd(), record.cwd)) {
-        throw new WorkspaceError("Workspace cleanup requires Pi to leave the source checkout");
-      }
-      await git.detach(record.cwd, cleanup.sourceOid);
-      if (!(await git.updateRef(`refs/heads/${cleanup.source}`, undefined, cleanup.sourceOid))) {
-        try {
-          await git.run(["checkout", cleanup.source], record.cwd);
-        } catch {
-          // The source recovery refs retain both known source tips.
-        }
-        throw new WorkspaceError(`Could not delete merged branch ${cleanup.source}`);
-      }
-      try {
-        await git.removeWorktree(record.cwd);
-      } catch (error) {
+      const binding = await state.getWorkspaceSnapshot(branch, config);
+      const existing = binding?.record;
+      if (existing) {
         if (
-          await git.updateRef(`refs/heads/${cleanup.source}`, cleanup.sourceOid, "0".repeat(cleanup.sourceOid.length))
+          resolve(existing.session) !== file ||
+          !(await samePath(existing.cwd, cwd)) ||
+          !(await this.recordIsValid(existing, state, binding))
         ) {
-          try {
-            await git.run(["checkout", cleanup.source], record.cwd);
-          } catch {
-            // The detached worktree and recovery refs retain the source.
-          }
+          throw new WorkspaceError(`Workspace ${branch} already has a different or invalid binding`);
         }
+      } else if (
+        stored.metadata ||
+        config.getAll(state.prKey(branch)).length ||
+        config.get(state.worktreeIdKey(branch)) !== undefined
+      ) {
+        throw new WorkspaceError("The session or branch already has workspace data");
+      }
+      for (const other of config.sessionBranches) {
+        const bound = config.get(state.sessionKey(other));
+        if (other !== branch && bound && (await samePath(bound, file))) {
+          throw new WorkspaceError(`This conversation already belongs to ${other}`);
+        }
+      }
+      await this.assertCheckoutAvailable(state, cwd, process.pid, config);
+      const lease = await state.readLease(file, true);
+      const owned = lease?.pid === process.pid && lease.hostname === hostname() && lease.session === file;
+      if (lease && !owned && (await state.processIsLive(lease)))
+        throw new WorkspaceError("This conversation is active elsewhere");
+      const record: WorkspaceRecord = existing ?? {
+        version: 2,
+        repository: state.commonDir,
+        branch,
+        session: file,
+        cwd,
+        updatedAt: now(),
+      };
+      const original = config.snapshot(state.workspaceKeys(branch));
+      let marker: string | undefined;
+      let createdPm: string | undefined;
+      let acquired = false;
+      try {
+        if (record.worktreeId === undefined && !(await this.git.isManagedWorktree(cwd, paths))) {
+          const claim = await claimWorktree(state, cwd);
+          marker = claim.marker;
+          record.worktreeId = claim.id;
+          const pm = durablePmPath(state, claim.id);
+          await mkdir(dirname(pm), { recursive: true });
+          await mkdir(pm);
+          createdPm = pm;
+          await this.git.run(["init", "--quiet"], pm);
+        }
+        const pm = await workspacePmRoot(state, record);
+        if (!pm) throw new WorkspaceError("Workspace PM is unavailable");
+        if (!owned) {
+          await state.acquireLeaseLocked(record);
+          acquired = true;
+        }
+        await state.putWorkspace(record);
+        await state.putLast(record);
+        if ((await this.git.branch(cwd)) !== branch) throw new WorkspaceError("The checkout changed during adoption");
+        // The live manager owns the transcript and the active tree leaf. Append only after all other writes succeed.
+        if (stored.metadata?.branch !== branch)
+          appendMetadata(workspaceMetadata(state.commonDir, branch, cwd, record.prs));
+        return { record, pm };
+      } catch (error) {
+        if (acquired) await state.releaseLease(record);
+        if (marker) await unlink(marker);
+        if (createdPm) await rm(createdPm, { recursive: true });
+        await state.restore(original);
         throw error;
       }
-      await state.releaseLease(record, ownerPid);
-      await rm(workspace, { recursive: true, force: true });
-      await state.removeWorkspace(cleanup.source);
-      await git.removeBranchConfig(cleanup.source);
-      await git.updateRef(cleanup.recoveryRef, undefined, cleanup.initialSourceOid);
-      if (cleanup.finalRecoveryRef) await git.updateRef(cleanup.finalRecoveryRef, undefined, cleanup.sourceOid);
-      return {
-        source: cleanup.source,
-        base: cleanup.base,
-        baseOid: cleanup.baseOid,
-        session: cleanup.session,
-      };
     });
-  }
-
-  async finalizeMerge(
-    plan: WorkspaceMergePlan,
-    options: { ownerPid?: number; beforeRemove?: () => void } = {},
-  ): Promise<WorkspaceMergeResult> {
-    const cleanup = await this.mergeWorkspace(plan, options.ownerPid);
-    return this.cleanupMergedWorkspace(cleanup, options);
   }
 
   async currentMetadata(session?: string): Promise<WorkspaceMetadata> {
@@ -1250,11 +1038,13 @@ export class WorkspaceService {
     // Session start just wrote this metadata. Check the lease again before we reuse it.
     const state = startup?.state ?? (await this.state());
     const currentMetadata = startup?.metadata ?? (await this.currentMetadata(session));
+    const config = await state.readWorkspaceConfig();
     const currentRecord: WorkspaceRecord = {
       version: 2,
       repository: currentMetadata.repository,
       branch: currentMetadata.branch,
-      ...(await state.getWorkspaceLabels(currentMetadata.branch)),
+      ...(await state.getWorkspaceLabels(currentMetadata.branch, config)),
+      worktreeId: config.get(state.worktreeIdKey(currentMetadata.branch)),
       session: resolve(session),
       cwd: currentMetadata.cwd,
       ...workspacePullRequestFields(currentMetadata.prs),
@@ -1491,19 +1281,12 @@ export class WorkspaceService {
         const config = await state.readWorkspaceConfig();
         const record = {
           ...(await this.createRecord(state, options.branch, cwd, undefined, baseBranch, from, config)),
+          worktreeId: rollback.worktreeId,
           ...labels,
         };
         rollback.record = record;
         rollback.createdSession = record.session;
-        rollback.config = config.snapshot([
-          state.sessionKey(options.branch),
-          state.prKey(options.branch),
-          state.nameKey(options.branch),
-          state.descriptionKey(options.branch),
-          state.baseKey(options.branch),
-          state.baseOidKey(options.branch),
-          state.lastKey,
-        ]);
+        rollback.config = config.snapshot(state.workspaceKeys(options.branch));
         await state.putWorkspace(record);
         await state.putLast(record);
         const result: Activation = {
@@ -1717,13 +1500,18 @@ export class WorkspaceService {
         repository: state.commonDir,
         branch,
         ...(await state.getWorkspaceLabels(branch, config)),
+        worktreeId: rollback.worktreeId ?? existing?.worktreeId,
         session,
         cwd: await canonicalPath(cwd),
         ...workspacePullRequestFields(metadata.prs),
         updatedAt: now(),
       };
       rollback.record = record;
-      rollback.config = config.snapshot([state.sessionKey(branch), state.prKey(branch), state.lastKey]);
+      rollback.config = config.snapshot(state.workspaceKeys(branch));
+      if (cwd === primary && record.worktreeId && !(await pathExists(durablePmPath(state, record.worktreeId)))) {
+        delete record.worktreeId;
+        await state.unsetConfig(state.worktreeIdKey(branch));
+      }
       await state.putWorkspace(record);
       await state.putLast(record);
     }
@@ -1760,13 +1548,14 @@ export class WorkspaceService {
       repository: state.commonDir,
       branch,
       ...(await state.getWorkspaceLabels(branch)),
+      worktreeId: rollback.worktreeId,
       session,
       cwd,
       ...workspacePullRequestFields(metadata.prs),
       updatedAt: now(),
     };
     rollback.record = record;
-    rollback.config = await state.snapshot([state.sessionKey(branch), state.prKey(branch), state.lastKey]);
+    rollback.config = (await state.readWorkspaceConfig()).snapshot(state.workspaceKeys(branch));
     await state.putWorkspace(record);
     await state.putLast(record);
     return {
@@ -1801,7 +1590,14 @@ export class WorkspaceService {
     const cwd = await canonicalPath(path);
     rollback.createdWorktree = cwd;
     rollback.createdWorkspace = workspace;
-    await this.git.initializeWorkspacePm(state.workspacePmPath(branch), externalPm);
+    let pm = externalPm;
+    if (!rollback.createdBranch && !pm) {
+      const previousId = await state.getConfig(state.worktreeIdKey(branch));
+      const previousPm = previousId && durablePmPath(state, previousId);
+      if (previousPm && (await pathExists(previousPm))) pm = previousPm;
+    }
+    await this.git.initializeWorkspacePm(state.workspacePmPath(branch), pm);
+    rollback.worktreeId = (await claimWorktree(state, cwd)).id;
     return cwd;
   }
 

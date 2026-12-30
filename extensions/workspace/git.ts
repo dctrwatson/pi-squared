@@ -1,6 +1,5 @@
 import { constants } from "node:fs";
-import { access, mkdir, mkdtemp, realpath, rm, symlink } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { access, mkdir, realpath, symlink } from "node:fs/promises";
 import { basename, dirname, join, resolve } from "node:path";
 import { conciseProcessError, NodeProcessRunner, type ProcessRunner, WorkspaceError } from "./process.ts";
 import type { Worktree } from "./types.ts";
@@ -137,26 +136,6 @@ export class GitRepository {
     return resolved.startsWith("refs/heads/") ? resolved.slice("refs/heads/".length) : undefined;
   }
 
-  async remoteForBranch(branch: string): Promise<string | undefined> {
-    const configured = await this.tryRun(["config", "--local", "--get", `branch.${branch}.remote`]);
-    if (configured.ok && configured.stdout.trim())
-      return configured.stdout.trim() === "." ? undefined : configured.stdout.trim();
-    const remotes = (await this.run(["remote"]))
-      .split("\n")
-      .map((remote) => remote.trim())
-      .filter(Boolean);
-    if (remotes.includes("origin")) return "origin";
-    return remotes.length === 1 ? remotes[0] : undefined;
-  }
-
-  async remoteBranchExists(remote: string, branch: string): Promise<boolean> {
-    const args = ["ls-remote", "--exit-code", "--heads", remote, `refs/heads/${branch}`];
-    const result = await this.runner.run("git", args, { cwd: this.cwd });
-    if (result.code === 0) return true;
-    if (result.code === 2) return false;
-    throw conciseProcessError("git", args, result);
-  }
-
   async hasCommit(oid: string): Promise<boolean> {
     return (await this.tryRun(["cat-file", "-e", `${oid}^{commit}`])).ok;
   }
@@ -168,77 +147,6 @@ export class GitRepository {
 
   async isAncestor(ancestor: string, descendant: string): Promise<boolean> {
     return (await this.tryRun(["merge-base", "--is-ancestor", ancestor, descendant])).ok;
-  }
-
-  async mergeBase(left: string, right: string): Promise<string | undefined> {
-    const result = await this.tryRun(["merge-base", left, right]);
-    const oid = result.stdout.trim();
-    return result.ok && /^[0-9a-f]+$/i.test(oid) ? oid : undefined;
-  }
-
-  private async patchId(patch: string): Promise<string | undefined> {
-    if (!patch.trim()) return undefined;
-    const result = await this.runner.run("git", ["patch-id", "--stable"], { cwd: this.cwd, stdin: patch });
-    if (result.code !== 0) throw conciseProcessError("git", ["patch-id"], result);
-    const oid = result.stdout.trim().split(/\s+/, 1)[0] ?? "";
-    return /^[0-9a-f]+$/i.test(oid) ? oid : undefined;
-  }
-
-  private async rangePatch(base: string, tip: string): Promise<string> {
-    const result = await this.runner.run("git", ["diff", "--binary", base, tip], { cwd: this.cwd });
-    if (result.code !== 0) throw conciseProcessError("git", ["diff"], result);
-    return result.stdout;
-  }
-
-  async rangePatchId(base: string, tip: string): Promise<string | undefined> {
-    return this.patchId(await this.rangePatch(base, tip));
-  }
-
-  private async patchIsPresentInTree(patch: string, tree: string): Promise<boolean> {
-    const directory = await mkdtemp(join(tmpdir(), "pi-workspace-index-"));
-    const index = join(directory, "index");
-    const env = { GIT_INDEX_FILE: index };
-    try {
-      const readTree = await this.runner.run("git", ["read-tree", tree], { cwd: this.cwd, env });
-      if (readTree.code !== 0) throw conciseProcessError("git", ["read-tree"], readTree);
-      const apply = await this.runner.run("git", ["apply", "--cached", "--reverse", "--check"], {
-        cwd: this.cwd,
-        env,
-        stdin: patch,
-      });
-      return apply.code === 0;
-    } finally {
-      await rm(directory, { recursive: true, force: true });
-    }
-  }
-
-  async commitPatchId(commit: string): Promise<string | undefined> {
-    const result = await this.runner.run("git", ["show", "--format=", "--binary", commit], { cwd: this.cwd });
-    if (result.code !== 0) throw conciseProcessError("git", ["show"], result);
-    return this.patchId(result.stdout);
-  }
-
-  async commitsBetween(base: string, tip: string): Promise<string[]> {
-    const output = await this.run(["rev-list", "--first-parent", `${base}..${tip}`]);
-    return output
-      .split("\n")
-      .map((oid) => oid.trim())
-      .filter(Boolean);
-  }
-
-  async integrationIntoBase(source: string, base: string): Promise<"ancestor" | "squash" | undefined> {
-    if (await this.isAncestor(source, base)) return "ancestor";
-    const fork = await this.mergeBase(source, base);
-    if (!fork) return undefined;
-    const patch = await this.rangePatch(fork, source);
-    const sourcePatch = await this.patchId(patch);
-    if (!sourcePatch) return undefined;
-    for (const commit of await this.commitsBetween(fork, base)) {
-      if ((await this.commitPatchId(commit)) === sourcePatch) {
-        return (await this.patchIsPresentInTree(patch, base)) ? "squash" : undefined;
-      }
-    }
-    return undefined;
   }
 
   async fastForward(cwd: string, oid: string): Promise<void> {
@@ -261,9 +169,11 @@ export class GitRepository {
     let cwd: string | undefined;
     let branch: string | undefined;
     let detached = false;
+    let locked = false;
     const flush = () => {
       if (!cwd) return;
-      records.push({ cwd, branch, detached });
+      records.push({ cwd, branch, detached, ...(locked ? { locked } : {}) });
+      locked = false;
       cwd = undefined;
       branch = undefined;
       detached = false;
@@ -276,6 +186,7 @@ export class GitRepository {
       if (line.startsWith("worktree ")) cwd = line.slice("worktree ".length);
       else if (line.startsWith("branch refs/heads/")) branch = line.slice("branch refs/heads/".length);
       else if (line === "detached") detached = true;
+      else if (line === "locked" || line.startsWith("locked ")) locked = true;
     }
     flush();
     return Promise.all(records.map(async (record) => ({ ...record, cwd: await canonicalPath(record.cwd) })));
@@ -300,26 +211,36 @@ export class GitRepository {
     );
   }
 
-  async assertClean(cwd: string): Promise<void> {
-    const status = await this.run(
-      ["status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignore-submodules=none"],
-      cwd,
-    );
+  async assertClean(cwd: string, prune?: "source" | "pm"): Promise<void> {
+    const untracked = prune ? "--untracked-files=normal" : "--untracked-files=all";
+    const args = ["status", "--porcelain=v1", "-z", untracked, "--ignore-submodules=none"];
+    // Preview must not refresh the index. Git removes ignored files with the checkout, even without --force.
+    if (prune) args.unshift("--no-optional-locks");
+    if (prune === "source") args.push("--ignored=matching");
+    const probe = await this.tryRun(args, cwd);
+    if (!probe.ok || (prune && probe.stderr)) throw new WorkspaceError(`Cannot verify checkout status at ${cwd}`);
+    const status = probe.stdout;
+    if (prune === "source" && status.split("\0").some((entry) => entry.startsWith("!! "))) {
+      throw new WorkspaceError("Move or remove ignored files before you prune this checkout");
+    }
     if (status) throw new WorkspaceError("Refusing to change a checkout with staged, unstaged, or untracked files");
 
     const submodules = await this.tryRun(["submodule", "status", "--recursive"], cwd);
+    if (prune && !submodules.ok) throw new WorkspaceError(`Cannot verify submodules at ${cwd}`);
     if (submodules.ok && submodules.stdout.split("\n").some((line) => line.startsWith("+") || line.startsWith("U"))) {
       throw new WorkspaceError("Refusing to change a checkout with a dirty submodule");
     }
 
-    for (const path of ["MERGE_HEAD", "REBASE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD"]) {
+    for (const path of [
+      "MERGE_HEAD",
+      "REBASE_HEAD",
+      "CHERRY_PICK_HEAD",
+      "REVERT_HEAD",
+      "rebase-apply",
+      "rebase-merge",
+    ]) {
       const gitPath = await this.tryRun(["rev-parse", "--git-path", path], cwd);
-      if (gitPath.ok && (await existingPath(resolve(cwd, gitPath.stdout.trim())))) {
-        throw new WorkspaceError("Refusing to change a checkout during a merge or rebase");
-      }
-    }
-    for (const path of ["rebase-apply", "rebase-merge"]) {
-      const gitPath = await this.tryRun(["rev-parse", "--git-path", path], cwd);
+      if (prune && !gitPath.ok) throw new WorkspaceError(`Cannot verify Git operation state at ${cwd}`);
       if (gitPath.ok && (await existingPath(resolve(cwd, gitPath.stdout.trim())))) {
         throw new WorkspaceError("Refusing to change a checkout during a merge or rebase");
       }
@@ -354,10 +275,6 @@ export class GitRepository {
     }
     await this.assertClean(cwd);
     await this.run(["checkout", branch], cwd);
-  }
-
-  async detach(cwd: string, oid: string): Promise<void> {
-    await this.run(["checkout", "--detach", oid], cwd);
   }
 
   async createBranch(branch: string, from: string, cwd: string): Promise<void> {
@@ -397,17 +314,6 @@ export class GitRepository {
 
   async removeWorktree(path: string): Promise<void> {
     await this.run(["worktree", "remove", path]);
-  }
-
-  async removeWorktreeForce(path: string): Promise<void> {
-    await this.run(["worktree", "remove", "--force", path]);
-  }
-
-  async removeBranchConfig(branch: string): Promise<void> {
-    const result = await this.tryRun(["config", "--local", "--remove-section", `branch.${branch}`]);
-    if (!result.ok && result.stderr.trim() && !/no such section/i.test(result.stderr)) {
-      throw conciseProcessError("git", ["config"], { stdout: result.stdout, stderr: result.stderr, code: 1 });
-    }
   }
 
   async deleteBranch(branch: string): Promise<void> {

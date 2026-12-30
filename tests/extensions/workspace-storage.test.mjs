@@ -16,7 +16,6 @@ import {
   WorkspaceService,
   stableHash,
   git,
-  gitSucceeds,
   repository,
   removeRepository,
   FakeSessions,
@@ -125,7 +124,6 @@ test("managed path checks exclude lease state, Git worktree metadata, and unrela
     assert.equal(await service.git.isManagedWorktree(join(primary, ".ws", hash, "src")), true);
     for (const path of [
       join(state.root, ".state", "src"),
-      join(state.root, ".merge-operation", "src"),
       join(state.root, "unrelated", "src"),
       join(state.root, hash, "pm"),
       join(state.root, hash, "src", "nested"),
@@ -139,58 +137,43 @@ test("managed path checks exclude lease state, Git worktree metadata, and unrela
   }
 });
 
-test("legacy .ws workspaces keep their sessions and support prune and merge cleanup", async (t) => {
-  for (const operation of ["prune", "merge"]) {
-    await t.test(operation, async () => {
-      const root = await repository();
-      try {
-        const sessions = new FakeSessions(root);
-        const service = new WorkspaceService(root, { sessions });
-        const branch = `feature/legacy-${operation}`;
-        const workspace = join(await realpath(root), ".ws", stableHash(branch));
-        const source = join(workspace, "src");
-        const baseOid = git(root, "rev-parse", "main");
-        git(root, "worktree", "add", "-b", branch, source);
-        await service.git.initializeWorkspacePm(join(workspace, "pm"));
-        const { state, record } = await mapWorkspace(service, sessions, branch, source);
-        const excludePath = join(state.commonDir, "info", "exclude");
-        const excludes = `${await readFile(excludePath, "utf8")}\n/.ws/\n`;
-        await writeFile(excludePath, excludes);
-        await state.putWorkspace({ ...record, baseBranch: "main", baseOid });
-        const sessionContents = await readFile(record.session, "utf8");
-        const created = await service.activate({ type: "branch", branch }, { parallel: true, switchSession: switcher([]) });
+test("legacy .ws workspaces resume their sessions and stay after a local merge without a tracked PR", async (t) => {
+  const root = await repository();
+  t.after(() => removeRepository(root));
+  const sessions = new FakeSessions(root);
+  const service = new WorkspaceService(root, { sessions });
+  const branch = "feature/legacy";
+  const workspace = join(await realpath(root), ".ws", stableHash(branch));
+  const source = join(workspace, "src");
+  const baseOid = git(root, "rev-parse", "main");
+  git(root, "worktree", "add", "-b", branch, source);
+  await service.git.initializeWorkspacePm(join(workspace, "pm"));
+  const { state, record } = await mapWorkspace(service, sessions, branch, source);
+  const excludePath = join(state.commonDir, "info", "exclude");
+  const excludes = `${await readFile(excludePath, "utf8")}\n/.ws/\n`;
+  await writeFile(excludePath, excludes);
+  await state.putWorkspace({ ...record, baseBranch: "main", baseOid });
+  const sessionContents = await readFile(record.session, "utf8");
+  const created = await service.activate({ type: "branch", branch }, { parallel: true, switchSession: switcher([]) });
 
-        assert.equal(created.record.cwd, source);
-        assert.equal(created.record.session, record.session);
-        assert.equal(created.createdSession, false);
-        assert.equal(created.createdWorktree, undefined);
-        assert.deepEqual(sessions.forks, []);
-        assert.equal(await service.git.isManagedWorktree(source), true);
-        await assert.rejects(lstat(state.workspacePath(branch)), { code: "ENOENT" });
-        assert.equal(await readFile(excludePath, "utf8"), excludes);
-        await writeFile(join(source, "legacy.txt"), "legacy\n");
-        git(source, "add", "legacy.txt");
-        git(source, "commit", "-m", "legacy work");
+  assert.equal(created.record.cwd, source);
+  assert.equal(created.record.session, record.session);
+  assert.equal(created.createdSession, false);
+  assert.equal(created.createdWorktree, undefined);
+  assert.deepEqual(sessions.forks, []);
+  assert.equal(await service.git.isManagedWorktree(source), true);
+  await assert.rejects(lstat(state.workspacePath(branch)), { code: "ENOENT" });
+  assert.equal(await readFile(excludePath, "utf8"), excludes);
 
-        if (operation === "prune") {
-          git(root, "merge", "--ff-only", branch);
-          await state.releaseLease(created.record);
-          assert.deepEqual((await service.prune()).pruned, [branch]);
-          assert.equal(gitSucceeds(root, "show-ref", "--verify", "--quiet", `refs/heads/${branch}`), true);
-        } else {
-          const sourceService = new WorkspaceService(source, { sessions });
-          const plan = await sourceService.prepareMerge({ base: "main", mode: "ff" }, record.session);
-          const cleanup = await sourceService.mergeWorkspace(plan);
-          await sourceService.cleanupMergedWorkspace(cleanup);
-          assert.equal(gitSucceeds(root, "show-ref", "--verify", "--quiet", `refs/heads/${branch}`), false);
-        }
-        assert.equal(await state.getWorkspace(branch), undefined);
-        await assert.rejects(lstat(workspace), { code: "ENOENT" });
-        assert.equal(await readFile(join(root, "legacy.txt"), "utf8"), "legacy\n");
-        assert.equal(await readFile(record.session, "utf8"), sessionContents);
-      } finally {
-        await removeRepository(root);
-      }
-    });
-  }
+  await writeFile(join(source, "legacy.txt"), "legacy\n");
+  git(source, "add", "legacy.txt");
+  git(source, "commit", "-m", "legacy work");
+  git(root, "merge", "--ff-only", branch);
+  await state.releaseLease(created.record);
+
+  assert.deepEqual((await service.prune()).pruned, []);
+  assert.equal((await state.getWorkspace(branch))?.session, record.session);
+  assert.equal(git(source, "branch", "--show-current"), branch);
+  assert.equal(await realpath(join(workspace, "pm")), join(workspace, "pm"));
+  assert.equal(await readFile(record.session, "utf8"), sessionContents);
 });

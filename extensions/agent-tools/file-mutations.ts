@@ -128,7 +128,7 @@ function resolveTarget(root: string, entry: FileEntry, getPm?: () => WorkspacePm
     if (!pm || pm.source !== root) {
       throw new FileMutationError(
         "invalid_path",
-        "Use '../pm/' only from the source directory of an active managed workspace with a PM repository.",
+        "Use '../pm/' only from the source directory of an active workspace with a PM repository.",
         entry,
       );
     }

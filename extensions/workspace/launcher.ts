@@ -8,6 +8,7 @@ import { WorkspaceError } from "./process.ts";
 import { readWorkspaceRepositories, workspaceAgentDir } from "./registry.ts";
 import type {
   NewWorkspaceOptions,
+  PruneResult,
   WorkspaceDescribeOptions,
   WorkspaceLaunchCandidate,
   WorkspaceStatus,
@@ -20,10 +21,8 @@ interface WorkspaceLaunchPlan {
   args: string[];
 }
 
-interface PrunePlan {
+interface PrunePlan extends PruneResult {
   action: "prune";
-  pruned: string[];
-  skipped: Array<{ branch: string; reason: string }>;
 }
 
 interface ListPlan {
@@ -60,7 +59,7 @@ function usage(): string {
   piw --current [launch options] [-- <Pi arguments>]
   piw new <branch> [new options] [launch options] [-- <Pi arguments>]
   piw describe [branch] <label options>
-  piw prune
+  piw prune [--dry-run]
   piw --help  (also: piw -h)
 
 List workspaces (does not start Pi):
@@ -99,8 +98,12 @@ Update labels (does not start Pi):
                       Use an empty quoted value ("") to clear a label.
 
 Remove workspaces:
-  prune               Remove inactive managed workspaces when their work is
-                      integrated or their remote branch no longer exists.
+  prune               Remove clean, inactive worktrees that Pi created or
+                      adopted. GitHub must confirm that every tracked PR is
+                      merged. At least one PR head must match the local tip.
+                      Ignored source files block removal. Keep branches, PM
+                      data, and session history.
+  --dry-run           Show what prune would remove. Make no changes.
 
 Examples:
   piw
@@ -247,6 +250,7 @@ export interface LauncherArguments {
   profile?: string;
   expectedSession?: string;
   prune?: true;
+  dryRun?: true;
   list?: true;
   listScope?: "global" | "local";
   current?: true;
@@ -261,6 +265,7 @@ export function parseLauncherArguments(args: string[]): LauncherArguments {
   let profile: string | undefined;
   let expectedSession: string | undefined;
   let prune = false;
+  let dryRun = false;
   let list = false;
   let listScope: "global" | "local" | undefined;
   let current = false;
@@ -293,7 +298,7 @@ export function parseLauncherArguments(args: string[]): LauncherArguments {
       continue;
     }
     if (arg === "new" || arg === "describe") {
-      if (prune) throw new WorkspaceError("piw prune accepts no arguments");
+      if (prune) throw new WorkspaceError("piw prune accepts only --dry-run");
       if (list) throw new WorkspaceError("piw --list accepts no arguments");
       if (target) throw new WorkspaceError("piw accepts one workspace target");
       if (arg === "new") createWords = [];
@@ -305,8 +310,13 @@ export function parseLauncherArguments(args: string[]): LauncherArguments {
       continue;
     }
     if (arg === "prune") {
-      if (prune) throw new WorkspaceError("piw prune accepts no arguments");
+      if (prune) throw new WorkspaceError("piw prune accepts only --dry-run");
       prune = true;
+      continue;
+    }
+    if (arg === "--dry-run") {
+      if (dryRun) throw new WorkspaceError("piw prune accepts one --dry-run option");
+      dryRun = true;
       continue;
     }
     if (arg === "--list") {
@@ -329,6 +339,7 @@ export function parseLauncherArguments(args: string[]): LauncherArguments {
     if (target) throw new WorkspaceError("piw accepts one workspace target");
     target = arg;
   }
+  if (dryRun && !prune) throw new WorkspaceError("--dry-run requires piw prune");
   if (
     prune &&
     (parallel ||
@@ -339,9 +350,9 @@ export function parseLauncherArguments(args: string[]): LauncherArguments {
       target ||
       createWords ||
       describeWords ||
-      piArgs.length > 0)
+      args.includes("--"))
   ) {
-    throw new WorkspaceError("piw prune accepts no arguments");
+    throw new WorkspaceError("piw prune accepts only --dry-run");
   }
   if (current && (target || createWords || describeWords))
     throw new WorkspaceError("--current cannot be used with another workspace target");
@@ -370,6 +381,7 @@ export function parseLauncherArguments(args: string[]): LauncherArguments {
     ...(profile ? { profile } : {}),
     ...(expectedSession ? { expectedSession } : {}),
     ...(prune ? { prune: true as const } : {}),
+    ...(dryRun ? { dryRun: true as const } : {}),
     ...(list ? { list: true as const } : {}),
     ...(listScope ? { listScope } : {}),
     ...(current ? { current: true as const } : {}),
@@ -403,7 +415,7 @@ export async function resolveLaunch(
     return { action: "describe", output: `Updated workspace ${record.branch}.\n` };
   }
   if (parsed.prune) {
-    const result = await service.prune();
+    const result = parsed.dryRun ? await service.prune({ dryRun: true }) : await service.prune();
     return { action: "prune", ...result };
   }
   if (!isAbsolute(await workspaceAgentDir())) {

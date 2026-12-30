@@ -4,7 +4,6 @@ import { LAUNCH_PI_TOOL } from "../../extensions/workspace/launch-pi.ts";
 import {
   test,
   assert,
-  execFileSync,
   mkdtemp,
   mkdir,
   readFile,
@@ -14,11 +13,9 @@ import {
   tmpdir,
   dirname,
   join,
-  resolve,
   WorkspaceService,
   parseCommandWords,
   parseNewWorkspace,
-  parseWorkspaceMerge,
   parseWorkspaceTarget,
   GitRepository,
   NodeProcessRunner,
@@ -27,7 +24,6 @@ import {
   formatWorkspaceList,
   workspaceExtension,
   CREATE_WORKSPACE_TOOL,
-  WORKSPACE_MERGE_FINALIZE_TOOL,
   handleWorkspace,
   picker,
   git,
@@ -67,9 +63,6 @@ test("workspace parsers distinguish branch and pull request identifiers", () => 
     from: "current",
     parallel: true,
   });
-  assert.deepEqual(parseWorkspaceMerge(["main"]), { base: "main", mode: "ff" });
-  assert.deepEqual(parseWorkspaceMerge(["--squash", "branch:merge"]), { base: "merge", mode: "squash" });
-  assert.throws(() => parseWorkspaceMerge([]), /requires a base branch/);
   assert.deepEqual(parseLauncherArguments(["--worktree", "feature/test"]), {
     parallel: true,
     target: "feature/test",
@@ -105,7 +98,7 @@ test("workspace parsers distinguish branch and pull request identifiers", () => 
     list: true,
     piArgs: [],
   });
-  assert.throws(() => parseLauncherArguments(["prune", "feature/test"]), /piw prune accepts no arguments/);
+  assert.throws(() => parseLauncherArguments(["prune", "feature/test"]));
   assert.throws(() => parseLauncherArguments(["--list", "feature/test"]), /piw --list accepts only/);
   assert.throws(() => parseLauncherArguments(["--list", "--worktree"]), /piw --list accepts only/);
   assert.throws(() => parseLauncherArguments(["new"]), /piw new requires a branch name/);
@@ -143,7 +136,7 @@ test("piw list scope and current-branch launch options are distinct", () => {
     for (const args of [[`--${scope}`, "feature"], ["--current", `--${scope}`], [`--${scope}`, "--", "prompt"]]) {
       assert.throws(() => parseLauncherArguments(args), /piw --list accepts only/);
     }
-    assert.throws(() => parseLauncherArguments(["prune", `--${scope}`]), /piw prune accepts no arguments/);
+    assert.throws(() => parseLauncherArguments(["prune", `--${scope}`]));
     assert.throws(() => parseLauncherArguments([`--${scope}`, "new", "feature"]), /piw --list accepts/);
   }
   assert.throws(() => parseLauncherArguments(["--local", "--global"]), /cannot be used together/);
@@ -229,7 +222,7 @@ test("workspace aliases share local completion discovery and side-effect-free he
     return completions ? completions.map((item) => item.value) : null;
   };
   assert.deepEqual(await values(workspaceCommand, ""), [
-    "--help", "-h", "new", "describe", "merge", "prune", "--worktree", "feature/auth", "main", "#42",
+    "--help", "-h", "new", "adopt", "describe", "--worktree", "feature/auth", "main", "#42",
   ]);
   const discoveryGitCalls = gitCalls;
   assert.ok(discoveryGitCalls > 0);
@@ -281,13 +274,8 @@ test("workspace aliases share local completion discovery and side-effect-free he
   ]);
   assert.equal(await values(wsCommand, "new feature/new --no-worktree --worktree "), null);
   assert.equal(await values(wsCommand, "new feature/new --worktree --no-worktree "), null);
-  assert.deepEqual(await values(workspaceCommand, "merge "), [
-    "merge feature/auth", "merge main", "merge --squash",
-  ]);
-  assert.deepEqual(await values(workspaceCommand, "merge main "), ["merge main --squash"]);
-  assert.deepEqual(await values(workspaceCommand, "merge --squash "), [
-    "merge --squash feature/auth", "merge --squash main",
-  ]);
+  assert.equal(await values(workspaceCommand, "merge "), null);
+  assert.equal(await values(workspaceCommand, "prune "), null);
 
   const failedCommands = new Map();
   let failureDiscoveries = 0;
@@ -346,13 +334,6 @@ test("create_workspace creates an inactive worktree and links an external PM wor
     assert.equal((await (await service.state()).readLease(result.details.session)), undefined);
     assert.ok(result.content[0].text.includes(result.details.cwd));
     assert.ok(result.content[0].text.includes(LAUNCH_PI_TOOL));
-
-    await writeFile(join(result.details.cwd, "feature.txt"), "feature\n");
-    git(result.details.cwd, "add", "feature.txt");
-    git(result.details.cwd, "commit", "-m", "feature");
-    git(root, "merge", "--ff-only", "feature/tool");
-    assert.deepEqual((await service.prune()).pruned, ["feature/tool"]);
-    assert.equal(await realpath(pm), pmRoot);
   } finally {
     await removeRepository(root);
     await removeRepository(pm);
@@ -387,148 +368,6 @@ test("create_workspace uses an explicit repository cwd", async () => {
   }
 });
 
-test("/ws merge starts an agent commit workflow and enables its guarded finalizer", async () => {
-  const root = await repository();
-  try {
-    const sessions = new FakeSessions(root);
-    const rootService = new WorkspaceService(root, { sessions });
-    const created = await rootService.create({ branch: "feature/merge", parallel: true }, { parallel: true, switchSession: switcher([]) });
-    const commands = new Map();
-    const tools = new Map();
-    const messages = [];
-    let activeTools = ["read", "bash"];
-    workspaceExtension({
-      on() {},
-      appendEntry() {},
-      registerCommand(name, command) { commands.set(name, command); },
-      registerTool(tool) { tools.set(tool.name, tool); },
-      getActiveTools() { return activeTools; },
-      setActiveTools(next) { activeTools = next; },
-      sendUserMessage(message) { messages.push(message); },
-    }, {
-      createService: (cwd) => new WorkspaceService(cwd, { sessions }),
-    });
-    const notifications = [];
-    const context = {
-      mode: "tui",
-      cwd: created.record.cwd,
-      sessionManager: { getSessionFile: () => created.record.session },
-      ui: { notify: (...args) => notifications.push(args) },
-    };
-
-    await commands.get("ws").handler("merge main", context);
-
-    assert.deepEqual(notifications, []);
-    assert.equal(messages.length, 1);
-    // Check delivered branch refs and the tool identifier, not commit instructions.
-    assert.ok(messages[0].includes(created.record.branch));
-    assert.ok(messages[0].includes("main"));
-    assert.ok(messages[0].includes(WORKSPACE_MERGE_FINALIZE_TOOL));
-    assert.ok(activeTools.includes(WORKSPACE_MERGE_FINALIZE_TOOL));
-    const finalizer = tools.get(WORKSPACE_MERGE_FINALIZE_TOOL);
-    assert.ok(finalizer);
-    const cancelled = await finalizer.execute("call", {}, undefined, undefined, {
-      sessionManager: { getSessionFile: () => created.record.session },
-      ui: { confirm: async () => false },
-    });
-    assert.equal(cancelled.details.cancelled, true);
-    assert.equal(activeTools.includes(WORKSPACE_MERGE_FINALIZE_TOOL), false);
-    assert.equal(git(root, "for-each-ref", "--format=%(refname)", "refs/pi-workspace/recovery"), "");
-  } finally {
-    await removeRepository(root);
-  }
-});
-
-test("workspace finalizer defers destructive cleanup until Pi shuts down", async () => {
-  const root = await repository();
-  const originalCwd = process.cwd();
-  try {
-    const sessions = new FakeSessions(root);
-    const rootService = new WorkspaceService(root, { sessions });
-    const created = await rootService.create({ branch: "feature/deferred", parallel: true }, { parallel: true, switchSession: switcher([]) });
-    await writeFile(join(created.record.cwd, "feature.txt"), "feature\n");
-    git(created.record.cwd, "add", "feature.txt");
-    git(created.record.cwd, "commit", "-m", "feature");
-    const commands = new Map();
-    const tools = new Map();
-    let sessionShutdown;
-    let activeTools = ["read", "bash"];
-    workspaceExtension({
-      on(event, handler) {
-        if (event === "session_shutdown") sessionShutdown = handler;
-      },
-      appendEntry() {},
-      registerCommand(name, command) { commands.set(name, command); },
-      registerTool(tool) { tools.set(tool.name, tool); },
-      getActiveTools() { return activeTools; },
-      setActiveTools(next) { activeTools = next; },
-      sendUserMessage() {},
-    }, {
-      createService: (cwd) => new WorkspaceService(cwd, { sessions }),
-    });
-    const commandContext = {
-      mode: "tui",
-      cwd: created.record.cwd,
-      sessionManager: { getSessionFile: () => created.record.session },
-      ui: { notify() {} },
-    };
-    await commands.get("ws").handler("merge main", commandContext);
-    let shutdownRequested = false;
-
-    await tools.get(WORKSPACE_MERGE_FINALIZE_TOOL).execute("call", {}, undefined, undefined, {
-      sessionManager: { getSessionFile: () => created.record.session },
-      ui: { confirm: async () => true },
-      shutdown() { shutdownRequested = true; },
-    });
-
-    assert.equal(shutdownRequested, true);
-    assert.equal(await realpath(created.record.cwd), created.record.cwd);
-    assert.equal(gitSucceeds(root, "show-ref", "--verify", "--quiet", "refs/heads/feature/deferred"), true);
-    assert.equal(await readFile(join(root, "feature.txt"), "utf8"), "feature\n");
-    const pendingCleanup = await (await rootService.state()).getMergeCleanup("feature/deferred");
-    assert.equal(pendingCleanup?.phase, "merged");
-    assert.equal(pendingCleanup?.base, "main");
-
-    await sessionShutdown({}, { ui: { notify() {} } });
-
-    process.chdir(originalCwd);
-    await assert.rejects(realpath(created.record.cwd));
-    assert.equal(gitSucceeds(root, "show-ref", "--verify", "--quiet", "refs/heads/feature/deferred"), false);
-    assert.equal(await (await rootService.state()).getMergeCleanup("feature/deferred"), undefined);
-    assert.ok((await readFile(created.record.session, "utf8")).length > 0);
-  } finally {
-    process.chdir(originalCwd);
-    await removeRepository(root);
-  }
-});
-
-test("a prepared merge cleanup resumes the base update before deletion", async () => {
-  const root = await repository();
-  try {
-    const sessions = new FakeSessions(root);
-    const rootService = new WorkspaceService(root, { sessions });
-    const created = await rootService.create({ branch: "feature/resume", parallel: true }, { parallel: true, switchSession: switcher([]) });
-    await writeFile(join(created.record.cwd, "feature.txt"), "feature\n");
-    git(created.record.cwd, "add", "feature.txt");
-    git(created.record.cwd, "commit", "-m", "feature");
-    const service = new WorkspaceService(created.record.cwd, { sessions });
-    const plan = await service.prepareMerge({ base: "main", mode: "ff" }, created.record.session);
-    const merged = await service.mergeWorkspace(plan);
-    git(root, "reset", "--hard", merged.preMergeBaseOid);
-    await (await rootService.state()).putMergeCleanup({ ...merged, phase: "prepared" });
-
-    const pending = await service.pendingMergeCleanup("main", created.record.session);
-    const resumed = await service.resumeMergeCleanup(pending);
-
-    assert.equal(resumed.phase, "merged");
-    assert.equal(git(root, "rev-parse", "main"), resumed.baseOid);
-    await service.cleanupMergedWorkspace(resumed);
-    assert.equal(gitSucceeds(root, "show-ref", "--verify", "--quiet", "refs/heads/feature/resume"), false);
-  } finally {
-    await removeRepository(root);
-  }
-});
-
 test("workspace completions escape ambiguous branch targets", async () => {
   const commands = new Map();
   workspaceExtension({
@@ -539,7 +378,7 @@ test("workspace completions escape ambiguous branch targets", async () => {
       return {
         state: async () => ({ listWorkspaces: async () => [] }),
         git: {
-          localBranches: async () => ["#7", "42", "branch:legacy", "feature/auth", "new", "prune"],
+          localBranches: async () => ["#7", "42", "adopt", "branch:legacy", "feature/auth", "merge", "new", "prune"],
           localRefs: async () => [],
         },
       };
@@ -556,8 +395,10 @@ test("workspace completions escape ambiguous branch targets", async () => {
   assert.deepEqual(completions?.filter((item) => item.description === "Local branch"), [
     { value: "branch:#7", label: "#7", description: "Local branch" },
     { value: "branch:42", label: "42", description: "Local branch" },
+    { value: "branch:adopt", label: "adopt", description: "Local branch" },
     { value: "branch:branch:legacy", label: "branch:legacy", description: "Local branch" },
     { value: "feature/auth", label: "feature/auth", description: "Local branch" },
+    { value: "branch:merge", label: "merge", description: "Local branch" },
     { value: "branch:new", label: "new", description: "Local branch" },
     { value: "branch:prune", label: "prune", description: "Local branch" },
   ]);
@@ -570,10 +411,39 @@ test("workspace completions escape ambiguous branch targets", async () => {
   assert.deepEqual(await values("--worktree "), [
     "--worktree branch:#7",
     "--worktree branch:42",
+    "--worktree branch:adopt",
     "--worktree branch:branch:legacy",
     "--worktree feature/auth",
+    "--worktree branch:merge",
     "--worktree branch:new",
     "--worktree branch:prune",
+  ]);
+});
+
+test("retired workspace command names require a prefix when used as branches", async () => {
+  const targets = [];
+  const notifications = [];
+  let pruneCalls = 0;
+  const service = {
+    async activate(target) { targets.push(target); },
+    async prune() { pruneCalls++; },
+  };
+  const context = {
+    mode: "tui",
+    cwd: "/repo",
+    ui: { notify: (_message, level) => notifications.push(level) },
+  };
+
+  for (const branch of ["merge", "prune"]) {
+    await handleWorkspace(branch, context, service);
+    await handleWorkspace(`branch:${branch}`, context, service);
+  }
+
+  assert.deepEqual(notifications, ["error", "error"]);
+  assert.equal(pruneCalls, 0);
+  assert.deepEqual(targets, [
+    { type: "branch", branch: "merge" },
+    { type: "branch", branch: "prune" },
   ]);
 });
 
@@ -791,7 +661,7 @@ test("managed worktrees use opaque paths in the Git common directory and initial
   }
 });
 
-test("piw prune removes an inactive workspace after its remote branch is deleted", async () => {
+test("prune retains a workspace without a tracked PR after remote branch deletion", async () => {
   const root = await repository();
   const remote = await mkdtemp(join(tmpdir(), "pi-workspace-remote-"));
   try {
@@ -803,40 +673,27 @@ test("piw prune removes an inactive workspace after its remote branch is deleted
     const created = await service.create({ branch: "feature/prune", parallel: true }, { parallel: true, switchSession: switcher([]) });
     const state = await service.state();
     await state.releaseLease(created.record);
+    await writeFile(join(created.record.cwd, "feature.txt"), "feature\n");
+    git(created.record.cwd, "add", "feature.txt");
+    git(created.record.cwd, "commit", "-m", "feature");
+    const head = git(created.record.cwd, "rev-parse", "HEAD");
     git(root, "push", "-u", "origin", "feature/prune");
-
-    const retained = await service.prune();
-    assert.deepEqual(retained.pruned, []);
-    assert.match(retained.skipped.find((entry) => entry.branch === "feature/prune")?.reason ?? "", /remote branch exists/);
-    const notifications = [];
-    await handleWorkspace("prune", {
-      mode: "tui",
-      cwd: root,
-      ui: { notify: (...args) => notifications.push(args) },
-    }, service);
-    assert.match(notifications.at(-1)?.[0] ?? "", /Skipped: feature\/prune \(remote branch exists/);
-    assert.equal(await realpath(created.record.cwd), created.record.cwd);
-
     git(root, "push", "origin", "--delete", "feature/prune");
-    const pendingPm = join(dirname(created.record.cwd), "pm", "pending.txt");
-    await writeFile(pendingPm, "pending\n");
-    const dirty = await service.prune();
-    assert.match(dirty.skipped.find((entry) => entry.branch === "feature/prune")?.reason ?? "", /Refusing to change a checkout/);
-    assert.equal(await realpath(created.record.cwd), created.record.cwd);
-    await rm(pendingPm);
-    const output = execFileSync(resolve(process.cwd(), "bin/piw"), ["prune"], { cwd: root, encoding: "utf8" });
+    assert.equal(git(root, "ls-remote", "--heads", "origin", "refs/heads/feature/prune"), "");
 
-    assert.match(output, /Pruned feature\/prune\./);
-    assert.equal(await state.getWorkspace("feature/prune"), undefined);
-    assert.equal(gitSucceeds(root, "show-ref", "--verify", "--quiet", "refs/heads/feature/prune"), true);
-    await assert.rejects(realpath(created.record.cwd));
+    const result = await service.prune();
+
+    assert.deepEqual(result.pruned, []);
+    assert.equal((await state.getWorkspace("feature/prune"))?.session, created.record.session);
+    assert.equal(git(created.record.cwd, "rev-parse", "HEAD"), head);
+    assert.equal(git(root, "rev-parse", "refs/heads/feature/prune"), head);
   } finally {
     await removeRepository(root);
     await rm(remote, { recursive: true, force: true });
   }
 });
 
-test("prune removes normally merged and squash-merged local workspaces", async (t) => {
+test("prune retains locally integrated workspaces without a tracked PR", async (t) => {
   for (const mode of ["ff", "squash"]) {
     await t.test(mode, async () => {
       const root = await repository();
@@ -858,57 +715,13 @@ test("prune removes normally merged and squash-merged local workspaces", async (
 
         const result = await service.prune();
 
-        assert.deepEqual(result.pruned, [`feature/${mode}`]);
-        assert.equal(await state.getWorkspace(`feature/${mode}`), undefined);
-        assert.equal(gitSucceeds(root, "show-ref", "--verify", "--quiet", `refs/heads/feature/${mode}`), true);
-        await assert.rejects(realpath(created.record.cwd));
+        assert.deepEqual(result.pruned, []);
+        assert.equal((await state.getWorkspace(`feature/${mode}`))?.session, created.record.session);
+        assert.equal(git(created.record.cwd, "branch", "--show-current"), `feature/${mode}`);
+        assert.equal(await readFile(join(created.record.cwd, `${mode}.txt`), "utf8"), `${mode}\n`);
       } finally {
         await removeRepository(root);
       }
     });
-  }
-});
-
-test("prune never removes its current managed checkout", async () => {
-  const root = await repository();
-  try {
-    const sessions = new FakeSessions(root);
-    const rootService = new WorkspaceService(root, { sessions });
-    const created = await rootService.create({ branch: "feature/current", parallel: true }, { parallel: true, switchSession: switcher([]) });
-    await writeFile(join(created.record.cwd, "feature.txt"), "feature\n");
-    git(created.record.cwd, "add", "feature.txt");
-    git(created.record.cwd, "commit", "-m", "feature");
-    git(root, "merge", "--ff-only", "feature/current");
-    await (await rootService.state()).releaseLease(created.record);
-
-    const result = await new WorkspaceService(created.record.cwd, { sessions }).prune();
-
-    assert.match(result.skipped.find((entry) => entry.branch === "feature/current")?.reason ?? "", /current checkout/);
-    assert.equal(await realpath(created.record.cwd), created.record.cwd);
-  } finally {
-    await removeRepository(root);
-  }
-});
-
-test("prune keeps a workspace when its matching squash commit was reverted", async () => {
-  const root = await repository();
-  try {
-    const sessions = new FakeSessions(root);
-    const service = new WorkspaceService(root, { sessions });
-    const created = await service.create({ branch: "feature/reverted", parallel: true }, { parallel: true, switchSession: switcher([]) });
-    await writeFile(join(created.record.cwd, "feature.txt"), "feature\n");
-    git(created.record.cwd, "add", "feature.txt");
-    git(created.record.cwd, "commit", "-m", "feature");
-    git(root, "merge", "--squash", "feature/reverted");
-    git(root, "commit", "-m", "squash feature");
-    git(root, "revert", "--no-edit", "HEAD");
-    await (await service.state()).releaseLease(created.record);
-
-    const result = await service.prune();
-
-    assert.deepEqual(result.pruned, []);
-    assert.equal(await realpath(created.record.cwd), created.record.cwd);
-  } finally {
-    await removeRepository(root);
   }
 });

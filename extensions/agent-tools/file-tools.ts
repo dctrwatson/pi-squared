@@ -327,7 +327,7 @@ export function createAgentWriteTool(
     // These overrides follow Pi's built-in selection. Do not activate a disabled tool.
     defaultActive: false,
     description:
-      "Write path and content (can overwrite), or use files with relative paths. For files, set overwrite: true to replace, use ../pm/ for managed workspace PM files, and check ok in Codemode.",
+      "Write path and content (can overwrite), or use files with relative paths. For files, set overwrite: true to replace, use ../pm/ for workspace PM files, and check ok in Codemode.",
     parameters: writeParameters,
     constrainedSampling: false,
     outputSchema: Type.Union([Type.String(), writeResult, writeError]),
@@ -421,7 +421,7 @@ export function createAgentEditTool(
     ...coreEdit,
     defaultActive: false,
     description:
-      "Replace literal text in one or more files by relative path. In an active managed workspace, use ../pm/ for PM files. In Codemode, check ok.",
+      "Replace literal text in one or more files by relative path. Use ../pm/ for workspace PM files. In Codemode, check ok.",
     promptSnippet: "Replace text in files",
     promptGuidelines: [
       "Use edit for disjoint matches in the original file. Each match must be unique unless match_at selects its 1-based start line and optional column.",

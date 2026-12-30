@@ -7,7 +7,7 @@ import { normalizeWorkspaceLabels, workspaceLabelText } from "./labels.ts";
 import { conciseProcessError, WorkspaceError } from "./process.ts";
 import { rememberWorkspaceRepository } from "./registry.ts";
 import { readWorkspaceSession, type WorkspaceSessionSnapshot } from "./sessions.ts";
-import type { LeaseRecord, WorkspaceLabels, WorkspaceMergeCleanup, WorkspaceRecord } from "./types.ts";
+import type { LeaseRecord, WorkspaceLabels, WorkspaceRecord } from "./types.ts";
 
 const CONFIG_PREFIX = "pi-workspace";
 const MUTATION_LOCK_REF = "refs/pi-workspace/mutation-lock";
@@ -82,11 +82,13 @@ export class WorkspaceState {
   readonly git: GitRepository;
   readonly commonDir: string;
   readonly primaryCwd: string;
+  readonly currentCwd: string;
 
-  constructor(git: GitRepository, commonDir: string, primaryCwd: string) {
+  constructor(git: GitRepository, commonDir: string, primaryCwd: string, currentCwd = primaryCwd) {
     this.git = git;
     this.commonDir = commonDir;
     this.primaryCwd = primaryCwd;
+    this.currentCwd = currentCwd;
   }
 
   get root(): string {
@@ -141,8 +143,21 @@ export class WorkspaceState {
     return `branch.${branch}.pi-workspace-base-oid`;
   }
 
-  mergeCleanupKey(branch: string): string {
-    return `branch.${branch}.pi-workspace-merge-cleanup`;
+  worktreeIdKey(branch: string): string {
+    return `branch.${branch}.pi-workspace-id`;
+  }
+
+  workspaceKeys(branch: string): string[] {
+    return [
+      this.prKey(branch),
+      this.nameKey(branch),
+      this.descriptionKey(branch),
+      this.baseKey(branch),
+      this.baseOidKey(branch),
+      this.worktreeIdKey(branch),
+      this.lastKey,
+      this.sessionKey(branch),
+    ];
   }
 
   get lastKey(): string {
@@ -223,6 +238,7 @@ export class WorkspaceState {
     const prUrls = config.getAll(this.prKey(branch));
     const baseBranch = config.get(this.baseKey(branch));
     const baseOid = config.get(this.baseOidKey(branch));
+    const worktreeId = config.get(this.worktreeIdKey(branch));
     const labels = await this.getWorkspaceLabels(branch, config);
     const metadata = stored?.metadata;
     const prs = metadata?.prs?.filter((pr) => prUrls.some((url) => sameUrl(pr.url, url)));
@@ -233,6 +249,7 @@ export class WorkspaceState {
         branch,
         ...(baseBranch ? { baseBranch } : {}),
         ...(baseOid ? { baseOid } : {}),
+        ...(worktreeId !== undefined ? { worktreeId } : {}),
         ...labels,
         session,
         cwd: metadata?.cwd ?? stored?.header.cwd ?? this.commonDir,
@@ -242,42 +259,6 @@ export class WorkspaceState {
       },
       session: stored,
     };
-  }
-
-  async getMergeCleanup(branch: string): Promise<WorkspaceMergeCleanup | undefined> {
-    const value = await this.getConfig(this.mergeCleanupKey(branch));
-    if (!value) return undefined;
-    try {
-      const cleanup = JSON.parse(value) as Partial<WorkspaceMergeCleanup>;
-      if (
-        typeof cleanup.source !== "string" ||
-        typeof cleanup.base !== "string" ||
-        typeof cleanup.baseOid !== "string" ||
-        (cleanup.phase !== "prepared" && cleanup.phase !== "merged") ||
-        typeof cleanup.session !== "string" ||
-        typeof cleanup.sourceCwd !== "string" ||
-        typeof cleanup.sourceOid !== "string" ||
-        typeof cleanup.initialSourceOid !== "string" ||
-        typeof cleanup.primaryCwd !== "string" ||
-        typeof cleanup.preMergeBaseOid !== "string" ||
-        typeof cleanup.recoveryRef !== "string" ||
-        cleanup.source !== branch ||
-        (cleanup.finalRecoveryRef !== undefined && typeof cleanup.finalRecoveryRef !== "string")
-      ) {
-        throw new Error("invalid cleanup");
-      }
-      return cleanup as WorkspaceMergeCleanup;
-    } catch {
-      throw new WorkspaceError(`Workspace merge cleanup state is invalid for ${branch}`);
-    }
-  }
-
-  async putMergeCleanup(cleanup: WorkspaceMergeCleanup): Promise<void> {
-    await this.setConfig(this.mergeCleanupKey(cleanup.source), JSON.stringify(cleanup));
-  }
-
-  async removeMergeCleanup(branch: string): Promise<void> {
-    await this.unsetConfig(this.mergeCleanupKey(branch));
   }
 
   async listWorkspaces(): Promise<WorkspaceRecord[]> {
@@ -290,7 +271,7 @@ export class WorkspaceState {
       "--local",
       "--null",
       "--get-regexp",
-      "^branch\\..*\\.pi-workspace-(session|pr|base|base-oid|name|description)$|^pi-workspace\\.last$",
+      "^branch\\..*\\.pi-workspace-(session|pr|base|base-oid|name|description|id|merge-cleanup)$|^pi-workspace\\.last$",
     ];
     const result = await this.git.runner.run("git", args, { cwd: this.git.cwd });
     if (result.code !== 0 && (result.code !== 1 || result.stderr)) throw conciseProcessError("git", args, result);
@@ -325,6 +306,7 @@ export class WorkspaceState {
     const current: WorkspaceRecord = { ...record, ...normalizeWorkspaceLabels(record), version: 2 };
     await this.setConfig(this.sessionKey(current.branch), current.session);
     await this.setConfigValues(this.prKey(current.branch), current.prUrls ?? current.prs?.map((pr) => pr.url) ?? []);
+    if (current.worktreeId) await this.setConfig(this.worktreeIdKey(current.branch), current.worktreeId);
     if (current.baseBranch) await this.setConfig(this.baseKey(current.branch), current.baseBranch);
     if (current.baseOid) await this.setConfig(this.baseOidKey(current.branch), current.baseOid);
     await this.putWorkspaceLabels(current.branch, current);
@@ -336,14 +318,9 @@ export class WorkspaceState {
   }
 
   async removeWorkspace(branch: string): Promise<void> {
-    await this.unsetConfig(this.sessionKey(branch));
-    await this.unsetConfig(this.prKey(branch));
-    await this.unsetConfig(this.nameKey(branch));
-    await this.unsetConfig(this.descriptionKey(branch));
-    await this.unsetConfig(this.baseKey(branch));
-    await this.unsetConfig(this.baseOidKey(branch));
-    await this.unsetConfig(this.mergeCleanupKey(branch));
-    if ((await this.getLast()) === branch) await this.unsetConfig(this.lastKey);
+    for (const key of this.workspaceKeys(branch)) {
+      if (key !== this.lastKey || (await this.getLast()) === branch) await this.unsetConfig(key);
+    }
   }
 
   async getLast(): Promise<string | undefined> {
@@ -364,15 +341,31 @@ export class WorkspaceState {
     return join(this.leasesRoot, `${stableHash(session, 32)}.json`);
   }
 
-  async readLease(session: string): Promise<LeaseRecord | undefined> {
+  async readLease(session: string, strict = false): Promise<LeaseRecord | undefined> {
     try {
-      return JSON.parse(await readFile(this.leasePath(session), "utf8")) as LeaseRecord;
-    } catch {
+      const lease: LeaseRecord = JSON.parse(await readFile(this.leasePath(session), "utf8"));
+      if (
+        strict &&
+        (lease.version !== 1 ||
+          lease.session !== session ||
+          lease.repository !== this.commonDir ||
+          !Number.isSafeInteger(lease.pid) ||
+          lease.pid <= 0 ||
+          !lease.hostname ||
+          !lease.branch)
+      ) {
+        throw new WorkspaceError("Invalid workspace lease");
+      }
+      return lease;
+    } catch (error) {
+      if (strict && !(error instanceof Error && "code" in error && error.code === "ENOENT")) {
+        throw new WorkspaceError("Cannot verify the workspace lease");
+      }
       return undefined;
     }
   }
 
-  async processIsLive(lease: LeaseRecord): Promise<boolean> {
+  async processIsLive(lease: Pick<LeaseRecord, "pid" | "hostname">): Promise<boolean> {
     return processIsLive(lease.pid, lease.hostname);
   }
 
