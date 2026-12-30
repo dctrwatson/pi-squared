@@ -5,6 +5,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createExtensionRuntime, createWriteToolDefinition, ExtensionRunner } from "@earendil-works/pi-coding-agent";
 import { validateToolArguments } from "@earendil-works/pi-ai";
+import { convertResponsesTools } from "../../node_modules/@earendil-works/pi-ai/dist/api/openai-responses-shared.js";
+import { Check } from "typebox/value";
 
 const readModule = await import("../../extensions/agent-tools/read.ts");
 const agentModule = await import("../../extensions/agent-tools/index.ts");
@@ -58,10 +60,6 @@ test("agent-tools register once and preserve selections for every provider", asy
 
     const expected = ["ask_user", "bash", "bash_job", "edit", "find", "gh", "git", "grep", "read", "web_search", "write"];
     assert.deepEqual(tools.map((tool) => tool.name).sort(), expected);
-    for (const name of ["read", "bash"]) {
-      assert.deepEqual(tools.find((tool) => tool.name === name).constrainedSampling,
-        { type: "json_schema", strict: "prefer" });
-    }
     const ctx = { ...context(process.cwd()), model: provider ? { provider } : undefined };
     await handlers.get("session_start")({}, ctx);
     await handlers.get("session_start")({}, ctx);
@@ -83,6 +81,29 @@ test("agent-tools register once and preserve selections for every provider", asy
       assert.deepEqual(tools.map((tool) => tool.name).sort(), expected);
     }
     assert.deepEqual(notifications, []);
+  }
+});
+
+test("Codex declarations accept minimal calls without null placeholders", () => {
+  const tools = [];
+  agentModule.default({ on() {}, registerTool(tool) { tools.push(tool); } });
+  // The provider can promote optional fields to required ones after registration.
+  const declarations = convertResponsesTools(tools, { strict: null, supportsStrictMode: true });
+  const inputs = {
+    read: { path: "a" },
+    edit: { edits: [{ path: "a", old_text: "old", new_text: "new" }] },
+    write: { files: [{ path: "a", content: "new" }] },
+    find: { pattern: "*" },
+    grep: { pattern: "word" },
+    bash: { command: "true" },
+    bash_job: { action: "status", job_id: "job_1" },
+    git: { args: ["status"] },
+    gh: { args: ["version"] },
+    ask_user: { prompt: "Which?" },
+    web_search: { query: "query" },
+  };
+  for (const { name, parameters } of declarations) {
+    assert.ok(Check(parameters, inputs[name]), name);
   }
 });
 

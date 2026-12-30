@@ -537,6 +537,24 @@ test("native read keeps byte and opt-in line pages structured and default line p
   assert.deepEqual(value.invalid, ["rejected", "rejected"]);
 });
 
+test("codemode reads multiple ranges and a bounded tail from the same file", async (t) => {
+  const f = await fixture(t);
+  await writeFile(join(f.root, "source"), "one\r\nskip\nthree\nfour\nlast");
+  const result = await f.run(`
+    const path = "source";
+    const ranges = [{ start_line: 1, end_line: 1 }, { start_line: 3, end_line: 4 }];
+    const head = await tools.read({ path, ranges, structured: true, max_bytes: 11 });
+    const rest = await tools.read({ path, ranges: head.next_ranges, structured: true });
+    const tail = await tools.read({ path, tail_lines: 1, structured: true });
+    const plain = await tools.read({ path, tail_lines: 1 });
+    return { lines: [...head.ranges, ...rest.ranges].map(r => [r.start_line, r.text]),
+      pending: rest.next_ranges, tail: tail.text, plain: typeof plain };
+  `);
+  assert.deepEqual(parseCodemodeOutput(result), {
+    lines: [[1, "one\r\n"], [3, "three\n"], [4, "four\n"]], pending: [], tail: "last", plain: "string",
+  });
+});
+
 test("provider-visible direct byte reads include separate continuation and EOF metadata", async (t) => {
   const f = await fixture(t, { activateCodemode: false });
   const received = [];

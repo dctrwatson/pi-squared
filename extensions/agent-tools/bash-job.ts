@@ -214,7 +214,7 @@ export function createAgentBashJobTool(
     description:
       "Inspect a managed Bash job. Cancelling wait does not stop the job; cancel does. Output defaults to a saved-log tail; use next_start_byte as start_byte to continue.",
     promptSnippet: "Inspect or stop a managed Bash job",
-    constrainedSampling: { type: "json_schema", strict: "prefer" },
+    constrainedSampling: false,
     prepareArguments: (raw) => prepareInputArguments(raw, optionalFields, normalizeBashJobInput),
     prepareLoadout: () => (current().retainedCount === 0 ? { hiddenDeclarations: ["bash_job"] } : undefined),
     renderCall(args, theme, context) {

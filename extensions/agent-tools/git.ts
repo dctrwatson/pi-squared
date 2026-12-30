@@ -1,5 +1,5 @@
 import { constants } from "node:fs";
-import { access, stat } from "node:fs/promises";
+import { access, open, stat } from "node:fs/promises";
 import { delimiter, resolve } from "node:path";
 import type { ImageContent, TextContent } from "@earendil-works/pi-ai";
 import type { AgentToolUpdateCallback, ExtensionContext, ToolDefinition } from "@earendil-works/pi-coding-agent";
@@ -8,6 +8,7 @@ import { type Static, Type } from "typebox";
 import { DirectProcessError, type DirectProcessErrorCode, runDirectProcess } from "./direct-process.ts";
 import { omitNullOptionalFields, prepareInputArguments } from "./optional-input.ts";
 import type { ProcessArtifact } from "./process-artifacts.ts";
+import { processEnvelopeOutputSchema, processToolResult } from "./process-envelope.ts";
 import {
   DEFAULT_PROCESS_OUTPUT_BYTES,
   type FormattedProcessResult,
@@ -99,18 +100,54 @@ export function gitExitIsExpected(details: unknown, content: readonly (TextConte
     details.ok !== true ||
     details.exit_code !== 1 ||
     details.signal !== null ||
-    details.timed_out !== false
+    details.timed_out !== false ||
+    (details.stop_reason !== undefined && details.stop_reason !== null) ||
+    (details.cleanup !== undefined && details.cleanup !== "complete")
   ) {
     return false;
   }
-  const output = content
-    .filter((item): item is TextContent => item.type === "text")
-    .map((item) => item.text)
-    .join("\n");
+  const output = textContent({ content });
+  if (isRecord(details.stderr)) {
+    if (details.stderr.capture !== "complete") return false;
+    // A truncated preview is not evidence of a diagnostic. execute() checks the saved stream.
+    if (details.stderr.preview === "truncated") return true;
+    const previewBytes = details.stderr.preview_bytes;
+    if (typeof previewBytes !== "number" || !Number.isSafeInteger(previewBytes) || previewBytes < 0) return false;
+    const bytes = Buffer.from(output, "utf8");
+    if (previewBytes > bytes.length) return false;
+    return !GIT_ERROR_DIAGNOSTIC.test(bytes.subarray(bytes.length - previewBytes).toString("utf8"));
+  }
   const stderrHeader = output.lastIndexOf("\n[stderr:");
   if (stderrHeader < 0) return true;
   const stderrStart = output.indexOf("\n", stderrHeader) + 1;
   return !GIT_ERROR_DIAGNOSTIC.test(output.slice(stderrStart));
+}
+
+async function savedGitStderrIsDiagnosticFree(path: string, capturedBytes: number): Promise<boolean> {
+  if (capturedBytes <= 0) return false;
+  try {
+    const file = await open(path, constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW);
+    try {
+      const info = await file.stat();
+      if (!info.isFile() || info.size !== capturedBytes) return false;
+      const buffer = Buffer.alloc(Math.min(capturedBytes, 65536));
+      let tail = "";
+      for (let position = 0; position < capturedBytes; ) {
+        const { bytesRead } = await file.read(buffer, 0, Math.min(buffer.length, capturedBytes - position), position);
+        if (bytesRead === 0) return false;
+        position += bytesRead;
+        const sample = tail + buffer.toString("latin1", 0, bytesRead);
+        if (GIT_ERROR_DIAGNOSTIC.test(`${sample}\0`)) return false;
+        // Keep the longest diagnostic prefix across chunks. Do not match a false line boundary.
+        tail = sample.length <= 16 ? sample : `\0${sample.slice(-16)}`;
+      }
+      return !GIT_ERROR_DIAGNOSTIC.test(tail);
+    } finally {
+      await file.close();
+    }
+  } catch {
+    return false;
+  }
 }
 
 function prepareGitArguments(rawInput: unknown): AgentGitInput {
@@ -266,7 +303,7 @@ export function createAgentGitTool(
     name: "git",
     label: "git",
     description:
-      "Run Git without a TTY. Results have bounded status and stream previews; read artifacts for omitted bytes.",
+      "Run Git without a TTY. Read artifacts for omitted bytes. In Codemode, check is_error and details.process ?? details.",
     promptSnippet: "Run Git without a TTY",
     promptGuidelines: [
       "With git or gh, check exit_code, signal, timed_out, and capture state before use. Read artifacts before rerunning when output is omitted.",
@@ -275,15 +312,17 @@ export function createAgentGitTool(
       "Other git configuration, aliases, hooks, helpers, and credentials still apply.",
     ],
     parameters: gitParameters,
+    outputSchema: processEnvelopeOutputSchema,
     prepareArguments: prepareGitArguments,
     executionMode: "sequential",
     async execute(_toolCallId, params, signal, onUpdate, ctx) {
       const result = await executeGit(params, ctx, signal, options, onUpdate);
-      return {
-        content: [{ type: "text", text: result.text }],
-        details: result.details,
-        isError: result.details.ok === false,
-      };
+      let expected = gitExitIsExpected(result.details, [{ type: "text", text: result.text }]);
+      if (expected && result.details.ok && result.details.stderr.preview === "truncated") {
+        const { artifact, captured_raw_bytes } = result.details.stderr;
+        expected = artifact !== undefined && (await savedGitStderrIsDiagnosticFree(artifact, captured_raw_bytes));
+      }
+      return processToolResult<ProcessToolDetails>(result, hasUnsuccessfulProcessStatus(result.details) && !expected);
     },
     renderCall(args, theme, context) {
       let call = theme.fg("toolTitle", theme.bold(formatDirectProcessCall("git", args.args)));

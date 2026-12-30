@@ -89,7 +89,7 @@ function comparableResult(result) {
     delete copy.details.artifact;
     copy.content[0].text = copy.content[0].text.replace(duration, "duration_ms=0");
   }
-  if (copy.structuredContent?.details?.tool === "bash") {
+  if (["bash", "git", "gh"].includes(copy.structuredContent?.details?.tool)) {
     delete copy.structuredContent.details.duration_ms;
     copy.structuredContent.preview = copy.structuredContent.preview.replace(duration, "duration_ms=0");
   }
@@ -106,6 +106,8 @@ function cases({ rg, onArtifactCreated }) {
         ["mode", "lines", "invalid"],
         ["start_line", 1, "10"],
         ["max_lines", 1, "10"],
+        ["ranges", [{ start_line: 1, end_line: 2 }], [{ start_line: 1, end_line: "2" }]],
+        ["tail_lines", 2, "2"],
         ["show_line_numbers", true, 1],
         ["structured", true, "true"],
         ["max_bytes", 10, "10"],
@@ -136,7 +138,8 @@ function cases({ rg, onArtifactCreated }) {
     })),
     {
       tool: createAgentFindTool({ onArtifactCreated, operations: { exists: () => true, glob: async () => ["source"] } }),
-      required: "pattern", base: { pattern: " * " }, fields: [["path", "nested", 1], ["include_ignored", true, 1], ["limit", 10, "10"]],
+      required: "pattern", base: { pattern: " * " },
+      fields: [["path", "nested", 1], ["include_ignored", true, 1], ["limit", 10, "10"], ["max_depth", 1, "1"]],
     },
     {
       tool: createAgentGrepTool({ executable: rg, onArtifactCreated }), required: "pattern", base: { pattern: " target " },

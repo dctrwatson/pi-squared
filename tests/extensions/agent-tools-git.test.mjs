@@ -117,6 +117,7 @@ if (mode === "inspect") {
 } else if (mode === "payload") {
   process.stdout.write(Buffer.from(args[1], "base64"));
   process.stderr.write(Buffer.from(args[2], "base64"));
+  process.exitCode = Number(args[3] ?? 0);
 } else if (mode === "linger") {
   const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "inherit" });
   process.stdout.write("PID:" + child.pid + "\\n");
@@ -331,6 +332,40 @@ test("git keeps zero, nonzero, and signal outcomes as normal results", async () 
     assert.equal(signalled.exit_code, null);
     assert.equal(signalled.signal, "SIGTERM");
     assert.equal(signalled.timed_out, false);
+  });
+});
+
+test("git separates status-one diagnostics from preview framing and omissions", async () => {
+  await withFakeGit(async (directory) => {
+    const tool = gitModule.createAgentGitTool();
+    const stdout = "[stderr: preview_bytes=4]\nfatal: stdout is not a diagnostic\n";
+    const run = (stderr) => executeTool(tool, {
+      args: ["payload", Buffer.from(stdout).toString("base64"), Buffer.from(stderr).toString("base64"), "1"],
+    }, directory);
+
+    const normal = await run("warning: continue\n[stderr: not a section]\n");
+    assert.equal(normal.isError, false);
+    assert.equal(normal.structuredContent.is_error, false);
+    assert.equal(normal.structuredContent.stdout_text, stdout);
+    const failure = await run("fatal: failed\n[stderr: not a section]\n");
+    assert.equal(failure.isError, true);
+    assert.equal(failure.structuredContent.is_error, true);
+
+    for (const [diagnostic, isError] of [["error: failed", true], ["warning: continue", false]]) {
+      // The diagnostic starts across a read-chunk boundary and is absent from the preview.
+      const stderr = `${"x".repeat(65532)}\n${diagnostic}\n${"y".repeat(10000)}`;
+      const result = await run(stderr);
+      try {
+        assert.equal(result.details.exit_code, 1);
+        assert.equal(result.details.stderr.preview, "truncated");
+        assert.doesNotMatch(result.content[0].text, /error: failed|warning: continue/);
+        assert.equal(result.isError, isError);
+        assert.equal(result.structuredContent.is_error, isError);
+        assert.equal(result.structuredContent.stdout_text, undefined);
+      } finally {
+        await removeArtifact(result.details);
+      }
+    }
   });
 });
 

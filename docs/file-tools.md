@@ -1,10 +1,12 @@
 # File tools
 
-`agent-tools` keeps the existing `read`, `write`, and `edit` APIs. It adds structured line pages to `read` and workspace batch forms to `write` and `edit`. No changes to core Pi are necessary.
+Use `read` to select text or bytes. Use the same `edits` array for one file or many. Use `files` for workspace writes. No changes to core Pi are necessary.
 
 ## Read
 
-`read` accepts relative or absolute paths. Use `start_line` and `max_lines` to select a line page. Keep the default line numbers when you need coordinates for `edit`. Set `show_line_numbers: false` for broad reads without the gutter. The line footer is not part of the source.
+`read` accepts relative or absolute paths. Only `path` is required. The default page starts at line 1 and includes up to 200 lines. Use `start_line` and `max_lines` for a different page. Use `ranges` for separate sections or `tail_lines` for the end of a file. Do not combine these selectors or use them in byte mode.
+
+The line numbers and footer are not part of the source. Set `show_line_numbers: false` to omit the numbers. Each call has one source budget (`max_bytes`, default 16384, maximum 40960) and a limit of 2000 lines. The tool checks the file snapshot before it returns text.
 
 In Codemode, pass `structured: true` in line mode to get this result on success:
 
@@ -23,12 +25,33 @@ type ReadLinePage = {
 
 The direct model view keeps its display format. The tool can return fewer lines to fit the 48-KiB limit for either this view or the JSON-encoded page. It does not cut a line. If the first requested line cannot fit, a structured read returns `ok: false`, `code: "LINE_TOO_LONG"`, and `byte_offset`. Use that offset as `start_byte` for a byte read. Use byte mode for long lines, binary files, or saved logs. Byte results and default line results are unchanged.
 
-## Existing single-file mutations
+### Separate line ranges
 
-- `write({ path, content })` uses core Pi. It creates parents and can overwrite an existing file.
-- `edit({ path, edits: [{ oldText, newText }] })` uses core Pi. The entire call targets one file. `oldText` must be unique under Pi's matching rules.
+```js
+const page = await tools.read({
+  path: "src/config.ts",
+  ranges: [{ start_line: 2, end_line: 6 }, { start_line: 85, end_line: 90 }],
+  structured: true,
+});
+if (!page.ok) return page;
+return { sections: page.ranges, remaining: page.next_ranges };
+```
 
-The existing forms keep their path handling and result formats. Workspace batch rules do not apply to them. The overrides follow Pi's active tool selection. Use one input form per call.
+Use 1–32 disjoint ranges in ascending order. Both ends are inclusive. The tool scans the file once. It counts only selected lines against the source budget. It stops at EOF or at the last requested line. A range past EOF returns no text.
+
+The structured result has `ok`, `path`, `ranges`, and `next_ranges`. Each returned range has `start_line`, `end_line`, and the exact `text`. If a limit stops the read, use `next_ranges` as the next `ranges` input. An empty array means the selection is complete, not necessarily that the file ended. The direct view shows the first pending line as `next_start_line`. Without line numbers, each block has a range header.
+
+### Last lines
+
+```js
+const tail = await tools.read({ path: "run.log", tail_lines: 100, structured: true });
+if (!tail.ok) return tail;
+return { text: tail.text, truncated: tail.truncated };
+```
+
+`tail_lines` accepts 1–2000. The tool reads a bounded window at EOF. It does not scan the prefix to count lines. The gutter counts back from `-1` for the last line. Do not use these numbers for `edit`. A final LF terminates a line. It does not add an empty line.
+
+The structured result has `ok`, `path`, `start_byte`, `line_count`, `text`, and `truncated`. `start_byte` is the absolute offset of the returned text. If a limit applies, the tool keeps the last whole lines and sets `truncated: true`. A short file alone does not cause truncation. If the last line cannot fit, `LINE_TOO_LONG` gives a byte offset for recovery near EOF, not necessarily the start of that line.
 
 ## Workspace batch write
 
@@ -45,7 +68,7 @@ type WriteResult = {
 
 A single item is also a batch. Omit the top-level `path` and `content`. `content` is the complete file text. It can be empty. The tool creates missing parent directories after batch validation. An existing file requires `overwrite: true`. The tool rejects duplicate targets instead of using the last entry.
 
-## Workspace batch edit
+## Edit one or more workspace files
 
 ```ts
 type EditInput = {
@@ -107,9 +130,13 @@ When the same text occurs more than once, the batch returns `ambiguous_match`, `
 
 These are tool rules for trusted local use, not a sandbox. Other tools and processes can access files outside the selected directory. Do not change a target or its path from another process during a batch.
 
+## Existing single-file calls
+
+Existing callers can still use `write({ path, content })` or `edit({ path, edits: [{ oldText, newText }] })`. These calls use core Pi, including its absolute path support, matching rules, and text results. A core write can overwrite an existing file. The workspace batch rules do not apply to these calls. Do not mix input forms.
+
 ## Codemode results and errors
 
-Check `ok` before you use `text` or `files`. Structured line reads and workspace batches return `ok: true` on success. On failure they return `ok: false`, `code`, and `message`. They include `path` when available. A read error can include `line` and `byte_offset`. A batch error can include a zero-based input `index`.
+Check `ok` before you use `text`, `ranges`, or `files`. Structured line reads and workspace batches return `ok: true` on success. On failure they return `ok: false`, `code`, and `message`. They include `path` when available. A read error can include `line` and `byte_offset`. A batch error can include a zero-based input `index`.
 
 Pi records these failures as failed calls, but the script receives the error object. Pi can still reject malformed or blocked calls before execution. Default line reads and single-file mutations keep their text interface. Byte reads keep `{ content, page }` on success.
 

@@ -34,7 +34,7 @@ const DEFAULT_GREP_LIMIT = 50;
 const DEFAULT_GREP_FILES_LIMIT = 100;
 const MAX_SEARCH_LIMIT = 2_147_483_647;
 const MAX_GREP_CONTEXT = 200;
-const FIND_OPTIONAL_FIELDS = ["path", "include_ignored", "limit"];
+const FIND_OPTIONAL_FIELDS = ["path", "include_ignored", "max_depth", "limit"];
 const GREP_OPTIONAL_FIELDS = ["path", "glob", "ignore_case", "literal", "context", "limit", "mode", "include_ignored"];
 
 const findParameters = Type.Object(
@@ -43,6 +43,13 @@ const findParameters = Type.Object(
     path: Type.Optional(Type.String({ description: "Search directory (default: current directory)" })),
     include_ignored: Type.Optional(
       Type.Boolean({ description: "Include ignored files, except .git descendants (default false)" }),
+    ),
+    max_depth: Type.Optional(
+      Type.Integer({
+        minimum: 1,
+        maximum: Number.MAX_SAFE_INTEGER,
+        description: "Search depth (1: children only; default: no limit)",
+      }),
     ),
     limit: Type.Optional(
       Type.Integer({ minimum: 1, maximum: MAX_SEARCH_LIMIT, description: "Preview limit (default: 100)" }),
@@ -97,7 +104,19 @@ type SearchToolName = "find" | "grep";
 type GrepMode = "content" | "files" | "count" | "exists";
 type SearchOutputMode = "find" | Exclude<GrepMode, "exists">;
 
+type BaseFindOperations = NonNullable<FindToolOptions["operations"]>;
+
+interface AgentFindOperations extends BaseFindOperations {
+  /** Do not descend past maxDepth. The children of cwd have depth 1. */
+  glob(
+    pattern: string,
+    cwd: string,
+    options: Parameters<BaseFindOperations["glob"]>[2] & { maxDepth?: number },
+  ): ReturnType<BaseFindOperations["glob"]>;
+}
+
 export interface AgentFindToolOptions extends FindToolOptions {
+  operations?: AgentFindOperations;
   onArtifactCreated?: (artifact: ProcessArtifact) => void;
   executable?: string;
 }
@@ -387,6 +406,10 @@ function normalizeFindInput(rawInput: unknown): AgentFindInput {
   }
   if (rawInput.include_ignored !== undefined && typeof rawInput.include_ignored !== "boolean") {
     throw new Error("include_ignored must be a boolean");
+  }
+  const maxDepth = rawInput.max_depth;
+  if (maxDepth !== undefined && (typeof maxDepth !== "number" || !Number.isSafeInteger(maxDepth) || maxDepth < 1)) {
+    throw new SearchToolError("INVALID_INPUT", "max_depth must be a positive safe integer");
   }
   return {
     ...rawInput,
@@ -1022,21 +1045,21 @@ async function runSearchCapture(
 }
 
 async function captureFindWithFd(
-  pattern: string,
+  input: AgentFindInput,
   searchRoot: string,
   cwd: string,
   capture: SearchCapture,
   signal: AbortSignal | undefined,
   configuredExecutable: string | undefined,
-  includeIgnored: boolean,
 ): Promise<void> {
   const info = await stat(searchRoot).catch(() => undefined);
   if (!info?.isDirectory()) throw new Error(`Path not found: ${searchRoot}`);
   const args = ["--glob", "--color=never", "--hidden", "--print0", "--show-errors", "--exclude", ".git"];
-  if (includeIgnored) args.push("--no-ignore");
+  if (input.include_ignored) args.push("--no-ignore");
   else args.push("--exclude", "node_modules");
+  if (input.max_depth !== undefined) args.push("--max-depth", String(input.max_depth));
   if (!(await isInsideGitRepository(searchRoot))) args.push("--no-require-git");
-  const normalized = pattern.replace(/^(?:\.\/)+/, "") || pattern;
+  const normalized = input.pattern.replace(/^(?:\.\/)+/, "") || input.pattern;
   let effectivePattern = normalized;
   if (normalized.includes("/")) {
     args.push("--full-path");
@@ -1070,25 +1093,24 @@ async function captureFind(
   signal: AbortSignal | undefined,
 ): Promise<void> {
   if (!options?.operations) {
-    await captureFindWithFd(
-      input.pattern,
-      searchRoot,
-      cwd,
-      capture,
-      signal,
-      options?.executable,
-      input.include_ignored === true,
-    );
+    await captureFindWithFd(input, searchRoot, cwd, capture, signal, options?.executable);
     return;
   }
   if (!(await options.operations.exists(searchRoot))) throw new Error(`Path not found: ${searchRoot}`);
   const results = await options.operations.glob(input.pattern, searchRoot, {
     ignore: ["**/.git/**", ...(input.include_ignored ? [] : ["**/node_modules/**"])],
     limit: Number.MAX_SAFE_INTEGER,
+    ...(input.max_depth === undefined ? {} : { maxDepth: input.max_depth }),
   });
   if (signal?.aborted) throw new Error("Operation aborted");
   for (const result of results) {
     if (signal?.aborted) throw new Error("Operation aborted");
+    // Check depth even if the custom operation does not enforce it.
+    if (input.max_depth !== undefined) {
+      const relative = path.relative(searchRoot, path.resolve(searchRoot, result));
+      const parts = relative.split(path.sep);
+      if (relative === "" || parts[0] === ".." || parts.length > input.max_depth) continue;
+    }
     const readPath = normalizeRecordPath(result, searchRoot, cwd, capture);
     if (readPath !== undefined && !appendSearchRecord(capture, { text: readPath, readPath, match: true })) break;
   }
@@ -1325,14 +1347,16 @@ export function createAgentFindTool(
         const capture = createSearchCapture();
         let runOptions = options;
         if (!options?.operations) {
+          const provisionRoot = artifact.directory;
           const executable = await ensureSearchExecutable(
             options?.executable,
             ["fd", "fdfind"],
             ctx.cwd,
+            // Provision fd without searching the requested tree at unrestricted depth.
             () =>
               base.execute(
                 _toolCallId,
-                { ...input, limit: 1 },
+                { pattern: "*", path: provisionRoot, limit: 1 },
                 signal,
                 _onUpdate as Parameters<typeof base.execute>[3],
                 ctx,
@@ -1350,6 +1374,7 @@ export function createAgentFindTool(
             search_root: searchRoot,
             pattern: input.pattern,
             include_ignored: input.include_ignored,
+            max_depth: input.max_depth,
           },
           signal,
         );

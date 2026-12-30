@@ -190,6 +190,174 @@ test("structured empty line pages keep the requested start and existing empty di
   });
 });
 
+test("read selects disjoint ranges in one forward scan and skips invalid bytes outside them", async () => {
+  await withDirectory(async (cwd) => {
+    const head = "\uFEFFfirst\r\n";
+    const middle = "é\r\n\n";
+    const gap = Buffer.alloc(100_000, 0xff);
+    const source = Buffer.concat([Buffer.from(head), gap, Buffer.from(`\n${middle}skip\nlast`)]);
+    const ranges = [{ start_line: 1, end_line: 1 }, { start_line: 3, end_line: 4 }, { start_line: 6, end_line: 10 }];
+    const { result, state } = await runFake(cwd, source, { ranges, structured: true });
+    assert.equal(state.stats, 2);
+    assert.deepEqual(state.reads.map(({ position }) => position), [0, 65_536]);
+    assert.equal(state.buffers.size, 1);
+    assert.deepEqual(result.structuredContent, {
+      ok: true, path: await realpath(join(cwd, "source")),
+      ranges: [{ ...ranges[0], text: head }, { ...ranges[1], text: middle }, { start_line: 6, end_line: 6, text: "last" }],
+      next_ranges: [],
+    });
+    assert.ok(Check(createAgentReadTool().outputSchema, result.structuredContent));
+    assert.equal(result.details.source_bytes, Buffer.byteLength(head + middle + "last"));
+    assert.equal(result.details.formatted_bytes, Buffer.byteLength(text(result)));
+    assert.equal(result.details.total_lines, 6);
+    assert.equal(result.details.limited_by, "none");
+    assert.ok(text(result).includes(`3 │ é\r\n4 │ \n`));
+    assert.ok(text(result).includes("6 │ last"));
+    assert.ok(!text(result).includes("skip"));
+    assert.ok(!JSON.stringify(result.details).includes("first"));
+    const plain = await runFake(cwd, source, { ranges, show_line_numbers: false }, { shortRead: 777 });
+    assert.equal(plain.result.structuredContent, text(plain.result));
+    assert.ok(text(plain.result).includes(`[lines 3-4]\n${middle}`));
+    const empty = await runFake(cwd, Buffer.from("a\n"), { ranges: ranges.slice(1), structured: true });
+    assert.deepEqual(empty.result.structuredContent.ranges, []);
+    assert.deepEqual(empty.result.structuredContent.next_ranges, []);
+    assert.equal(empty.result.details.total_lines, 1);
+  });
+});
+
+test("ranges share the byte and line limits and can resume within or between ranges", async () => {
+  await withDirectory(async (cwd) => {
+    const source = Buffer.from("a\nb\nskip\nc\nd\ne\n");
+    const ranges = [{ start_line: 1, end_line: 2 }, { start_line: 4, end_line: 6 }];
+    for (const max_bytes of [2, 3, 4, 6]) {
+      const output = [];
+      let pending = ranges;
+      while (pending.length) {
+        const { result } = await runFake(cwd, source, { ranges: pending, max_bytes, structured: true }, { shortRead: 1 });
+        assert.equal(result.details.ok, true);
+        assert.ok(result.details.source_bytes <= max_bytes);
+        const { ranges: shown, next_ranges } = result.structuredContent;
+        assert.ok(shown.length > 0);
+        assert.equal(shown[0].start_line, pending[0].start_line);
+        assert.deepEqual(result.details.next_ranges, next_ranges);
+        assert.equal(result.details.limited_by, next_ranges.length ? "bytes" : "none");
+        output.push(...shown.map((part) => part.text));
+        assert.ok(output.length <= 5);
+        pending = next_ranges;
+      }
+      assert.equal(output.join(""), "a\nb\nc\nd\ne\n");
+    }
+    const limited = await runFake(cwd, Buffer.from("x\n".repeat(5_000)), {
+      ranges: [{ start_line: 1, end_line: 100 }, { start_line: 200, end_line: 3_000 }], structured: true,
+    });
+    assert.equal(limited.result.details.limited_by, "lines");
+    assert.deepEqual(limited.result.structuredContent.next_ranges, [{ start_line: 2_100, end_line: 3_000 }]);
+    const long = await runFake(cwd, Buffer.from("é\nxyz"), { ranges: [{ start_line: 2, end_line: 2 }], max_bytes: 2, structured: true });
+    assert.equal(long.result.structuredContent.code, "LINE_TOO_LONG");
+    assert.equal(long.result.structuredContent.line, 2);
+    assert.equal(long.result.structuredContent.byte_offset, 3);
+  });
+});
+
+test("tail keeps the last whole LF lines and reports the absolute byte offset", async () => {
+  await withDirectory(async (cwd) => {
+    for (const [raw, tail_lines, expected, count] of [
+      ["", 3, "", 0], ["\n", 1, "\n", 1], ["a\n\n", 1, "\n", 1], ["a\nb", 1, "b", 1],
+      ["a\nb\n", 1, "b\n", 1], ["skip\né\r\n😀", 2, "é\r\n😀", 2], ["\uFEFFx\r\n", 3, "\uFEFFx\r\n", 1],
+    ]) {
+      const { result } = await runFake(cwd, Buffer.from(raw), { tail_lines, structured: true }, { shortRead: 1 });
+      assert.deepEqual(result.structuredContent, {
+        ok: true, path: await realpath(join(cwd, "source")), start_byte: Buffer.byteLength(raw) - Buffer.byteLength(expected),
+        line_count: count, text: expected, truncated: false,
+      });
+      assert.ok(Check(createAgentReadTool().outputSchema, result.structuredContent));
+      assert.equal(result.details.source_bytes, Buffer.byteLength(expected));
+      assert.equal(result.details.formatted_bytes, Buffer.byteLength(text(result)));
+      assert.equal(result.details.limited_by, "none");
+      if (count) assert.ok(text(result).includes("-1 │ "));
+      const plain = await runFake(cwd, Buffer.from(raw), { tail_lines, show_line_numbers: false });
+      assert.equal(plain.result.structuredContent, text(plain.result));
+      assert.ok(text(plain.result).startsWith(expected));
+    }
+  });
+});
+
+test("tail uses only a bounded suffix, even for a huge file or final line", async () => {
+  await withDirectory(async (cwd) => {
+    const size = 2 ** 34;
+    const suffix = Buffer.from("\né\r\nlast\n");
+    const options = {
+      size, readLimit: 12,
+      fill(buffer, offset, count, position) {
+        buffer.fill(0xff, offset, offset + count);
+        const start = Math.max(position, size - suffix.length);
+        suffix.copy(buffer, offset + start - position, start - (size - suffix.length), position + count - (size - suffix.length));
+      },
+    };
+    for (const [max_bytes, expected] of [[9, "é\r\nlast\n"], [8, "last\n"], [5, "last\n"]]) {
+      const { result, state } = await runFake(cwd, Buffer.alloc(0), { tail_lines: 2, max_bytes, structured: true }, options);
+      assert.equal(state.reads.length, 1);
+      assert.ok(state.reads[0].position >= size - max_bytes - 3);
+      assert.equal(result.structuredContent.text, expected);
+      assert.equal(result.structuredContent.start_byte, size - Buffer.byteLength(expected));
+      assert.equal(result.structuredContent.truncated, max_bytes < 9);
+      assert.equal(result.details.total_lines, null);
+    }
+    const { result, state } = await runFake(cwd, Buffer.alloc(0), { tail_lines: 1, max_bytes: 9, structured: true }, {
+      size, readLimit: 12, fill: (buffer) => buffer.fill(65),
+    });
+    assert.equal(state.reads.length, 1);
+    assert.equal(result.structuredContent.code, "LINE_TOO_LONG");
+    assert.equal(result.structuredContent.byte_offset, size - 9);
+    const utf8 = await runFake(cwd, Buffer.from("first\n😀!"), { tail_lines: 1, max_bytes: 2, structured: true });
+    assert.equal(utf8.result.structuredContent.byte_offset, 6);
+  });
+});
+
+test("range and tail output budgets keep whole lines at the correct end", async () => {
+  await withDirectory(async (cwd) => {
+    for (const [line, limit] of [["\u0000".repeat(16), "structured_bytes"], ["a".repeat(18), "formatted_bytes"]]) {
+      const lines = Array.from({ length: 2_000 }, (_, i) => `${i % 10}${line}\n`);
+      const source = Buffer.from(lines.join(""));
+      for (const selector of [{ tail_lines: 2_000 }, { ranges: [{ start_line: 1, end_line: 2_000 }] }]) {
+        const { result } = await runFake(cwd, source, { ...selector, max_bytes: 40_960, structured: true });
+        assert.equal(result.details.limited_by, limit);
+        assert.ok(Buffer.byteLength(text(result)) <= 48 * 1024);
+        const output = result.structuredContent;
+        assert.ok(Buffer.byteLength(JSON.stringify(output)) <= 48 * 1024);
+        if (selector.tail_lines) {
+          assert.ok(output.truncated);
+          assert.equal(output.text, lines.slice(-output.line_count).join(""));
+          assert.equal(output.start_byte, source.length - Buffer.byteLength(output.text));
+        } else {
+          const last = output.ranges[0].end_line;
+          assert.equal(output.ranges[0].text, lines.slice(0, last).join(""));
+          assert.deepEqual(output.next_ranges, [{ start_line: last + 1, end_line: 2_000 }]);
+        }
+      }
+    }
+  });
+});
+
+test("read rejects invalid or conflicting line selectors before opening a file", async () => {
+  const tool = createAgentReadTool();
+  const range = { start_line: 1, end_line: 2 };
+  for (const selector of [
+    { ranges: [] }, { ranges: [null] }, { ranges: [range, range] }, { ranges: [{ start_line: 2, end_line: 1 }] },
+    { ranges: [{ start_line: 3, end_line: 4 }, range] }, { ranges: [{ ...range, surprise: null }] },
+    { ranges: [{ start_line: 1 }] }, { ranges: [{ ...range, start_line: 1.2 }] }, { ranges: [{ ...range, end_line: 2 ** 31 }] },
+    { ranges: Array.from({ length: 33 }, (_, i) => ({ start_line: i + 1, end_line: i + 1 })) },
+    { ranges: [range], tail_lines: 1 }, { ranges: [range], start_line: 1 }, { ranges: [range], max_lines: 2 },
+    { tail_lines: 1, max_lines: 200 }, { tail_lines: 1, start_line: 2 }, { tail_lines: 2, mode: "bytes" },
+    { ranges: [range], mode: "bytes" },
+  ]) {
+    const args = { path: "does-not-exist", ...selector };
+    assert.throws(() => tool.prepareArguments(args));
+    const result = await execute(tool, args, process.cwd());
+    assert.equal(result.details.error.code, "INVALID_INPUT", JSON.stringify(selector));
+  }
+});
+
 test("read treats null and undefined structured flags as absent and rejects invalid flags", async () => {
   await withDirectory(async (cwd) => {
     const tool = createAgentReadTool();
@@ -444,6 +612,21 @@ test("read confines UTF-8 validation to emitted lines and selected byte pages", 
   });
 });
 
+test("invalid UTF-8 does not count as extra source bytes or hide an encoding error", async () => {
+  await withDirectory(async (cwd) => {
+    const invalid = Buffer.alloc(16_384, 0xff);
+    for (const input of [{}, { ranges: [{ start_line: 1, end_line: 2 }] }, { tail_lines: 2 }]) {
+      for (const structured of [false, true]) {
+        const { result } = await runFake(cwd, invalid, { ...input, structured });
+        assert.equal(result.details.error.code, "INVALID_ENCODING");
+      }
+    }
+    const later = Buffer.concat([Buffer.from("ok\n"), invalid]);
+    const { result } = await runFake(cwd, later, { max_bytes: later.length });
+    assert.equal(result.details.error.code, "INVALID_ENCODING");
+  });
+});
+
 test("read validates only formatted-cap selected lines", async () => {
   await withDirectory(async (cwd) => {
     const source = Buffer.from(`${"x".repeat(19)}\n`.repeat(2_000));
@@ -551,7 +734,7 @@ test("read rejects malformed and EOF-truncated code points rather than zero-byte
 test("read rejects snapshot metadata changes without publishing source text", async () => {
   await withDirectory(async (cwd) => {
     for (const field of ["dev", "ino", "size", "mtimeNs", "ctimeNs"]) {
-      for (const input of [{}, { mode: "bytes" }]) {
+      for (const input of [{}, { mode: "bytes" }, { tail_lines: 2 }, { ranges: [{ start_line: 1, end_line: 2 }] }]) {
         const { result, state } = await runFake(cwd, Buffer.from("ok\n"), input, {
           stat: (state) => state.reads.length ? { [field]: 99n } : {},
         });

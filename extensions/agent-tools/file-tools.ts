@@ -1,4 +1,5 @@
 import { relative } from "node:path";
+import { validateToolArguments } from "@earendil-works/pi-ai";
 import {
   type AgentToolResult,
   createEditToolDefinition,
@@ -38,11 +39,14 @@ const workspaceWriteEntry = Type.Object(
   },
   { additionalProperties: false },
 );
+const editEntryFields = {
+  path: Type.String(),
+  old_text: Type.String(),
+  new_text: Type.String({ description: "Empty deletes the match" }),
+};
 const workspaceEditEntry = Type.Object(
   {
-    path: Type.String(),
-    old_text: Type.String(),
-    new_text: Type.String({ description: "Empty deletes the match" }),
+    ...editEntryFields,
     match_at: Type.Optional(
       Type.Object(
         {
@@ -58,26 +62,26 @@ const workspaceEditEntry = Type.Object(
   { additionalProperties: false },
 );
 const writeBatch = Type.Object({ files: Type.Array(workspaceWriteEntry) }, { additionalProperties: false });
-const editBatch = Type.Object({ edits: Type.Array(workspaceEditEntry) }, { additionalProperties: false });
-// Pi's strict sampling does not accept unions of object types.
-const writeParameters = Type.Object({
-  path: Type.Optional(Type.String()),
-  content: Type.Optional(Type.String()),
-  files: Type.Optional(Type.Array(workspaceWriteEntry)),
-});
-const editParameters = Type.Object({
-  path: Type.Optional(Type.String()),
-  edits: Type.Array(
-    Type.Object({
-      oldText: Type.Optional(Type.String()),
-      newText: Type.Optional(Type.String()),
-      path: Type.Optional(workspaceEditEntry.properties.path),
-      old_text: Type.Optional(workspaceEditEntry.properties.old_text),
-      new_text: Type.Optional(workspaceEditEntry.properties.new_text),
-      match_at: workspaceEditEntry.properties.match_at,
-    }),
-  ),
-});
+// Pi validates prepared arguments against this schema. Leave the root open for the internal flag.
+const editParameters = Type.Object({ edits: Type.Array(workspaceEditEntry, { minItems: 1 }) });
+const editBatch = Type.Object(editParameters.properties, { additionalProperties: false });
+const coreEditBatch = Type.Object(
+  {
+    core_edit: Type.Literal(true),
+    edits: Type.Array(Type.Object(editEntryFields, { additionalProperties: false }), { minItems: 1 }),
+  },
+  { additionalProperties: false },
+);
+const writeParameters = Type.Object(
+  {
+    path: Type.Optional(Type.String()),
+    content: Type.Optional(Type.String()),
+    files: Type.Optional(Type.Array(workspaceWriteEntry)),
+  },
+  { additionalProperties: false },
+);
+const WRITE_INPUT_GUIDANCE = "Use files alone, or path and content.";
+const EDIT_INPUT_GUIDANCE = "Use edits with path, old_text, and new_text in each entry.";
 
 type CoreEditInput = Static<typeof coreEdit.parameters>;
 
@@ -195,32 +199,38 @@ function keepLegacyOutput<T>(result: AgentToolResult<T>): AgentToolResult<T> {
   return { ...result, structuredContent: textContent(result) };
 }
 
-function usesWorkspaceEditFields(args: CoreEditInput): boolean {
-  // Core Pi ignores extra fields. Do not let it ignore a batch path or selector.
-  return (
-    "match_at" in args ||
-    "old_text" in args ||
-    "new_text" in args ||
-    args.edits.some((entry) => "path" in entry || "match_at" in entry || "old_text" in entry || "new_text" in entry)
-  );
-}
-
-function prepareLegacyEdit(args: unknown): unknown {
-  const input = omitNullOptionalFields(args, []);
-  const prepared: unknown = coreEdit.prepareArguments?.(input) ?? input;
-  if (!prepared || typeof prepared !== "object" || !("edits" in prepared) || !Array.isArray(prepared.edits)) {
-    return prepared;
+function prepareLegacyEdit(input: object): CoreEditInput | undefined {
+  if ("core_edit" in input || "match_at" in input || "old_text" in input || "new_text" in input) return undefined;
+  const args: Record<string, unknown> = { ...input };
+  if (args.edits != null) {
+    // Parse the edits separately so core Pi cannot discard a malformed value when it adds a top-level replacement.
+    const parsed = coreEdit.prepareArguments?.({ edits: args.edits });
+    const raw: unknown = parsed?.edits ?? args.edits;
+    const legacyPlaceholders = ["path", "match_at", "old_text", "new_text"];
+    const edits = (Array.isArray(raw) ? raw : [raw]).map((entry) => omitNullOptionalFields(entry, legacyPlaceholders));
+    for (const entry of edits) {
+      if (
+        !entry ||
+        typeof entry !== "object" ||
+        Array.isArray(entry) ||
+        "core_edit" in entry ||
+        legacyPlaceholders.some((key) => key in entry)
+      ) {
+        return undefined;
+      }
+    }
+    if (!Array.isArray(raw) && typeof args.oldText === "string" && typeof args.newText === "string") {
+      return undefined;
+    }
+    args.edits = Array.isArray(raw) ? edits : edits[0];
   }
-  const edits = prepared.edits.map((entry) =>
-    omitNullOptionalFields(entry, ["path", "match_at", "old_text", "new_text"]),
-  );
-  return { ...prepared, edits };
+  return coreEdit.prepareArguments?.(args) ?? (Check(coreEdit.parameters, args) ? args : undefined);
 }
 
 function legacyEditForRender(input: unknown, argsComplete: boolean): CoreEditInput | undefined {
   if (!input || typeof input !== "object" || !("path" in input) || typeof input.path !== "string") return undefined;
   const prepared = argsComplete ? prepareLegacyEdit(input) : input;
-  if (Check(coreEdit.parameters, prepared) && !usesWorkspaceEditFields(prepared)) return prepared;
+  if (Check(coreEdit.parameters, prepared)) return prepared;
   return { path: input.path, edits: [] };
 }
 
@@ -317,8 +327,9 @@ export function createAgentWriteTool(
     // These overrides follow Pi's built-in selection. Do not activate a disabled tool.
     defaultActive: false,
     description:
-      "Write path and content (can overwrite), or use only files with relative paths. In an active managed workspace, use ../pm/ for PM files. Batch entries require overwrite: true to replace a file. In Codemode, check batch ok.",
+      "Write path and content (can overwrite), or use files with relative paths. For files, set overwrite: true to replace, use ../pm/ for managed workspace PM files, and check ok in Codemode.",
     parameters: writeParameters,
+    constrainedSampling: false,
     outputSchema: Type.Union([Type.String(), writeResult, writeError]),
     prepareArguments(args) {
       const input = omitNullOptionalFields(args, ["path", "content", "files"]);
@@ -333,14 +344,15 @@ export function createAgentWriteTool(
         if (!Check(writeBatch, prepared)) throw new Error("Use files alone for a workspace write batch.");
         return prepared;
       }
-      return input as Static<typeof writeParameters>;
+      if (!Check(writeParameters, input) || !Check(coreWrite.parameters, input)) throw new Error(WRITE_INPUT_GUIDANCE);
+      return input;
     },
     async execute(id, args, signal, _onUpdate, ctx) {
-      if (args.files === undefined && !("overwrite" in args) && Check(coreWrite.parameters, args)) {
+      if (Check(writeParameters, args) && args.files === undefined && Check(coreWrite.parameters, args)) {
         return keepLegacyOutput(await coreWrite.execute(id, args, signal, undefined, ctx));
       }
       if (!Check(writeBatch, args))
-        return failure("write", new FileMutationError("invalid_input", "Use path and content, or files alone."));
+        return failure("write", new FileMutationError("invalid_input", WRITE_INPUT_GUIDANCE));
       const entries = args.files.map((file, index) => ({ ...file, index }));
       try {
         const written = await runFileMutationBatch(
@@ -409,46 +421,66 @@ export function createAgentEditTool(
     ...coreEdit,
     defaultActive: false,
     description:
-      "Use top-level path with oldText/newText for one file. For a batch, omit top-level path and use literal old_text/new_text with relative paths, not the absolute path from read. In an active managed workspace, use ../pm/ for PM files. In Codemode, check batch ok.",
+      "Replace literal text in one or more files by relative path. In an active managed workspace, use ../pm/ for PM files. In Codemode, check ok.",
+    promptSnippet: "Replace text in files",
     promptGuidelines: [
-      "Use disjoint matches in edit. Each match must be unique unless a batch entry selects it with match_at.",
+      "Use edit for disjoint matches in the original file. Each match must be unique unless match_at selects its 1-based start line and optional column.",
     ],
     parameters: editParameters,
+    constrainedSampling: false,
     outputSchema: Type.Union([Type.String(), editResult, editError]),
     prepareArguments(args) {
       const input = omitNullOptionalFields(args, ["path"]);
-      if (input && typeof input === "object" && !("path" in input) && "edits" in input && Array.isArray(input.edits)) {
-        const edits = input.edits.map((entry) => {
-          const prepared = omitNullOptionalFields(entry, ["oldText", "newText", "match_at"]);
-          if (prepared && typeof prepared === "object" && "match_at" in prepared) {
-            return { ...prepared, match_at: omitNullOptionalFields(prepared.match_at, ["column"]) };
-          }
-          return prepared;
+      if (input && typeof input === "object" && "path" in input) {
+        const prepared = prepareLegacyEdit(input);
+        if (!prepared) throw new Error(EDIT_INPUT_GUIDANCE);
+        const legacy: unknown = validateToolArguments(coreEdit, {
+          type: "toolCall",
+          id: "",
+          name: coreEdit.name,
+          arguments: prepared,
         });
-        const prepared = { ...input, edits };
-        if (!Check(editBatch, prepared))
-          throw new Error("Workspace edits require per-entry path, old_text, and new_text.");
+        if (!Check(coreEdit.parameters, legacy) || legacy.edits.length === 0) throw new Error(EDIT_INPUT_GUIDANCE);
+        return {
+          core_edit: true,
+          edits: legacy.edits.map(({ oldText, newText }) => ({
+            path: legacy.path,
+            old_text: oldText,
+            new_text: newText,
+          })),
+        } satisfies Static<typeof coreEditBatch>;
+      }
+      if (!input || typeof input !== "object" || !("edits" in input) || !Array.isArray(input.edits)) {
+        throw new Error(EDIT_INPUT_GUIDANCE);
+      }
+      const edits = input.edits.map((entry) => {
+        const prepared = omitNullOptionalFields(entry, ["oldText", "newText", "match_at"]);
+        if (prepared && typeof prepared === "object" && "match_at" in prepared) {
+          return { ...prepared, match_at: omitNullOptionalFields(prepared.match_at, ["column"]) };
+        }
         return prepared;
-      }
-      const prepared = prepareLegacyEdit(input);
-      if (Check(coreEdit.parameters, prepared) && usesWorkspaceEditFields(prepared)) {
-        throw new Error("Use top-level path with oldText/newText, or per-entry paths with old_text/new_text.");
-      }
-      // Pi validates and coerces legacy arguments after preparation.
-      return prepared as Static<typeof editParameters>;
+      });
+      const prepared = { ...input, edits };
+      if (!Check(editBatch, prepared)) throw new Error(EDIT_INPUT_GUIDANCE);
+      return prepared;
     },
     async execute(id, args, signal, _onUpdate, ctx) {
-      if (Check(coreEdit.parameters, args) && !usesWorkspaceEditFields(args)) {
-        return keepLegacyOutput(await coreEdit.execute(id, args, signal, undefined, ctx));
+      if (Check(coreEditBatch, args)) {
+        const path = args.edits[0]?.path;
+        if (path === undefined || args.edits.some((entry) => entry.path !== path)) {
+          return failure("edit", new FileMutationError("invalid_input", EDIT_INPUT_GUIDANCE));
+        }
+        const edits = args.edits.map(({ old_text, new_text }) => ({ oldText: old_text, newText: new_text }));
+        return keepLegacyOutput(await coreEdit.execute(id, { path, edits }, signal, undefined, ctx));
       }
-      if (!Check(editBatch, args))
-        return failure(
-          "edit",
-          new FileMutationError(
-            "invalid_input",
-            "Use a top-level path with oldText/newText, or per-entry paths with old_text/new_text.",
-          ),
-        );
+      if (!Check(editBatch, args)) {
+        // Direct calls can still pass the original core input.
+        const legacy = Check(coreEdit.parameters, args) ? prepareLegacyEdit(args) : undefined;
+        if (Check(coreEdit.parameters, legacy)) {
+          return keepLegacyOutput(await coreEdit.execute(id, legacy, signal, undefined, ctx));
+        }
+        return failure("edit", new FileMutationError("invalid_input", EDIT_INPUT_GUIDANCE));
+      }
       const entries: ExactEditEntry[] = args.edits.map((entry, index) => ({ ...entry, index }));
       try {
         const result = await runFileMutationBatch(

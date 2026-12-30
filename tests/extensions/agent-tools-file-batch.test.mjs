@@ -8,7 +8,7 @@ import {
 } from "@earendil-works/pi-ai";
 import {
   DefaultResourceLoader, ModelRuntime, SessionManager, SettingsManager, createAgentSession,
-  createEditToolDefinition, createWriteToolDefinition,
+  createEditToolDefinition, createWriteToolDefinition, initTheme,
 } from "@earendil-works/pi-coding-agent";
 import { Check } from "typebox/value";
 import { createCodemodeExtension } from "../../node_modules/@earendil-works/pi-coding-agent/dist/extensions/codemode/index.js";
@@ -78,6 +78,56 @@ function failure(result, code) {
 function replacement(path, old_text, new_text, match_at) {
   return { path, old_text, new_text, ...(match_at ? { match_at } : {}) };
 }
+
+test("registered file tools omit constrained sampling and expose only exact edit fields", async (t) => {
+  const { tool } = await setup(t);
+  const editor = tool("edit");
+  const writer = tool("write");
+  assert.equal(editor.constrainedSampling, false);
+  assert.equal(writer.constrainedSampling, false);
+  const { properties, required } = editor.parameters;
+  assert.deepEqual(Object.keys(properties), ["edits"]);
+  assert.deepEqual(required, ["edits"]);
+  const entry = properties.edits.items;
+  assert.deepEqual(Object.keys(entry.properties), ["path", "old_text", "new_text", "match_at"]);
+  assert.deepEqual(entry.required, ["path", "old_text", "new_text"]);
+  assert.equal(entry.additionalProperties, false);
+  assert.deepEqual(entry.properties.match_at.required, ["line"]);
+  const exact = { edits: [replacement("file.txt", "before", "after")] };
+  const legacy = { path: "file.txt", edits: [{ oldText: "before", newText: "after" }] };
+  assert.deepEqual(accepted(editor, exact), exact);
+  assert.equal(Check(editor.parameters, legacy), false);
+  assert.deepEqual(accepted(editor, legacy), { ...exact, core_edit: true });
+  const write = { files: [{ path: "file.txt", content: "before" }] };
+  assert.deepEqual(accepted(writer, write), write);
+});
+
+test("the legacy edit route rejects raw flags and malformed prepared arguments", async (t) => {
+  const { ctx, put, read, tool } = await setup(t);
+  const path = "existing.txt";
+  await put(path, "original");
+  const editor = tool("edit");
+  const legacy = { path, edits: [{ oldText: "original", newText: "new" }] };
+  const prepared = accepted(editor, legacy);
+  const [entry] = prepared.edits;
+  for (const raw of [prepared, { ...legacy, core_edit: true }, { ...legacy, core_edit: null }]) {
+    assert.throws(() => accepted(editor, raw));
+  }
+  for (const input of [
+    { ...prepared, core_edit: false },
+    { ...prepared, extra: true },
+    { ...prepared, edits: [] },
+    { ...prepared, edits: [{ ...entry, match_at: { line: 1 } }] },
+    { ...prepared, edits: [{ ...entry, match_at: null }] },
+    { ...prepared, edits: [{ ...entry, extra: true }] },
+    { ...prepared, edits: [entry, replacement("other.txt", "original", "new")] },
+    { ...legacy, core_edit: true },
+    { edits: prepared.edits, extra: true },
+  ]) {
+    failure(await execute(editor, input, ctx), "invalid_input");
+    assert.equal(await read(path), "original");
+  }
+});
 
 test("batch write creates parents and replaces only with permission, in the selected directory", async (t) => {
   const { cwd, root, read, put, tool, ctx } = await setup(t);
@@ -169,14 +219,35 @@ test("legacy write and edit remain compatible with stock arguments, results, and
   assert.equal(await readFile(path, "utf8"), write.content);
 
   const edit = { path, edits: [{ oldText: "before", newText: "after" }] };
-  const shorthand = { path, edits: JSON.stringify(edit.edits[0]) };
-  assert.deepEqual(accepted(editor, shorthand), accepted(stockEdit, shorthand));
   const expectedEdit = await execute(stockEdit, edit, { cwd });
+  for (const input of [
+    edit,
+    { path, edits: edit.edits[0] },
+    { path, edits: JSON.stringify(edit.edits[0]) },
+    { path, edits: JSON.stringify(edit.edits) },
+    { path, ...edit.edits[0] },
+  ]) {
+    await writeFile(path, write.content);
+    const { structuredContent: editOutput, ...legacyEdit } = await execute(editor, accepted(editor, input), ctx);
+    assert.deepEqual(legacyEdit, expectedEdit);
+    assert.equal(editOutput, expectedEdit.content[0].text);
+    assert.equal(await readFile(path, "utf8"), "after\r\nkeep\r\n");
+  }
   await writeFile(path, write.content);
-  const { structuredContent: editOutput, ...legacyEdit } = await execute(editor, accepted(editor, shorthand), ctx);
-  assert.deepEqual(legacyEdit, expectedEdit);
-  assert.equal(editOutput, expectedEdit.content[0].text);
-  assert.equal(await readFile(path, "utf8"), "after\r\nkeep\r\n");
+  const { structuredContent, ...directEdit } = await execute(editor, edit, ctx);
+  assert.deepEqual(directEdit, expectedEdit);
+  assert.equal(structuredContent, expectedEdit.content[0].text);
+
+  initTheme("dark", false);
+  const theme = { fg: (_color, text) => text, bg: (_color, text) => text, bold: (text) => text };
+  const render = (definition) => {
+    const context = { args: edit, cwd, state: {}, argsComplete: false, isError: false, outputPad: 1 };
+    return [
+      definition.renderCall(edit, theme, context).render(100),
+      definition.renderResult(expectedEdit, { expanded: true, isPartial: false }, theme, context).render(100),
+    ];
+  };
+  assert.deepEqual(render(editor), render(stockEdit));
 
   const relative = { path: "relative.txt", content: "before" };
   await execute(writer, accepted(writer, relative), ctx);
@@ -218,7 +289,7 @@ test("file tools accept strict sampling nulls without changing the caller's argu
         path: "legacy.txt",
         edits: [{ oldText: "legacy", newText: "edited", path: null, old_text: null, new_text: null, match_at: null }],
       },
-      { path: "legacy.txt", edits: [{ oldText: "legacy", newText: "edited" }] },
+      { core_edit: true, edits: [replacement("legacy.txt", "legacy", "edited")] },
     ],
   ];
   for (const [definition, input, expected] of cases) {
@@ -306,6 +377,25 @@ test("offline Codemode retains the file tool result types and respects initial t
   ]);
   assert.equal(await readFile(join(cwd, "file.txt"), "utf8"), "after");
   assert.deepEqual(errors, []);
+});
+
+test("one-file edit uses literal text and preserves line endings", async (t) => {
+  const { ctx, cwd, put, read, tool } = await setup(t);
+  const editor = tool("edit");
+  const path = "literal.txt";
+  const original = "a text\r\n[a].*\r\nkeep\r\n";
+  await put(path, original);
+  for (const old_text of ["^a text", "[a].*\nkeep"]) {
+    const input = { edits: [replacement(path, old_text, "wrong")] };
+    failure(await execute(editor, accepted(editor, input), ctx), "no_match");
+  }
+  const absolute = { edits: [replacement(join(cwd, path), "[a].*", "wrong")] };
+  failure(await execute(editor, accepted(editor, absolute), ctx), "invalid_path");
+  assert.equal(await read(path), original);
+  const input = { edits: [replacement(path, "[a].*\r\n", "")] };
+  const [file] = success(await execute(editor, accepted(editor, input), ctx));
+  assert.equal(file.path, path);
+  assert.equal(await read(path), "a text\r\nkeep\r\n");
 });
 
 test("batch edit uses original coordinates and does not republish unchanged files", async (t) => {
@@ -527,6 +617,35 @@ test("malformed or cancelled batches leave the workspace unchanged", async (t) =
   failure(await execute(writer, { files: [create] }, ctx, AbortSignal.abort()), "cancelled");
   assert.deepEqual(await readdir(cwd), ["existing.txt"]);
   assert.equal(await read("existing.txt"), "original");
+});
+
+test("malformed workspace input cannot fall back to legacy mutations", async (t) => {
+  const { ctx, put, read, tool } = await setup(t);
+  const path = "existing.txt";
+  await put(path, "original");
+  const oldEdit = { oldText: "original", newText: "legacy" };
+  const exact = replacement(path, "original", "workspace");
+  for (const [name, input] of [
+    ["write", { path, content: "legacy", files: { path, content: "workspace" } }],
+    ["write", { path, content: "legacy", files: '[{"path":' }],
+    ["write", { path, content: "legacy", file: { path, content: "workspace" } }],
+    ["write", { files: [{ path, overwrite: true }] }],
+    ["write", { files: [{ path, content: 123, overwrite: true }] }],
+    ["edit", { path, ...oldEdit, edits: exact }],
+    ["edit", { path, ...oldEdit, edits: JSON.stringify(exact) }],
+    ["edit", { path, ...oldEdit, edits: '[{"path":' }],
+    ["edit", { path, edits: [oldEdit, exact] }],
+    ["edit", { path, edits: [{ ...oldEdit, ...exact }] }],
+    ["edit", { edits: [{ ...exact, ...oldEdit }] }],
+    ["edit", { edits: [{ ...exact, match_at: { line: "1" } }] }],
+    ["edit", { edits: [{ path, old_text: "original" }] }],
+    ["edit", { edits: exact }],
+  ]) {
+    const definition = tool(name);
+    assert.throws(() => accepted(definition, input));
+    failure(await execute(definition, input, ctx), "invalid_input");
+    assert.equal(await read(path), "original");
+  }
 });
 
 test("a commit conflict preserves external changes and reports only files already committed", async (t) => {

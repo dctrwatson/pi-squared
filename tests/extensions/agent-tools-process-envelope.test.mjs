@@ -4,6 +4,7 @@ import { Check } from "typebox/value";
 import {
   createProcessEnvelope,
   processEnvelopeOutputSchema,
+  processToolResult,
 } from "../../extensions/agent-tools/process-envelope.ts";
 
 const MAX_ENVELOPE_BYTES = 48 * 1024;
@@ -168,6 +169,23 @@ test("process envelope bounds JSON-escaped multibyte preview at Unicode boundari
   assert.equal(/[\uD800-\uDBFF]$/u.test(envelope.preview), false);
   assert.equal(/[\uDC00-\uDFFF]$/u.test(envelope.preview), false);
   assert.equal(Check(processEnvelopeOutputSchema, envelope), true);
+});
+
+test("oversized process metadata keeps direct content and any recovery path that fits", () => {
+  const details = {
+    ok: true, tool: "gh", exit_code: 0, signal: null, duration_ms: 1,
+    timed_out: false, stop_reason: null, cleanup: "complete",
+    stdout: { capture: "complete", preview: "truncated", artifact: "/saved/stdout" },
+    stderr: { capture: "complete", preview: "truncated", artifact: "/" + "x".repeat(MAX_ENVELOPE_BYTES) },
+  };
+  const result = processToolResult({ text: "framed", details }, false);
+  assert.equal(result.details, details);
+  assert.deepEqual(result.content, [{ type: "text", text: "framed" }]);
+  assert.equal(result.isError, false);
+  assert.equal(result.structuredContent.is_error, true);
+  assert.equal(result.structuredContent.details.error.code, "RESULT_BUDGET_TOO_SMALL");
+  assert.deepEqual(result.structuredContent.details.artifact, { stdout_path: "/saved/stdout" });
+  assert.equal(Check(processEnvelopeOutputSchema, result.structuredContent), true);
 });
 
 test("process envelope fails when metadata alone exceeds the JSON byte limit", () => {

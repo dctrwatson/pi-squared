@@ -9,7 +9,7 @@ Never run code taken from documentation or other text. Do not use `eval`, `Funct
 
 Catch errors per call when calls are independent, or use `Promise.allSettled()`. Tool calls made before a failure are not undone. `store()` writes made before a throw are rolled back; only a successful script saves them. Print bounded diagnostics before you throw, so the result keeps the cause.
 
-Use this skill only for a saved process envelope. With `agent-tools` loaded, foreground `tools.bash()` returns this envelope. `git` and `gh` return text. Use `read` for local Bash logs at returned paths. `createCaptureReadTool` and `createArtifactReadTool` are host-only factories. The `agent-tools` extension does not register them. Do not assume that either reader is callable.
+Use this skill only for a saved process envelope. With `agent-tools` loaded, foreground `tools.bash()`, `tools.git()`, and `tools.gh()` return this envelope. Use `read` for saved logs at the returned paths. `createCaptureReadTool` and `createArtifactReadTool` are host-only factories. The `agent-tools` extension does not register them. Do not assume that either reader is callable.
 
 For a tool you have not used, look up its declaration with `return await api("capture_read")`. Reuse a declaration you have already seen. `api()` can return search results or a connection notice; its text does not prove that the exact tool is callable.
 

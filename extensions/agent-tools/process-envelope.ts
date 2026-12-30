@@ -1,6 +1,12 @@
 import type { JsonObject, JsonValue } from "@earendil-works/pi-ai";
+import type { AgentToolResult } from "@earendil-works/pi-coding-agent";
 import { type Static, Type } from "typebox";
-import { MAX_PROCESS_RESULT_BYTES, MAX_PROCESS_STRUCTURED_STDOUT_JSON_BYTES } from "./process-output.ts";
+import type { BashBackgroundDetails } from "./bash-jobs.ts";
+import {
+  MAX_PROCESS_RESULT_BYTES,
+  MAX_PROCESS_STRUCTURED_STDOUT_JSON_BYTES,
+  type ProcessToolDetails,
+} from "./process-output.ts";
 
 /** Output contract for a bounded process preview with exact structured details. */
 export const processEnvelopeOutputSchema = Type.Object(
@@ -126,4 +132,43 @@ export function createProcessEnvelope(
   }
 
   return { ...truncated, preview: boundedPreview };
+}
+
+/** Keep the direct result when Codemode cannot carry all process metadata. */
+export function processToolResult<T extends ProcessToolDetails | BashBackgroundDetails>(
+  { text, details, stdout_text }: { text: string; details: T; stdout_text?: string },
+  isError: boolean,
+): AgentToolResult<T> {
+  let structuredContent: ProcessEnvelopeOutput;
+  try {
+    structuredContent = createProcessEnvelope(text, { ...details }, isError, stdout_text);
+  } catch (error) {
+    if (!(error instanceof RangeError)) throw error;
+    const job = "job" in details ? details.job : undefined;
+    const process =
+      job?.process ?? ("process" in details ? details.process : "stdout" in details ? details : undefined);
+    const failure = {
+      ok: false,
+      tool: details.tool,
+      error: {
+        code: "RESULT_BUDGET_TOO_SMALL",
+        message: `${details.tool === "bash" ? "Bash" : "Process"} metadata exceeds the Codemode result limit. The command can have run. Do not rerun it.`,
+      },
+      ...(job ? { job_id: job.job_id } : {}),
+    };
+    const artifact: { stderr_path?: string; stdout_path?: string } = {};
+    for (const stream of ["stderr", "stdout"] as const) {
+      const key = `${stream}_path` as const;
+      const path = process?.[stream].artifact ?? process?.artifact?.[key];
+      if (path && processEnvelopeFits("", { ...failure, artifact: { ...artifact, [key]: path } }, true)) {
+        artifact[key] = path;
+      }
+    }
+    structuredContent = createProcessEnvelope(
+      text,
+      { ...failure, ...(Object.keys(artifact).length ? { artifact } : {}) },
+      true,
+    );
+  }
+  return { content: [{ type: "text", text }], details, isError, structuredContent };
 }

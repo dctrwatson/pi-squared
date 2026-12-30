@@ -13,6 +13,7 @@ import {
   removeProcessArtifact,
   verifiedProcessStreamBytes,
 } from "./process-artifacts.ts";
+import { processEnvelopeFits } from "./process-envelope.ts";
 import {
   appendCapturedProcessStream,
   capturedProcessLines,
@@ -640,7 +641,13 @@ export async function runDirectProcess(
       const finalEvidence = evidence();
       const emptyFailure =
         !budgetError && failure && stdout.totalBytes === 0 && stderr.totalBytes === 0 && !artifactError;
-      const needed = emptyFailure ? false : !!failure || !preliminary || preliminary.needsArtifact;
+      // JSON escaping can clip a complete text preview.
+      const needed =
+        !emptyFailure &&
+        (!!failure ||
+          !preliminary ||
+          preliminary.needsArtifact ||
+          !processEnvelopeFits(preliminary.text, { ...preliminary.details }, false, preliminary.stdout_text));
       const retainAlways =
         options.artifactRetention === "always" &&
         !failure &&

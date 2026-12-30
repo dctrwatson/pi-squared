@@ -7,6 +7,7 @@ import { type Static, Type } from "typebox";
 import { DirectProcessError, type DirectProcessErrorCode, runDirectProcess } from "./direct-process.ts";
 import { omitNullOptionalFields, prepareInputArguments } from "./optional-input.ts";
 import type { ProcessArtifact } from "./process-artifacts.ts";
+import { processEnvelopeOutputSchema, processToolResult } from "./process-envelope.ts";
 import {
   DEFAULT_PROCESS_OUTPUT_BYTES,
   type FormattedProcessResult,
@@ -238,7 +239,7 @@ export function createAgentGhTool(
     name: "gh",
     label: "gh",
     description:
-      "Run GitHub CLI without a TTY. Results have bounded status and stream previews; read artifacts for omitted bytes.",
+      "Run GitHub CLI without a TTY. Read artifacts for omitted bytes. In Codemode, check is_error and details.process ?? details.",
     promptSnippet: "Run GitHub CLI without a TTY",
     promptGuidelines: [
       "With git or gh, check exit_code, signal, timed_out, and capture state before use. Read artifacts before rerunning when output is omitted.",
@@ -246,15 +247,12 @@ export function createAgentGhTool(
       "With gh, authentication failures are normal nonzero results; aliases, extensions, configuration, and credentials still apply.",
     ],
     parameters: ghParameters,
+    outputSchema: processEnvelopeOutputSchema,
     prepareArguments: prepareGhArguments,
     executionMode: "sequential",
     async execute(_toolCallId, params, signal, onUpdate, ctx) {
       const result = await executeGh(params, ctx, signal, options, onUpdate);
-      return {
-        content: [{ type: "text", text: result.text }],
-        details: result.details,
-        isError: result.details.ok === false,
-      };
+      return processToolResult<ProcessToolDetails>(result, hasUnsuccessfulProcessStatus(result.details));
     },
     renderCall(args, theme, context) {
       let call = theme.fg("toolTitle", theme.bold(formatDirectProcessCall("gh", args.args)));
