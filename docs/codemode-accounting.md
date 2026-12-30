@@ -5,22 +5,31 @@ Hosts can import `registerCodemodeAccounting` from
 API after their result/grant hooks. The helper is not auto-registered. It does
 not add tools, source records, artifact grants, arguments, or raw results.
 
-A codemode result with observed nested calls gets a compact JSON call list before
-its `Output:` section and `details.call_accounting`. The script output suffix stays
-unchanged for existing consumers. Every index states `scope: "native_tool_execution"`
-and `backend_dispatch: "not_tracked"`. These counts describe native `execute()`
-admission, not backend requests or queries. A tool can execute and then refuse a
-request before it contacts a backend; that remains one native live call. Routing,
-provider dispatch, retries, and backend guard outcomes are not measured here.
-`calls` has `tool_call_id`, `tool`, `dispatched`,
-`is_error`, and `state` (`unfinished` or `finished`). A start event is preflight,
-not proof of execution. `dispatched` stays null until an execution update, a
-result, or an end with a duration proves admission. An end without admission
-evidence records `dispatched: false`. `is_error` stays null until observed.
-`usage.live_calls` counts proven executions; `usage.rejected_before_dispatch`
-counts proven refusals. Optional `usage.dispatch_unknown` counts starts with no
-admission or refusal evidence. A zero execution duration is a live call. Errors
-after proven dispatch, including cancelled executions, stay live.
+A codemode result with nested calls has the same index in `details.call_accounting`
+and after `Nested calls (JSON):` before `Output:`. The script output suffix does not
+change. Each index has `scope: "native_tool_execution"` and
+`backend_dispatch: "not_tracked"`. Neither execution nor a budget charge proves
+that a request reached a backend. The index does not count backend requests or retries.
+
+Each `calls` row has `tool_call_id`, `tool`, `executed`, `is_error`, and `state`
+(`unfinished` or `finished`). A start event alone proves only preflight. `is_error`
+stays null until an outcome is available.
+
+| `executed` | Evidence | Count |
+| --- | --- | --- |
+| `true` | An execution update, a result, or an end with a duration (including zero) | `usage.tool_executions` |
+| `false` | An end without execution evidence | `usage.rejected_before_execution` |
+| `null` | A start without either outcome | `usage.execution_unknown` (omitted when zero) |
+
+Local reads and executions that fail or are cancelled count as executions. Older
+indexes used `dispatched`, `live_calls`, `rejected_before_dispatch`, and
+`dispatch_unknown` for these same native events, not for backend contact.
+
+A host with an attempt budget can set `trackBudgetAdmissions: true`. Call the
+returned `recordBudgetAdmission(event)` once at the charge point in `tool_call`.
+`usage.budget_admissions` counts those charges for that script only. Direct calls
+are outside the script. A charge can precede an execution refusal. Without this
+option, the field is absent. Accounting does not enforce or change the budget.
 
 The helper retains at most 128 call records per parent and eight active call
 buffers. A queued root gets a buffer only at its first nested start. The helper
@@ -39,13 +48,13 @@ starts. `PI_CODEMODE_MAX_WORKERS` can change the worker limit. The helper's
 identity and buffer bounds do not depend on native batch size.
 
 `omitted_calls` exposes record loss within an admitted buffer. `unfinished_calls` counts starts
-without an observed end; it can include proven live calls. Either condition sets
+without an observed end; it can include proven executions. Either condition sets
 `complete: false`. IDs over 512 characters and tool names over 128 characters are
 counted but not retained. Session start/shutdown clears open buffers. Root end
 events also release buffers when validation, blocking, or cancellation prevents
 a root result. Results arriving after the parent finishes are not added and cannot
-change its published snapshot. A slow cancellation can therefore retain an
-unfinished ID with unknown dispatch; it is not silently omitted or charged as live.
+change its published snapshot. An interrupted script can have an unfinished
+call with unknown execution and a known budget charge.
 
 Pi does not add nested tool results as transcript messages. A review must not
 label a child as interrupted only because its transcript result is absent. Use

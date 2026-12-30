@@ -1,9 +1,9 @@
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ToolCallEvent } from "@earendil-works/pi-coding-agent";
 
 interface CallRecord {
   tool_call_id: string;
   tool: string;
-  dispatched: boolean | null;
+  executed: boolean | null;
   is_error: boolean | null;
   state: "unfinished" | "finished";
 }
@@ -12,8 +12,9 @@ interface CallBuffer {
   calls: Map<string, CallRecord>;
   started: number;
   ended: number;
-  dispatched: number;
+  executed: number;
   rejected: number;
+  budgetAdmissions: number;
 }
 
 const MAX_PARENTS = 8;
@@ -21,8 +22,15 @@ const MAX_CALLS = 128;
 const MAX_TRACKED_ROOTS = 256;
 const SCOPE = { scope: "native_tool_execution", backend_dispatch: "not_tracked" } as const;
 
+export const CODEMODE_ACCOUNTING_CAPABILITIES = { budgetAdmissions: true } as const;
+
+export interface CodemodeAccountingOptions {
+  /** The host calls recordBudgetAdmission once for each charge, even if it later blocks execution. */
+  trackBudgetAdmissions?: boolean;
+}
+
 /** Register after host result/grant hooks. This index contains no arguments or results. */
-export function registerCodemodeAccounting(pi: Pick<ExtensionAPI, "on">): void {
+export function registerCodemodeAccounting(pi: Pick<ExtensionAPI, "on">, options: CodemodeAccountingOptions = {}) {
   const parents = new Map<string, CallBuffer>();
   const roots = new Map<string, "queued" | "active" | "overflow">();
   const finishedRoots = new Set<string>();
@@ -43,13 +51,13 @@ export function registerCodemodeAccounting(pi: Pick<ExtensionAPI, "on">): void {
       finishedRoots.delete(oldest);
     }
   };
-  const admitExecution = (parentId: string | undefined, callId: string): CallRecord | undefined => {
+  const observeExecution = (parentId: string | undefined, callId: string): CallRecord | undefined => {
     const parent = parentId === undefined ? undefined : parents.get(parentId);
     const call = parent?.calls.get(callId);
-    // tool_call is preflight, not admission. Only an update, result, or duration proves execution.
-    if (parent && call && call.dispatched === null) {
-      call.dispatched = true;
-      parent.dispatched += 1;
+    // A host can charge at preflight. Only an update, result, or duration proves execution.
+    if (parent && call && call.executed === null) {
+      call.executed = true;
+      parent.executed += 1;
     }
     return call;
   };
@@ -59,7 +67,14 @@ export function registerCodemodeAccounting(pi: Pick<ExtensionAPI, "on">): void {
         if (parents.size >= MAX_PARENTS) roots.set(event.parentToolCallId, "overflow");
         else {
           roots.set(event.parentToolCallId, "active");
-          parents.set(event.parentToolCallId, { calls: new Map(), started: 0, ended: 0, dispatched: 0, rejected: 0 });
+          parents.set(event.parentToolCallId, {
+            calls: new Map(),
+            started: 0,
+            ended: 0,
+            executed: 0,
+            rejected: 0,
+            budgetAdmissions: 0,
+          });
         }
       }
       const parent = parents.get(event.parentToolCallId);
@@ -69,7 +84,7 @@ export function registerCodemodeAccounting(pi: Pick<ExtensionAPI, "on">): void {
           parent.calls.set(event.toolCallId, {
             tool_call_id: event.toolCallId,
             tool: event.toolName,
-            dispatched: null,
+            executed: null,
             is_error: null,
             state: "unfinished",
           });
@@ -81,30 +96,30 @@ export function registerCodemodeAccounting(pi: Pick<ExtensionAPI, "on">): void {
     if (roots.size < MAX_TRACKED_ROOTS && event.toolCallId.length <= 512) roots.set(event.toolCallId, "queued");
   });
   pi.on("tool_execution_update", (event) => {
-    admitExecution(event.parentToolCallId, event.toolCallId);
+    observeExecution(event.parentToolCallId, event.toolCallId);
   });
   pi.on("tool_execution_end", (event) => {
     const parent = event.parentToolCallId === undefined ? undefined : parents.get(event.parentToolCallId);
     if (parent) {
       parent.ended += 1;
       const call = parent.calls.get(event.toolCallId);
-      // Pi omits durationMs when execute() did not run. Zero is a live call.
-      const dispatched = call?.dispatched === true || event.durationMs !== undefined;
-      if (call?.dispatched !== true) {
-        if (dispatched) parent.dispatched += 1;
+      // Pi omits durationMs when execute() did not run. A zero duration still proves execution.
+      const executed = call?.executed === true || event.durationMs !== undefined;
+      if (call?.executed !== true) {
+        if (executed) parent.executed += 1;
         else parent.rejected += 1;
       }
       if (call) {
-        call.dispatched = dispatched;
+        call.executed = executed;
         call.is_error = event.isError;
         call.state = "finished";
       }
     }
-    // A root refused before dispatch emits no tool_result. Release its admission slot here too.
+    // A root refused before execution emits no tool_result. Release its buffer here too.
     if (event.toolName === "codemode") finishRoot(event.toolCallId);
   });
   pi.on("tool_result", (event) => {
-    const nested = admitExecution(event.parentToolCallId, event.toolCallId);
+    const nested = observeExecution(event.parentToolCallId, event.toolCallId);
     if (nested) nested.is_error = event.isError;
     if (event.toolName !== "codemode") return;
     const parent = parents.get(event.toolCallId);
@@ -119,11 +134,12 @@ export function registerCodemodeAccounting(pi: Pick<ExtensionAPI, "on">): void {
           ...SCOPE,
           calls: [...parent.calls.values()].map((call) => ({ ...call })),
           usage: {
-            live_calls: parent.dispatched,
-            rejected_before_dispatch: parent.rejected,
-            ...(parent.started > parent.dispatched + parent.rejected
-              ? { dispatch_unknown: parent.started - parent.dispatched - parent.rejected }
+            tool_executions: parent.executed,
+            rejected_before_execution: parent.rejected,
+            ...(parent.started > parent.executed + parent.rejected
+              ? { execution_unknown: parent.started - parent.executed - parent.rejected }
               : {}),
+            ...(options.trackBudgetAdmissions ? { budget_admissions: parent.budgetAdmissions } : {}),
           },
           omitted_calls: omitted,
           unfinished_calls: unfinished,
@@ -132,7 +148,12 @@ export function registerCodemodeAccounting(pi: Pick<ExtensionAPI, "on">): void {
       : {
           ...SCOPE,
           calls: [],
-          usage: { live_calls: null, rejected_before_dispatch: null, dispatch_unknown: null },
+          usage: {
+            tool_executions: null,
+            rejected_before_execution: null,
+            execution_unknown: null,
+            ...(options.trackBudgetAdmissions ? { budget_admissions: null } : {}),
+          },
           omitted_calls: null,
           unfinished_calls: null,
           complete: false,
@@ -158,4 +179,11 @@ export function registerCodemodeAccounting(pi: Pick<ExtensionAPI, "on">): void {
   });
   pi.on("session_start", reset);
   pi.on("session_shutdown", reset);
+  return {
+    recordBudgetAdmission(event: Pick<ToolCallEvent, "parentToolCallId">): void {
+      if (!options.trackBudgetAdmissions || !event.parentToolCallId) return;
+      const parent = parents.get(event.parentToolCallId);
+      if (parent) parent.budgetAdmissions++;
+    },
+  };
 }

@@ -2,9 +2,9 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { registerCodemodeAccounting } from "../../extensions/agent-tools/codemode-accounting.ts";
 
-function fixture() {
+function fixture(options) {
   const handlers = new Map();
-  registerCodemodeAccounting({ on(name, handler) { handlers.set(name, handler); } });
+  const tracker = registerCodemodeAccounting({ on(name, handler) { handlers.set(name, handler); } }, options);
   const starts = new Set();
   const emit = (name, event) => {
     if (name === "tool_execution_start") starts.add(event.toolCallId);
@@ -16,10 +16,10 @@ function fixture() {
   };
   emit("tool_execution_start", { toolName: "codemode", toolCallId: "parent" });
   const finish = (isError = false) => emit("tool_result", { toolName: "codemode", toolCallId: "parent", content: [], details: { preserved: true }, isError });
-  return { emit, finish };
+  return { emit, finish, tracker };
 }
 
-test("accounting preserves live, rejected and cancelled IDs on successful and failed scripts", () => {
+test("accounting preserves executed, rejected and cancelled IDs on successful and failed scripts", () => {
   for (const failed of [false, true]) {
     const f = fixture();
     for (const [id, durationMs, isError] of [[1, undefined, true], [2, 0, false], [3, 12, true]]) {
@@ -30,14 +30,37 @@ test("accounting preserves live, rejected and cancelled IDs on successful and fa
     assert.deepEqual(result.details.call_accounting, {
       scope: "native_tool_execution", backend_dispatch: "not_tracked",
       calls: [
-        { tool_call_id: "parent/1", tool: "query", dispatched: false, is_error: true, state: "finished" },
-        { tool_call_id: "parent/2", tool: "query", dispatched: true, is_error: false, state: "finished" },
-        { tool_call_id: "parent/3", tool: "query", dispatched: true, is_error: true, state: "finished" },
-      ], usage: { live_calls: 2, rejected_before_dispatch: 1 }, omitted_calls: 0, unfinished_calls: 0, complete: true,
+        { tool_call_id: "parent/1", tool: "query", executed: false, is_error: true, state: "finished" },
+        { tool_call_id: "parent/2", tool: "query", executed: true, is_error: false, state: "finished" },
+        { tool_call_id: "parent/3", tool: "query", executed: true, is_error: true, state: "finished" },
+      ], usage: { tool_executions: 2, rejected_before_execution: 1 }, omitted_calls: 0, unfinished_calls: 0, complete: true,
     });
     assert.match(result.content[0].text, /parent\/3/);
     assert.equal(f.finish(), undefined);
   }
+});
+
+test("only explicit host admissions count against a script budget, including blocked and unfinished calls", () => {
+  const { emit, finish, tracker } = fixture({ trackBudgetAdmissions: true });
+  emit("tool_execution_start", { toolName: "codemode", toolCallId: "sibling" });
+  const local = { parentToolCallId: "sibling", toolName: "local", toolCallId: "sibling/1" };
+  const refused = { parentToolCallId: "parent", toolName: "query", toolCallId: "parent/1" };
+  const pending = { ...refused, toolCallId: "parent/2" };
+  for (const event of [local, refused, pending]) emit("tool_execution_start", event);
+  tracker.recordBudgetAdmission({ toolCallId: "direct" });
+  tracker.recordBudgetAdmission(refused);
+  tracker.recordBudgetAdmission(pending);
+  emit("tool_execution_end", { ...refused, isError: true });
+  emit("tool_execution_end", { ...local, durationMs: 0, isError: false });
+  const result = finish(true);
+  tracker.recordBudgetAdmission(pending);
+  const index = result.details.call_accounting;
+  assert.equal(index.complete, false);
+  assert.deepEqual(index.usage, { tool_executions: 0, rejected_before_execution: 1, execution_unknown: 1, budget_admissions: 2 });
+  assert.equal(index.backend_dispatch, "not_tracked");
+  assert.deepEqual(JSON.parse(result.content[0].text.split("Nested calls (JSON):\n")[1]), index);
+  const sibling = emit("tool_result", { toolName: "codemode", toolCallId: "sibling", content: [], isError: false });
+  assert.deepEqual(sibling.details.call_accounting.usage, { tool_executions: 1, rejected_before_execution: 0, budget_admissions: 0 });
 });
 
 test("accounting keeps the script Output suffix parseable without a consumer change", () => {
@@ -57,7 +80,7 @@ test("accounting is bounded and ignores late or foreign results", () => {
   for (let i = 0; i < 140; i++) f.emit("tool_execution_end", { parentToolCallId: "parent", toolCallId: `parent/${i}`, toolName: "query", durationMs: 1, isError: false });
   const result = f.finish().details.call_accounting;
   assert.equal(result.calls.length, 128);
-  assert.equal(result.usage.live_calls, 140);
+  assert.equal(result.usage.tool_executions, 140);
   assert.equal(result.omitted_calls, 12);
   assert.equal(result.complete, false);
 });
@@ -147,7 +170,7 @@ test("real Pi codemode accounts for validation refusal and completed calls on ei
     const result = session.messages.findLast((message) => message.role === "toolResult" && message.toolName === "codemode");
     assert.equal(result.isError, failed);
     assert.ok(result.details.call_accounting, JSON.stringify(result));
-    assert.deepEqual(result.details.call_accounting.usage, { live_calls: 1, rejected_before_dispatch: 1 });
+    assert.deepEqual(result.details.call_accounting.usage, { tool_executions: 1, rejected_before_execution: 1 });
     assert.equal(result.details.call_accounting.calls.length, 2);
     assert.equal(new Set(result.details.call_accounting.calls.map((call) => call.tool_call_id)).size, 2);
   }
@@ -160,9 +183,9 @@ test("real Pi codemode accounts for validation refusal and completed calls on ei
   const cancelledResult = session.messages.findLast((message) => message.role === "toolResult" && message.toolName === "codemode");
   assert.equal(cancelled, 1);
   assert.equal(executed, 4);
-  assert.deepEqual(cancelledResult.details.call_accounting.usage, { live_calls: 2, rejected_before_dispatch: 0 });
+  assert.deepEqual(cancelledResult.details.call_accounting.usage, { tool_executions: 2, rejected_before_execution: 0 });
   assert.equal(cancelledResult.details.call_accounting.calls.length, 2);
-  assert.equal(cancelledResult.details.call_accounting.calls.filter((call) => call.dispatched && call.is_error).length, 1);
+  assert.equal(cancelledResult.details.call_accounting.calls.filter((call) => call.executed && call.is_error).length, 1);
   for (const value of [3, 4]) {
     releaseAbort = undefined;
     unwound = new Promise((resolve) => { finishUnwind = resolve; });
@@ -179,11 +202,11 @@ test("real Pi codemode accounts for validation refusal and completed calls on ei
     assert.equal(accounting.unfinished_calls, 1);
     const unfinished = accounting.calls.find((call) => call.state === "unfinished");
     assert.ok(unfinished);
-    assert.equal(unfinished.dispatched, value === 4 ? true : null, "only an execution update proves pending admission");
+    assert.equal(unfinished.executed, value === 4 ? true : null, "only an execution update proves pending execution");
     assert.equal(unfinished.is_error, null);
     assert.deepEqual(accounting.usage, value === 4
-      ? { live_calls: 2, rejected_before_dispatch: 0 }
-      : { live_calls: 1, rejected_before_dispatch: 0, dispatch_unknown: 1 });
+      ? { tool_executions: 2, rejected_before_execution: 0 }
+      : { tool_executions: 1, rejected_before_execution: 0, execution_unknown: 1 });
     releaseAbort();
     await unwound;
     await new Promise((resolve) => setImmediate(resolve));
@@ -209,19 +232,20 @@ test("real Pi codemode accounts for validation refusal and completed calls on ei
   assert.deepEqual(errors, []);
 });
 
-test("unfinished starts stay explicit and execution updates prove only admission", () => {
+test("a pending execution update does not prove completion or backend dispatch", () => {
   for (const updated of [false, true]) {
     const f = fixture();
     const event = { parentToolCallId: "parent", toolCallId: "parent/1", toolName: "slow" };
     f.emit("tool_execution_start", event);
     if (updated) f.emit("tool_execution_update", { ...event, partialResult: { content: [], details: {} } });
     const accounting = f.finish().details.call_accounting;
-    assert.deepEqual(accounting.calls, [{ tool_call_id: "parent/1", tool: "slow", dispatched: updated ? true : null, is_error: null, state: "unfinished" }]);
+    assert.deepEqual(accounting.calls, [{ tool_call_id: "parent/1", tool: "slow", executed: updated ? true : null, is_error: null, state: "unfinished" }]);
     assert.equal(accounting.complete, false);
     assert.equal(accounting.unfinished_calls, 1);
-    assert.equal(accounting.usage.live_calls, updated ? 1 : 0);
-    assert.equal(accounting.usage.rejected_before_dispatch, 0);
-    assert.equal(accounting.usage.dispatch_unknown ?? 0, updated ? 0 : 1);
+    assert.equal(accounting.usage.tool_executions, updated ? 1 : 0);
+    assert.equal(accounting.usage.rejected_before_execution, 0);
+    assert.equal(accounting.usage.execution_unknown ?? 0, updated ? 0 : 1);
+    assert.equal(accounting.backend_dispatch, "not_tracked");
   }
 });
 
@@ -234,12 +258,12 @@ test("root abort ends without results release parent buffers", () => {
   }
   f.emit("tool_execution_start", { toolName: "codemode", toolCallId: "parent" });
   f.emit("tool_execution_end", { parentToolCallId: "parent", toolName: "query", toolCallId: "parent/1", durationMs: 0, isError: false });
-  assert.equal(f.finish().details.call_accounting.usage.live_calls, 1);
+  assert.equal(f.finish().details.call_accounting.usage.tool_executions, 1);
 });
 
 for (const overlapping of [false, true]) {
   test(`twelve preflight roots retain either full accounting or explicit capacity omission (overlapping=${overlapping})`, () => {
-    const f = fixture();
+    const f = fixture({ trackBudgetAdmissions: true });
     const roots = Array.from({ length: 12 }, (_, i) => `root-${i}`);
     for (const id of roots) f.emit("tool_execution_start", { toolName: "codemode", toolCallId: id });
     const nested = (id) => ({ parentToolCallId: id, toolName: "query", toolCallId: `${id}/1` });
@@ -255,7 +279,8 @@ for (const overlapping of [false, true]) {
       if (overlapping && i >= 8) {
         assert.equal(index.complete, false);
         assert.equal(index.reason, "parent-capacity");
-        assert.equal(index.usage.live_calls, null);
+        assert.equal(index.usage.tool_executions, null);
+        assert.equal(index.usage.budget_admissions, null);
         assert.equal(index.omitted_calls, null);
         assert.ok(Buffer.byteLength(result.content[0].text) < 1024);
       } else {
@@ -292,7 +317,7 @@ test("unbounded native batch sizes do not require an unbounded root identity set
   const index = result.details.call_accounting;
   assert.equal(index.complete, false);
   assert.equal(index.reason, "parent-tracking-capacity");
-  assert.equal(index.usage.live_calls, null);
+  assert.equal(index.usage.tool_executions, null);
   assert.ok(Buffer.byteLength(JSON.stringify(index)) < 512);
   handlers.get("session_start")();
 });
