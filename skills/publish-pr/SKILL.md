@@ -44,4 +44,4 @@ PR
 
 For splits, rebases, templates, metadata, file inputs, or recovery, see [workflow.md](references/workflow.md). Never bypass a refusal. Prepare again if state changes.
 
-After creation, call `workspace_link_pr` if the tool and URL are available. Report a link failure. Do not repeat creation. Return `PR` and `NEW_COMMITS` links. State when PR text stayed unchanged. Mention only validation failures, omissions, or material risks. Do not make another checkpoint without new changes.
+After creation, use the new PR URL to claim it with `rex_pr_ownership` (`action: "claim"`) and link it with `workspace_link_pr`, if those tools are available. If the URL is missing, look up the new PR. Report any claim or link failure. Do not repeat creation. Return `PR` and `NEW_COMMITS` links. State when PR text stayed unchanged. Mention only validation failures, omissions, or material risks. Do not make another checkpoint without new changes.
