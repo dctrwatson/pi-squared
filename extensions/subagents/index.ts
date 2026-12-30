@@ -715,9 +715,12 @@ export const SUBAGENT_EXTENSION_CAPABILITIES = {
   validateRestoredSubagent: true,
   piLaunchPolicy: true,
   liveCallAllocation: true,
+  explicitDeliveryPersonas: true,
 } as const;
 export interface SubagentExtensionOptions {
   readonly personaDirectory?: string;
+  /** These personas require a tool result. A turn-boundary message would bypass the host's result hooks. */
+  readonly explicitDeliveryPersonas?: readonly string[];
   /** Reject restored records before installation or process effects. */
   readonly validateRestoredSubagent?: (stored: Readonly<StoredSubagent>) => void;
   readonly piLaunchPolicy?: SubagentPiLaunchPolicy;
@@ -733,6 +736,7 @@ export interface SubagentExtensionTestSeam {
 
 export default function (host: ExtensionAPI, options: SubagentExtensionOptions & SubagentExtensionTestSeam = {}) {
   const pi = withWorkingDirectory(host);
+  const explicitDelivery = new Set(options.explicitDeliveryPersonas);
   const allocation = options.liveCallAllocation;
   if (allocation && (!Number.isSafeInteger(allocation.maximum) || allocation.maximum < 0)) {
     throw new Error("Invalid host live-call allocation maximum");
@@ -998,8 +1002,13 @@ export default function (host: ExtensionAPI, options: SubagentExtensionOptions &
       const requestRuns = requiredRuns;
       const sessionSignal = sessionLifetime.signal;
       const delivery = params?.delivery ?? "automatic";
-      const trackRun = (run: SubagentRunRecord) => {
+      const trackRun = (run: SubagentRunRecord, persona: string | undefined) => {
+        const header = runHeader(run);
         if (delivery !== "detached") {
+          // Even a blocking wait must not join again if a host hook rejects its result.
+          if (persona && explicitDelivery.has(persona)) {
+            return delivery === "wait" ? header : `${header}\nNo automatic delivery. Use wait with this run ID.`;
+          }
           if (requestRuns === requiredRuns) requestRuns?.add(run.id);
         } else if (ctx.mode === "tui" && ctx.hasUI) {
           // Transcript entries do not replace adjacent notices or reach the model.
@@ -1015,6 +1024,7 @@ export default function (host: ExtensionAPI, options: SubagentExtensionOptions &
             })
             .catch(() => {});
         }
+        return header;
       };
       let finishPersistence: (() => unknown) | undefined;
       let mutation: unknown;
@@ -1117,8 +1127,7 @@ export default function (host: ExtensionAPI, options: SubagentExtensionOptions &
               { parentContextProvided: Boolean(context), requestContext },
             );
             runId = run.id;
-            trackRun(run);
-            const text = [prefix, runHeader(run)].filter(Boolean).join("\n");
+            const text = [prefix, trackRun(run, summary.persona)].filter(Boolean).join("\n");
             onUpdate?.({ content: [{ type: "text", text }], details: { child_id: childId, run_id: run.id } });
             if (delivery === "wait") {
               const result = await waitResult([run.id], "all", undefined, signal, prefix);
@@ -1276,9 +1285,9 @@ export default function (host: ExtensionAPI, options: SubagentExtensionOptions &
               { parentContextProvided: Boolean(params.context?.trim()), requestContext },
             );
             runId = run.id;
-            trackRun(run);
+            const text = trackRun(run, summary.persona);
             onUpdate?.({
-              content: [{ type: "text", text: runHeader(run) }],
+              content: [{ type: "text", text }],
               details: { child_id: childId, run_id: run.id },
             });
             if (delivery === "wait") {
@@ -1289,7 +1298,7 @@ export default function (host: ExtensionAPI, options: SubagentExtensionOptions &
               };
             }
             return {
-              content: [{ type: "text", text: runHeader(run) }],
+              content: [{ type: "text", text }],
               details: {
                 ok: true,
                 tool: "subagent",

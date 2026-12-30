@@ -9,7 +9,7 @@ import { Type } from "typebox";
 import subagents from "../../extensions/subagents/index.ts";
 import { createCodemodeExtension } from "../../node_modules/@earendil-works/pi-coding-agent/dist/extensions/codemode/index.js";
 
-async function harness(t, { holdRun = false, codemode = false, reportResult = "Review findings", reportOutcome = "completed" } = {}) {
+async function harness(t, { holdRun = false, codemode = false, reportResult = "Review findings", reportOutcome = "completed", explicitDeliveryPersonas } = {}) {
   const cwd = await mkdtemp(join(tmpdir(), "pi-subagent-follow-up-"));
   t.after(() => rm(cwd, { recursive: true, force: true }));
   const personaDirectory = join(cwd, "personas");
@@ -56,7 +56,7 @@ async function harness(t, { holdRun = false, codemode = false, reportResult = "R
     noExtensions: true, noSkills: true, noPromptTemplates: true, noThemes: true, noContextFiles: true,
     systemPrompt: "", appendSystemPrompt: [],
     additionalExtensionPaths: codemode ? ["builtin:codemode"] : [],
-    extensionFactories: [...(codemode ? [{ name: "codemode", builtin: true, factory: createCodemodeExtension({ models: false }) }] : []), (pi) => subagents(pi, { personaDirectory, backendFactory }), (pi) => {
+    extensionFactories: [...(codemode ? [{ name: "codemode", builtin: true, factory: createCodemodeExtension({ models: false }) }] : []), (pi) => subagents(pi, { personaDirectory, backendFactory, explicitDeliveryPersonas }), (pi) => {
       pi.registerTool({ name: "nested_subagent", label: "Nested subagent", description: "Call the subagent tool",
         parameters: Type.Object({}, { additionalProperties: true }),
         async execute(_id, input, signal, _update, ctx) {
@@ -284,8 +284,27 @@ function createReview(prompt, options = {}) {
   return fauxToolCall("subagent", { action: "create", persona: "reviewer", prompt, ...options });
 }
 
+test("host-selected personas deliver only through tool results, including follow-ups and filtered waits", async (t) => {
+  const reportResult = "HOST_CHECKED_REPORT";
+  const h = await harness(t, { explicitDeliveryPersonas: ["reviewer"], reportResult });
+  const first = await h.call("subagent", { action: "create", persona: "reviewer", prompt: "Review the work" });
+  const id = first.details.child_id;
+  const waited = await h.call("subagent", { action: "wait", run_ids: [first.details.run_id] });
+  assert.ok(waited.content[0].text.includes(reportResult));
+  const next = await h.call("subagent", { action: "prompt", id, prompt: "Check again", delivery: "automatic" });
+  const second = await h.call("subagent", { action: "wait", run_ids: [next.details.run_id] });
+  assert.ok(second.content[0].text.includes(reportResult));
+  h.setNestedMode("direct-redact");
+  const filtered = await h.call("subagent", { action: "prompt", id, prompt: "Check the fix", delivery: "wait" });
+  assert.equal(filtered.details.runs[0].state, "completed");
+  assert.ok(!filtered.content[0].text.includes(reportResult));
+  assert.deepEqual(completionEntries(h.session), []);
+  assert.deepEqual(h.joins, []);
+  assert.equal(h.prompts(), 3);
+});
+
 test("Pi does independent work, discards an early answer, and joins all required runs without polling", { timeout: 5_000 }, async (t) => {
-  const h = await harness(t, { holdRun: true });
+  const h = await harness(t, { holdRun: true, explicitDeliveryPersonas: ["other"] });
   const draft = "An answer written before either child finishes";
   const finished = "An answer that uses the two reports";
   const ended = [];
