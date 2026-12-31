@@ -142,7 +142,7 @@ Before a fork launch, the extension checks source availability, stable metadata,
 
 Optional `target_contract: { targets: string[] }` has at most 20 entries of 1 through 128 characters. The registry stores a frozen copy. A host can enforce a stricter contract. This field does not grant tools, skills, filesystem access, or other authority.
 
-A host can opt in to `live_call_allocation` with `SubagentExtensionOptions.liveCallAllocation`. The field accepts an integer from zero to the host maximum on `create` and `prompt` with a task. Before dispatch, `preparePrompt` receives the exact child ID, formatted prompt, and supplied allocation, including zero. The extension does not set a default, carry the field to `send`, or enforce the count in the child. The host binds the allocation to the run and enforces it.
+A host can opt in to `live_call_allocation` with `SubagentExtensionOptions.liveCallAllocation`. The field accepts an integer from zero to the host maximum on `create` and `prompt` with a task. Before dispatch, `preparePrompt(input, runId)` receives the exact child ID, formatted prompt, and supplied allocation (including zero) in `input`. The second argument is the durable ID for this request, including a follow-up in the same process. The extension does not set a default, carry the field to `send`, or enforce the count in the child. The host binds the allocation to the run and enforces it.
 
 All list kinds accept `limit` from 1 through 50 (default 20) and `offset` from 0 through 10,000 (default 0). Pages contain complete compact entries. Use the returned next offset when more entries remain. Child lists exclude stopped children. Each child entry shows `child_id`, `persona` if assigned, and the latest `run_id` if a run has started. Use the child ID for a follow-up and the run ID for a specific result. Persona lists expose descriptions, first-context requirements, and optional host display metadata, not full prompts or model policy.
 
@@ -206,8 +206,8 @@ returned `nextOffset` for the next read. A split start or a byte limit too small
 for the next character fails explicitly. `nextOffset: null` marks EOF. An optional `sha256`
 rejects changed content. Missing files, invalid snapshots, symlinks, and digest
 mismatches fail explicitly; reads do not start a child or replace saved data.
-Reports that fit the global response limit still return complete readable text
-through one `wait`, including a 9,976-byte report. The separate 8,192-byte
+Reports that fit the global response limit with their headers and host metadata
+return complete readable text through one `wait`. The separate 8,192-byte
 `report` read cap is unchanged. The registry `readReport` API still returns
 base64 byte pages for host callers.
 
@@ -226,6 +226,25 @@ A report reference does not grant access to a cited child capture. Host grants
 still apply. Host result metadata is saved at settlement for that run, not taken
 from a later follow-up. Keep scope, UTC window, allocation, citations, and grants
 in the report or host metadata. This shared extension does not assign live budgets.
+
+### Host handoff
+
+`getResultMetadata(stored, state)` can return a `handoff` JSON object for the current
+`lastRunId`. The second argument is that run's state, if known. An interruption does
+not confirm child closure. Use only data suitable for the parent model. Automatic
+delivery does not use tool result hooks. Bind the data to the exact run, not the
+latest child activity. A launch can fail before the child sees the request.
+The limit is 6144 UTF-8 JSON bytes. Invalid or larger objects give an `unavailable`
+marker. An absent handoff does not imply zero usage or complete evidence.
+
+Waits, automatic results and cancellation receipts show `handoff=<JSON>`.
+On restore, interrupted runs use the matching child's metadata only if its
+`lastRunId` still matches. Treat these observations as partial. In a batch,
+complete reports take priority over handoffs. If a batch shows
+`handoff=wait-alone`, use `wait` with only that run ID. The
+first `report` page also returns `handoff`, outside `data` and the report digest.
+The handoff is part of the saved run, not an access grant. The `report` string
+and `liveUsage` from the metadata hook stay separate from the handoff.
 
 ### Missing-report recovery
 

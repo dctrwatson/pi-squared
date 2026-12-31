@@ -214,11 +214,16 @@ export type SubagentPiLaunchPolicy = ((
   context: ExtensionContext,
   stored: DeepReadonly<StoredPiSubagent>,
 ) => SubagentPiLaunchPolicyResult | Promise<SubagentPiLaunchPolicyResult>) & {
-  /** Read bounded local metadata from a Pi session without starting or querying it. */
-  getResultMetadata?(stored: DeepReadonly<StoredPiSubagent>):
+  /** Read local metadata for lastRunId. Interrupted runs can still have a live writer. */
+  getResultMetadata?(
+    stored: DeepReadonly<StoredPiSubagent>,
+    state?: SubagentRunState,
+  ):
     | {
         readonly liveUsage?: object;
         readonly report?: string;
+        /** Display-safe JSON for this exact run, including automatic delivery. */
+        readonly handoff?: object;
       }
     | undefined;
   /** Return bounded display metadata only; it does not authorize skills or tools. */
@@ -231,6 +236,7 @@ export interface SubagentRuntimeMetadata {
   readonly resultRef?: { readonly kind: "pi-session"; readonly path: string };
   readonly liveUsage?: object;
   readonly report?: string;
+  readonly handoff?: object;
 }
 
 export interface SubagentRunResult extends SubagentPromptCompletion {
@@ -353,6 +359,25 @@ interface RuntimePersistentSubagent {
 
 function terminalRun(run: SubagentRunRecord): boolean {
   return run.state !== "starting" && run.state !== "running";
+}
+
+// A bad annotation must not prevent a report from settling or leave no space for a report page.
+function boundedHandoff(value: unknown): object | undefined {
+  if (value === undefined) return undefined;
+  try {
+    const text = JSON.stringify(value);
+    if (Buffer.byteLength(text) <= 6144) {
+      const copy: unknown = JSON.parse(text);
+      if (isRecord(copy)) return copy;
+    }
+  } catch {
+    // The host supplied a value that cannot be saved as JSON.
+  }
+  return { unavailable: "invalid_or_oversized" };
+}
+
+export function runHandoff(run: SubagentRunRecord): object | undefined {
+  return run.metadata?.runId === run.id && terminalRun(run) ? boundedHandoff(run.metadata.handoff) : undefined;
 }
 
 function copyRun(run: SubagentRunRecord): SubagentRunRecord {
@@ -833,6 +858,14 @@ export class PersistentSubagentRegistry {
       if (!terminalRun(run)) {
         run.state = "interrupted";
         delete run.result;
+        const record = this.records.get(run.childId);
+        if (this.piLaunchPolicy?.getResultMetadata) {
+          // Never apply a newer child assignment to an abandoned request.
+          run.metadata =
+            record?.stored.lastRunId === run.id
+              ? this.runtimeMetadata(record)
+              : { kind: "pi", runId: run.id, handoff: { unavailable: "run_unbound" } };
+        }
         run.error = "The parent session stopped before the run settled";
         run.updatedAt = Date.now();
         this.markUndelivered(run);
@@ -964,13 +997,15 @@ export class PersistentSubagentRegistry {
   startPrompt(
     ctx: ExtensionContext,
     target: string,
-    text: string,
+    prompt: string | ((runId: string) => string),
     options: PromptPersistentSubagentOptions = {},
   ): SubagentRunRecord {
     this.ensureOwner(ctx);
     if (this.shuttingDown) throw new Error("Persistent subagent registry is shutting down");
     const record = this.resolve(target);
     this.assertAvailable(record);
+    const id = `sar_${randomUUID()}`;
+    const text = typeof prompt === "string" ? prompt : prompt(id);
     if (!text.trim()) throw new Error("A subagent prompt is required");
     if (record.operation || record.controller?.state.busy) throw new Error("The subagent already has an active run");
     const requirements = record.stored.persona?.contextRequirements;
@@ -987,7 +1022,7 @@ export class PersistentSubagentRegistry {
     this.acquireConcurrentSlot(record);
     const now = Date.now();
     const run: SubagentRunRecord = {
-      id: `sar_${randomUUID()}`,
+      id,
       childId: record.stored.id,
       source: options.source ?? "parent",
       state: "starting",
@@ -1076,8 +1111,10 @@ export class PersistentSubagentRegistry {
     if (offset > bytes.length) throw new Error("Report offset exceeds saved bytes");
     // Base64 permits byte-exact pages across UTF-8 code points and JSON escapes.
     const end = Math.min(offset + limit, bytes.length);
+    const handoff = offset === 0 ? runHandoff(run) : undefined;
     return {
       runId: run.id,
+      ...(handoff ? { handoff } : {}),
       childId: run.childId,
       state: run.state,
       outcome: report.outcome,
@@ -1248,6 +1285,7 @@ export class PersistentSubagentRegistry {
           if (run) {
             delete run.result;
             run.state = "cancelled";
+            run.metadata = this.runtimeMetadata(record);
             run.error = "Subagent run cancelled";
             run.updatedAt = Date.now();
             this.markUndelivered(run);
@@ -2036,12 +2074,15 @@ export class PersistentSubagentRegistry {
     const stored = record.stored;
     let metadata: ReturnType<NonNullable<SubagentPiLaunchPolicy["getResultMetadata"]>>;
     try {
-      metadata = this.piLaunchPolicy?.getResultMetadata?.(deepFreeze(cloneStoredSubagent(stored)));
+      const state = stored.lastRunId ? this.runs.get(stored.lastRunId)?.state : undefined;
+      metadata = this.piLaunchPolicy?.getResultMetadata?.(deepFreeze(cloneStoredSubagent(stored)), state);
     } catch {
       metadata = undefined;
     }
+    const handoff = boundedHandoff(metadata?.handoff);
     return {
       kind: "pi",
+      ...(handoff ? { handoff } : {}),
       ...(stored.lastRunId ? { runId: stored.lastRunId } : {}),
       ...(stored.sessionFile ? { resultRef: { kind: "pi-session", path: stored.sessionFile } } : {}),
       ...(metadata?.liveUsage ? { liveUsage: metadata.liveUsage } : {}),

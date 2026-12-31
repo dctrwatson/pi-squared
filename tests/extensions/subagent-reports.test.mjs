@@ -8,7 +8,7 @@ import subagents from "../../extensions/subagents/index.ts";
 import { PersistentSubagentRegistry } from "../../extensions/subagents/registry.ts";
 import { boundSubagentReportPage, MAX_SUBAGENT_RESPONSE_BYTES } from "../../extensions/subagents/report-page.ts";
 
-async function fixture(t) {
+async function fixture(t, policy) {
   const root = await mkdtemp(join(tmpdir(), "pi-report-index-"));
   t.after(() => rm(root, { recursive: true, force: true }));
   const entries = [];
@@ -21,12 +21,13 @@ async function fixture(t) {
     entries.push({ type: "custom", customType, data: structuredClone(data) });
   } };
   const noBackend = () => { throw new Error("Retrieval must not start a child"); };
-  const registry = new PersistentSubagentRegistry(api, noBackend);
-  const install = async (index, outcome = "completed", body = "Exact source [entry-1], UTC 2026-10-30T22:35:00Z") => {
+  const registry = new PersistentSubagentRegistry(api, noBackend, undefined, policy);
+  const install = async (index, outcome = "completed", body = "Exact source [entry-1], UTC 2026-10-30T22:35:00Z", handoff) => {
     const report = { outcome, summary: `Report ${index}`, result: body, risks: ["Claims not verified"], artifacts: ["ungranted-child-artifact"] };
     const id = `sar_${index}`;
     const path = join(directory, `${id}.json`);
     const run = { id, childId: "sa_child", state: outcome, createdAt: index, updatedAt: index,
+      ...(handoff && { metadata: { kind: "pi", runId: id, handoff, report: "private status only" } }),
       result: { text: "", report, usage: { input: 6 }, responseProduced: true, handledWithoutAgent: false } };
     const bytes = JSON.stringify({ version: 1, run });
     await writeFile(path, bytes);
@@ -35,13 +36,14 @@ async function fixture(t) {
         sha256: createHash("sha256").update(bytes).digest("hex") }] } });
     return { run, report, path };
   };
-  const tool = () => {
+  const tool = (options = {}) => {
     const events = new Map();
     let definition;
     subagents({ ...api, registerTool(value) { definition = value; }, registerCommand() {}, registerShortcut() {}, registerEntryRenderer() {},
-      on(name, handler) { events.set(name, handler); } }, { backendFactory: noBackend });
+      on(name, handler) { events.set(name, handler); } }, { backendFactory: noBackend, ...options });
     events.get("session_start")({}, ctx);
-    return (params) => definition.execute("read-report", params, undefined, undefined, ctx);
+    const call = (params) => definition.execute("read-report", params, undefined, undefined, ctx);
+    return Object.assign(call, { events });
   };
   return { root, entries, registry, ctx, install, tool };
 }
@@ -77,6 +79,117 @@ test("current-branch index pages beyond status history and selects completed A b
   env.registry.restore(env.ctx);
   assert.equal(env.registry.listRuns().length, 1);
   assert.throws(() => env.registry.readReport(b.run.id), /Unknown subagent/);
+});
+
+test("allocation preparation and automatic, blocking and cancelled results bind the same durable request IDs", async (t) => {
+  const env = await fixture(t);
+  const bound = [];
+  const personaDirectory = join(env.root, "roles");
+  await mkdir(personaDirectory);
+  await writeFile(join(personaDirectory, "checker.md"), "---\nname: checker\ndescription: Check fixtures\n---\nOffline only.\n");
+  const call = env.tool({
+    personaDirectory,
+    liveCallAllocation: { maximum: 8, preparePrompt(input, runId) { bound.push(runId); return input.text; } },
+    piLaunchPolicy: Object.assign(() => { throw new Error("No offline process"); }, {
+      getResultMetadata: stored => ({ handoff: { request: stored.lastRunId } }),
+    }),
+  });
+  const persona = (await call({ action: "list", kind: "personas" })).details.personas[0].name;
+  call.events.get("before_agent_start")({ systemPromptOptions: {} });
+  const first = await call({ action: "create", context: "Synthetic scope", persona, prompt: "Synthetic check", live_call_allocation: 3 });
+  const { child_id: id, run_id: firstId } = first.details;
+  assert.ok(firstId);
+  const joined = await call.events.get("turn_end")({ outcome: "completed", message: { role: "assistant", content: [], stopReason: "stop" }, entries: [] },
+    { ...env.ctx, hasPendingMessages: () => false, ui: { setStatus() {} } });
+  const text = joined.entries.find(row => row.customType === "subagent-completion").content;
+  assert.ok(text.includes(`handoff=${JSON.stringify({ request: firstId })}`));
+  const second = await call({ action: "prompt", id, context: "Synthetic scope", prompt: "Follow up", delivery: "wait", live_call_allocation: 0 });
+  const secondId = second.details.runs[0].id;
+  assert.ok(second.content[0].text.includes(`handoff=${JSON.stringify({ request: secondId })}`));
+  const third = await call({ action: "prompt", id, context: "Synthetic scope", prompt: "Cancel", delivery: "detached", live_call_allocation: 1 });
+  const thirdId = third.details.run_id;
+  const cancelled = await call({ action: "cancel", id: thirdId });
+  assert.equal(cancelled.details.run.state, "cancelled");
+  assert.ok(cancelled.content[0].text.includes(`handoff=${JSON.stringify({ request: thirdId })}`));
+  assert.deepEqual(bound, [firstId, secondId, thirdId]);
+  assert.equal(new Set(bound).size, 3);
+  const historical = await env.tool()({ action: "wait", run_ids: [firstId] });
+  assert.ok(historical.content[0].text.includes(`handoff=${JSON.stringify({ request: firstId })}`));
+});
+
+test("restore saves interrupted handoffs only for a matching child and request", async (t) => {
+  const lookups = [];
+  const policy = Object.assign(() => { throw new Error("No launch"); }, { getResultMetadata(stored, state) {
+    lookups.push(stored.lastRunId);
+    return { handoff: { admitted: 2, request: stored.lastRunId, state } };
+  } });
+  const env = await fixture(t, policy);
+  env.registry.restore(env.ctx);
+  const child = env.registry.create(env.ctx, { name: "retained", purpose: "Check retained evidence", mode: "fresh", lifetime: "task" });
+  const run = env.registry.startPrompt(env.ctx, child.id, "Use assigned reads");
+  const active = structuredClone(env.entries);
+  env.registry.restore(env.ctx);
+  assert.deepEqual(lookups, [run.id]);
+  assert.equal(env.registry.runFor(run.id).state, "interrupted");
+  const wait = await env.tool()({ action: "wait", run_ids: [run.id] });
+  const partial = { admitted: 2, request: run.id, state: "interrupted" };
+  assert.ok(wait.content[0].text.includes(`handoff=${JSON.stringify(partial)}`));
+  assert.equal(env.registry.runtimeMetadataFor(child.id).handoff.state, "interrupted");
+  lookups.length = 0;
+  // A later child snapshot on another branch cannot supply metadata for the earlier request.
+  const upsert = active.flatMap(entry => entry.data.upserts).at(-1);
+  upsert.lastRunId = "sar_other";
+  env.entries.splice(0, env.entries.length, ...active);
+  env.registry.restore(env.ctx);
+  assert.deepEqual(lookups, []);
+  assert.equal(env.registry.runFor(run.id).metadata.handoff.unavailable, "run_unbound");
+});
+
+test("parallel handoffs do not displace complete reports that fit together", async (t) => {
+  const env = await fixture(t);
+  const runs = [];
+  for (let i = 0; i < 4; i++) runs.push(await env.install(i, "completed", `${i}`.repeat(3000), { selected: "x".repeat(1800) }));
+  const batch = await env.tool()({ action: "wait", run_ids: runs.map(item => item.run.id) });
+  const text = batch.content[0].text;
+  assert.ok(Buffer.byteLength(text) <= MAX_SUBAGENT_RESPONSE_BYTES);
+  for (const item of runs) assert.ok(text.includes(item.report.result));
+  assert.ok(text.includes("handoff=wait-alone"));
+});
+
+test("run handoffs survive reload, crowded waits and exact report paging without changing the report", async (t) => {
+  const env = await fixture(t);
+  const handoff = { quota: 2, gap: "unverified 😀", selected: "x".repeat(4800) };
+  const first = await env.install(1, "blocked", ("\\".repeat(3000) + "😀").repeat(3), handoff);
+  const ids = [first.run.id];
+  for (let i = 2; i <= 20; i++) ids.push((await env.install(i, "completed", "ok", { ...handoff, quota: i })).run.id);
+  const call = env.tool();
+  const batch = await call({ action: "wait", run_ids: ids });
+  assert.equal(batch.details.ok, true);
+  assert.ok(Buffer.byteLength(batch.content[0].text) <= MAX_SUBAGENT_RESPONSE_BYTES);
+  for (const id of ids) assert.ok(batch.content[0].text.includes(`run_id=${id};`));
+  assert.ok(batch.content[0].text.includes("handoff=wait-alone"));
+  const single = await call({ action: "wait", run_ids: [first.run.id] });
+  assert.ok(single.content[0].text.includes(`handoff=${JSON.stringify(handoff)}`));
+  assert.ok(!single.content[0].text.includes("private status only"));
+  const json = JSON.stringify(first.report);
+  const sha256 = createHash("sha256").update(json).digest("hex");
+  let offset = 0;
+  let decoded = "";
+  do {
+    const response = await call({ action: "report", id: first.run.id, max_bytes: 8192, byte_offset: offset, sha256 });
+    assert.ok(Buffer.byteLength(response.content[0].text) <= MAX_SUBAGENT_RESPONSE_BYTES);
+    const page = JSON.parse(response.content[0].text);
+    assert.deepEqual(page.handoff, offset === 0 ? handoff : undefined);
+    assert.equal(page.sha256, sha256);
+    decoded += page.data;
+    offset = page.nextOffset;
+  } while (offset !== null);
+  assert.equal(decoded, json);
+  assert.equal((await call({ action: "report", id: ids.at(-1) })).details.page.handoff.quota, 20);
+  const large = await env.install(21, "completed", "small", { text: "😀".repeat(2000) });
+  const page = (await env.tool()({ action: "report", id: large.run.id })).details.page;
+  assert.deepEqual(page.handoff, { unavailable: "invalid_or_oversized" });
+  assert.deepEqual(JSON.parse(page.data), large.report);
 });
 
 test("large Unicode reports have bounded exact-byte pages, digest checks, and explicit unavailable results", async (t) => {
@@ -136,7 +249,10 @@ test("blank stop keeps six captures and usage; explicit retained-state reporting
   const api = { getThinkingLevel: () => "off", appendEntry(customType, data) {
     env.entries.push({ type: "custom", customType, data: structuredClone(data) });
   } };
-  const policy = Object.assign((launch) => launch, { getResultMetadata: () => ({ liveUsage: { attempted: reads, allocation: prompts === 1 ? 6 : 0 }, report: "Retained host grants remain required" }) });
+  const policy = Object.assign((launch) => launch, { getResultMetadata: (stored) => ({
+    liveUsage: { attempted: reads, allocation: prompts === 1 ? 6 : 0 }, report: "Retained host grants remain required",
+    handoff: { request: stored.lastRunId, allocation: prompts === 1 ? 6 : 0 },
+  }) });
   const registry = new PersistentSubagentRegistry(api, (callbacks) => ({
     runtime: "pi", displayName: "Offline retained child",
     capabilities: { extensionUi: false, steering: false, queuedFollowUp: false, settledFollowUp: false, modelControls: false,
@@ -186,6 +302,10 @@ test("blank stop keeps six captures and usage; explicit retained-state reporting
   assert.equal(reads, 6);
   assert.equal(final.metadata.liveUsage.allocation, 0);
   assert.equal(registry.runFor(first.id).state, "failed");
+  assert.deepEqual(registry.readReport(recovery.id).handoff, { request: recovery.id, allocation: 0 });
+  const waited = await env.tool()({ action: "wait", run_ids: [first.id] });
+  assert.ok(waited.content[0].text.includes(`handoff=${JSON.stringify({ request: first.id, allocation: 6 })}`));
+  assert.ok(waited.content[0].text.includes("completion_issue=missing-report"));
   assert.match(Buffer.from(registry.readReport(recovery.id).data, "base64").toString(), /capture-5/);
   await registry.shutdown();
 });

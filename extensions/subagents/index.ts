@@ -39,6 +39,7 @@ import {
   PersistentSubagentRegistry,
   type PersistentSubagentSummary,
   registryErrorMessage,
+  runHandoff,
   type StoredSubagent,
   SUBAGENT_REGISTRY_TOOL_DETAILS_KEY,
   type SubagentPersonaMetadata,
@@ -542,6 +543,7 @@ function canStopAfterDelivery(run: SubagentRunRecord, body: string): boolean {
   return ![body, result.text, result.report?.result ?? ""].some(hasSubagentDetailsAvailable);
 }
 function deferredRunBody(run: SubagentRunRecord): string {
+  if (run.completionIssue === "missing-report") return "No valid report. Check retained evidence before follow-up.";
   if (run.result?.report)
     return `Report requires progressive discovery. Read exact saved report bytes with action "report", id "${run.id}".`;
   if (run.result) return responseDiscoveryNotice(run.childId);
@@ -653,7 +655,8 @@ function runHeader(run: SubagentRunRecord, messageLimit = 2): string {
   const receipt = run.result?.report
     ? `\nreport_sha256=${subagentReportReference(run.result.report).sha256}; risks=${run.result.report.risks?.length ?? "unreported"}; structure checked, claims unverified`
     : "";
-  return `child_id=${run.childId}; run_id=${run.id}; state=${run.state}${outcome ? `; outcome=${outcome}` : ""}${run.result ? `; result_id=${run.id}` : ""}${messages ? `\n${messages}` : ""}${receipt}`;
+  const issue = run.completionIssue === "missing-report" ? "; completion_issue=missing-report" : "";
+  return `child_id=${run.childId}; run_id=${run.id}; state=${run.state}${issue}${outcome ? `; outcome=${outcome}` : ""}${run.result ? `; result_id=${run.id}` : ""}${messages ? `\n${messages}` : ""}${receipt}`;
 }
 
 export type SubagentsCommandArgs =
@@ -715,6 +718,7 @@ export const SUBAGENT_EXTENSION_CAPABILITIES = {
   validateRestoredSubagent: true,
   piLaunchPolicy: true,
   liveCallAllocation: true,
+  runHandoff: true,
   explicitDeliveryPersonas: true,
 } as const;
 export interface SubagentExtensionOptions {
@@ -727,7 +731,7 @@ export interface SubagentExtensionOptions {
   /** Opt in to a typed run allocation. The host binds and enforces it in the child. */
   readonly liveCallAllocation?: {
     readonly maximum: number;
-    readonly preparePrompt: (input: { childId: string; text: string; allocation: number }) => string;
+    readonly preparePrompt: (input: { childId: string; text: string; allocation: number }, runId: string) => string;
   };
 }
 export interface SubagentExtensionTestSeam {
@@ -748,7 +752,9 @@ export default function (host: ExtensionAPI, options: SubagentExtensionOptions &
     ),
   });
   const preparePrompt = (childId: string, text: string, count?: number) =>
-    allocation && count !== undefined ? allocation.preparePrompt({ childId, text, allocation: count }) : text;
+    allocation && count !== undefined
+      ? (runId: string) => allocation.preparePrompt({ childId, text, allocation: count }, runId)
+      : text;
   const discovery = options.personaDirectory
     ? loadSubagentPersonas(options.personaDirectory)
     : loadSubagentPersonasFromDirectories([BUNDLED_PERSONA_DIRECTORY, path.join(getAgentDir(), "personas")]);
@@ -909,9 +915,14 @@ export default function (host: ExtensionAPI, options: SubagentExtensionOptions &
       // Count the actual notice for each choice. Do not stop a child until its full report fits.
       const stop = oneShot !== undefined && canStopAfterDelivery(run, body);
       const cleanup = stop ? formatStop({ ...oneShot, status: "stopped" }) : retained;
+      const handoff = runHandoff(run);
+      const annotation = handoff ? `\nhandoff=${JSON.stringify(handoff)}` : "";
       return {
         run,
         header: runHeader(run),
+        handoff: annotation,
+        // A single-run wait must always recover the handoff, even without a valid report.
+        annotation: handoff && runs.length > 1 ? "\nhandoff=wait-alone" : annotation,
         bytes: Buffer.byteLength(body),
         full: { body, cleanup, stop },
         selected: { body: deferredRunBody(run), cleanup: retained, stop: false },
@@ -921,7 +932,9 @@ export default function (host: ExtensionAPI, options: SubagentExtensionOptions &
       [
         prefix,
         waitStatus,
-        ...parts.map(({ header, selected }) => [header, selected.body].filter(Boolean).join("\n\n")),
+        ...parts.map(({ header, annotation, selected }) =>
+          [header + annotation, selected.body].filter(Boolean).join("\n\n"),
+        ),
         ...parts.map(({ selected }) => selected.cleanup),
       ]
         .filter(Boolean)
@@ -937,6 +950,12 @@ export default function (host: ExtensionAPI, options: SubagentExtensionOptions &
       const deferred = part.selected;
       part.selected = part.full;
       if (responseNeedsDiscovery(render())) part.selected = deferred;
+    }
+    // In batches, add whole handoffs only after the reports and their cleanup notices fit.
+    for (const part of parts) {
+      if (part.annotation === part.handoff) continue;
+      part.annotation = part.handoff;
+      if (responseNeedsDiscovery(render())) part.annotation = "\nhandoff=wait-alone";
     }
     if (responseNeedsDiscovery(render())) throw new Error("Run metadata exceeds the response limit");
 
@@ -1334,8 +1353,11 @@ export default function (host: ExtensionAPI, options: SubagentExtensionOptions &
             const run = await registry.cancel(requireText(params.id, "id"));
             if (registry.summaryFor(run.childId).lifetime === "one-shot")
               await registry.setLifetime(run.childId, "task");
+            const handoff = runHandoff(run);
             return {
-              content: [{ type: "text", text: runHeader(run) }],
+              content: [
+                { type: "text", text: runHeader(run) + (handoff ? `\nhandoff=${JSON.stringify(handoff)}` : "") },
+              ],
               details: { ok: true, tool: "subagent", action: "cancel", run: runSummary(run) },
             };
           }
