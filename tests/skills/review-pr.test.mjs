@@ -30,6 +30,30 @@ test("review-pr moves only its own Rex tab by repository and numeric PR order", 
   assert.deepEqual(moves, [["window", "move", "-s", "reviews", "4", "--before", "2"]]);
 });
 
+test("review-pr sets the default Rex label before moving a new tab and preserves custom labels", () => {
+  const changes = [];
+  const id = "window:1234-abcdef12";
+  let label = "Window 12345678";
+  function run(args) {
+    if (args[1] !== "ls") return changes.push(args);
+    return JSON.stringify({
+      session_id: "reviews",
+      windows: [
+        { window_id: "web", label: "web#1", layers: [] },
+        { window_id: id, label, layers: [{ blocks: [{ block_id: "mine" }] }] },
+      ],
+    });
+  }
+  placeTab("mine", "api#2", run);
+  assert.deepEqual(changes, []);
+  label = "Window abcdef12";
+  placeTab("mine", "api#2", run);
+  assert.deepEqual(changes, [
+    ["window", "rename", "-s", "reviews", id, "api#2"],
+    ["window", "move", "-s", "reviews", id, "--before", "web"],
+  ]);
+});
+
 test("Pi loads /skill:review-pr and makes it available for automatic selection", () => {
   const { skills, diagnostics } = loadSkillsFromDir({ dir: skillDir, source: "path" });
   assert.deepEqual(diagnostics, []);

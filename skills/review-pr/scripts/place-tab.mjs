@@ -18,8 +18,13 @@ export function placeTab(block, title, run = rex) {
   if (!block || !reviewTitle.test(title)) return;
   const { windows, session_id } = JSON.parse(run(["window", "ls", "-s", block, "--json"]));
   const current = windows.find((win) => win.layers.some((layer) => layer.blocks.some((pane) => pane.block_id === block)));
-  // A custom tab label can override the terminal title.
-  if (current?.label !== title) return;
+  if (!current) throw new Error("Rex did not list the review pane.");
+  // A terminal title does not always change the Rex label. Preserve custom labels.
+  if (current.label !== title) {
+    if (current.label !== `Window ${current.window_id.slice(-8)}`) return;
+    run(["window", "rename", "-s", session_id, current.window_id, title]);
+    current.label = title;
+  }
 
   const reviews = windows.filter((win) => reviewTitle.test(win.label));
   const index = reviews.indexOf(current);

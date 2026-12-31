@@ -16,8 +16,9 @@ For a stack, read [stacks.md](references/stacks.md).
 After you confirm the PR, call `set_terminal_title` from the main Pi session if the tool is available. Set `title` to `repo#123`.
 Use the requested PR's number and repository name without the owner, even for a stack. Keep short names intact.
 For long names, shorten the suffix to a familiar abbreviation or use lowercase initials for three or more words.
-After you set the title, run `node scripts/place-tab.mjs 'repo#123'` from this skill directory with the same title.
-In Rex, this moves only the review tab into order by repository and PR number. Continue if either step fails.
+Run `node scripts/place-tab.mjs 'repo#123'` from this skill directory with the same title, even if the title tool fails.
+In Rex, this replaces the default tab label and moves only the review tab into order by repository and PR number.
+Continue the review if either step fails.
 
 ## Review standard
 
