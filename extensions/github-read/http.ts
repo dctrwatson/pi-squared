@@ -12,9 +12,13 @@ export type GitHubRemoteRead<T> =
 export interface GitHubJsonOptions {
   signal?: AbortSignal;
   fields?: string[];
+  /** Send literal string variables. The typed gh flag can interpret @file or coerce values. */
+  rawFields?: boolean;
   projection?: string;
   validators?: GitHubValidators;
   query?: string;
+  /** Reject partial GraphQL responses on either a successful or failed gh exit. */
+  graphQLError?: (errors: readonly unknown[]) => Error;
   maxOutputBytes?: number;
 }
 
@@ -80,6 +84,9 @@ function endpointPath(value: unknown): string {
   requireValue(
     value === "/graphql" ||
       value === "/user" ||
+      /^\/repos\/[A-Za-z0-9][A-Za-z0-9-]{0,38}\/[A-Za-z0-9._-]{1,100}\/compare\/[0-9a-f]{40}\.\.\.[0-9a-f]{40}$/.test(
+        value,
+      ) ||
       /^\/repos\/[A-Za-z0-9][A-Za-z0-9._-]{0,99}\/[A-Za-z0-9][A-Za-z0-9._-]{0,99}\/(?:issues\/[1-9][0-9]*(?:\/comments)?|pulls\/[1-9][0-9]*(?:\/(?:comments|reviews|files))?)$/.test(
         value,
       ),
@@ -146,7 +153,16 @@ function validateOptions(value: unknown): asserts value is GitHubJsonOptions {
   requireValue(
     record(value) &&
       Object.keys(value).every((key) =>
-        ["signal", "fields", "projection", "validators", "query", "maxOutputBytes"].includes(key),
+        [
+          "signal",
+          "fields",
+          "rawFields",
+          "projection",
+          "validators",
+          "query",
+          "graphQLError",
+          "maxOutputBytes",
+        ].includes(key),
       ),
     "API options",
   );
@@ -158,6 +174,7 @@ function validateOptions(value: unknown): asserts value is GitHubJsonOptions {
         value.maxOutputBytes <= 1024 * 1024,
       "API output limit",
     );
+  if (value.rawFields !== undefined) requireValue(typeof value.rawFields === "boolean", "API string fields");
   if (value.fields !== undefined) {
     requireValue(Array.isArray(value.fields) && value.fields.length <= 20, "API fields");
     for (const field of value.fields) {
@@ -178,6 +195,8 @@ function validateOptions(value: unknown): asserts value is GitHubJsonOptions {
       "API projection",
     );
   }
+  if (value.graphQLError !== undefined)
+    requireValue(typeof value.graphQLError === "function" && value.query !== undefined, "GraphQL error handler");
   if (value.query !== undefined) {
     requireValue(
       typeof value.query === "string" &&
@@ -256,16 +275,29 @@ export async function readGitHubJson(
     graphQL ? "POST" : "GET",
     "--include",
   ];
-  for (const field of options.fields ?? []) args.push("-F", field);
+  for (const field of options.fields ?? []) args.push(options.rawFields ? "-f" : "-F", field);
   if (graphQL) args.push("-F", `query=${options.query}`);
   const validators = options.validators === undefined ? undefined : validateValidators(options.validators);
   if (!graphQL && validators?.etag) args.push("-H", `If-None-Match: ${validators.etag}`);
   else if (!graphQL && validators?.lastModified) args.push("-H", `If-Modified-Since: ${validators.lastModified}`);
   if (options.projection) args.push("--jq", options.projection);
 
+  const graphQLError = (value: unknown) =>
+    record(value) && Array.isArray(value.errors) && value.errors.length
+      ? options.graphQLError?.(value.errors)
+      : undefined;
+  const diagnoseFailure = (output: string) => {
+    const response = parseResponse(output);
+    return response.status === 200 ? graphQLError(parseJson(response.body)) : undefined;
+  };
   let output: string;
   try {
-    output = await runGh(args, options.signal, options.maxOutputBytes);
+    output = await runGh(
+      args,
+      options.signal,
+      options.maxOutputBytes,
+      options.graphQLError ? diagnoseFailure : undefined,
+    );
   } catch (error) {
     abort(options.signal);
     if (
@@ -294,7 +326,10 @@ export async function readGitHubJson(
       response.status,
     );
   }
-  return { status: "ok", value: parseJson(response.body), validators: freshValidators };
+  const value = parseJson(response.body);
+  const failure = graphQLError(value);
+  if (failure) throw failure;
+  return { status: "ok", value, validators: freshValidators };
 }
 
 const LOGIN_PATTERN = /^[A-Za-z0-9][A-Za-z0-9-]{0,38}(?:\[bot\])?$/;

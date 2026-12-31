@@ -38,6 +38,27 @@ The tool output stays within 64 KiB. If one API page is too large for one result
 
 REST discussion sources use `page` and `perPage`. GraphQL sources use `cursor` from `nextCursor`; `page` must be 1. Discussion `perPage` is at most 5. Each discussion result describes only the returned page. `eof` says that this page has no continuation; it does not mean that earlier pages are included. Live pages can shift between calls.
 
+## Exact revisions
+
+Register `createGitHubRevisionTool({ owners: ["acme"] })` separately. `github_revision` is deferred. The host selects the permitted GitHub owners, not the caller. This does not change `github_read` or enable Git, checkout access or arbitrary API calls. Each page runs `gh api` once against `github.com` with existing authentication. Use exact `owner/repository` and full 40-digit hexadecimal commit IDs. Do not use a ref, tag, PR number or abbreviated SHA.
+
+```json
+{"action":"file","repository":"acme/widgets","sha":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","path":"config/values.yaml","startLine":8}
+```
+
+```json
+{"action":"paths","repository":"acme/widgets","baseSha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","sha":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}
+```
+
+```json
+{"action":"diff","repository":"acme/widgets","baseSha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","sha":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","basePath":"config/old.yaml","path":"config/values.yaml"}
+```
+
+- `file` reads a regular text blob from the named commit. `diff` compares two such blobs in the same repository. `basePath` defaults to `path`. Use exact relative paths of up to 512 code points. A fixed GraphQL query looks up commits by object ID with repository redirects disabled. It checks repository, commit, path, blob ID, size and the Git object ID of the returned UTF-8 bytes. Neither an available object nor its content proves branch membership or deployment.
+- Check `ok` first. A missing side, non-regular file, binary or truncated source, invalid identity or read failure returns `error.code`, not an empty file or diff. Each blob is limited to 256 KiB. The text diff uses the SDK on the checked blobs, not a GitHub patch excerpt. The span between common leading and trailing lines is limited to 2,048 lines across both sides. An empty diff means equal **text**. Compare `file` and `baseFile` modes and paths separately.
+- `paths` reads the first REST comparison page. It checks the comparison URL and base. If the merge base differs from `baseSha`, the result is `merge_base_mismatch`, not a list from another starting point. Use `diff` directly for selected files even when the commits diverge. `items` includes both names for a rename when available. At GitHub's 300-file limit or with a missing previous name, `coverage` is `gap`. No later page can recover unlisted paths. Do not infer absence from that list.
+- Results include the requested revision IDs and `observedAt`. Each JSON result is at most 16 KiB. `data.offset`, `total` and `nextOffset` count Unicode code points for text or entries for paths. `limit` defaults to 2,000 code points or 50 entries, with maxima of 2,000 or 100. For a first `file` window, `startLine` is one-based. For continuation, omit `startLine` and use `nextOffset` as `offset` with the same selection. Check for the same blob IDs or `pathListSha256` across windows. A null `nextOffset` ends the available data, not necessarily the source. `complete` covers only the selected text, text diff or returned path list in one window. `page` omits earlier or later data.
+
 ## Body limits
 
 The shared readers retain at most 8,000 Unicode code points per source body. A body window returns at most 2,000 code points. Use `bodyOffset` to continue through the retained body. For discussion results, use `entryId` to window one entry; other entries are excerpts of up to 400 code points.

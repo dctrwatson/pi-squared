@@ -20,6 +20,7 @@ export function runGh(
   args: string[],
   signal: AbortSignal | undefined,
   maxOutputBytes = MAX_COMMAND_OUTPUT_BYTES,
+  diagnoseFailure?: (output: string) => Error | undefined,
 ): Promise<string> {
   throwIfAborted(signal);
   if (!Array.isArray(args) || args.some((argument) => typeof argument !== "string" || argument.includes("\0"))) {
@@ -50,6 +51,21 @@ export function runGh(
           if (signal?.aborted || error.name === "AbortError") {
             reject(abortError());
             return;
+          }
+          // gh can exit 1 for GraphQL errors in an HTTP 200 response. Never deliver its partial data.
+          if (
+            diagnoseFailure &&
+            error.code === 1 &&
+            !error.killed &&
+            !error.signal &&
+            Buffer.byteLength(stdout) <= maxOutputBytes
+          ) {
+            try {
+              const failure = diagnoseFailure(stdout);
+              if (failure) return reject(failure);
+            } catch {
+              // Unusable diagnostics must not replace the original failure.
+            }
           }
           const status =
             !error.killed && error.code !== "ERR_CHILD_PROCESS_STDIO_MAXBUFFER"

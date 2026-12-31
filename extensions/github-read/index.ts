@@ -615,4 +615,5 @@ export type { GitHubDiscussionEntry, GitHubDiscussionPage, GitHubDiscussionSourc
 export type { GitHubDiscussionOptions, GitHubDiscussionRequest } from "./comments.ts";
 export type { GitHubPullFile, GitHubPullFilesGapReason, GitHubPullFilesOptions, GitHubPullFilesPage } from "./files.ts";
 export { readGitHubPullFiles } from "./files.ts";
+export { createGitHubRevisionTool } from "./revision.ts";
 export { GitHubRequestError, runGh } from "./runner.ts";

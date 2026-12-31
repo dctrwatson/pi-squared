@@ -1,9 +1,11 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { chmod, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import githubReadModule, { createGitHubReadTool } from "../../extensions/github-read/index.ts";
+import { Check } from "typebox/value";
+import githubReadModule, { createGitHubReadTool, createGitHubRevisionTool } from "../../extensions/github-read/index.ts";
 
 const issueUrl = "https://github.com/acme/widgets/issues/7";
 const pullUrl = "https://github.com/acme/widgets/pull/8";
@@ -28,14 +30,14 @@ const endpoint = cliEndpoint === "graphql" ? "/graphql" : cliEndpoint;
 const method = args[args.indexOf("--method") + 1];
 const fields = {};
 for (let i = 0; i < args.length; i++) {
-  if (args[i] === "-F") { const field = args[++i]; const at = field.indexOf("="); fields[field.slice(0, at)] = field.slice(at + 1); }
+  if (args[i] === "-F" || args[i] === "-f") { const field = args[++i]; const at = field.indexOf("="); fields[field.slice(0, at)] = field.slice(at + 1); }
 }
 fs.appendFileSync(process.env.GITHUB_READ_FAKE_LOG, JSON.stringify({args,cliEndpoint,endpoint,method,fields}) + "\\n");
 if (cliEndpoint === "/graphql" && method === "POST") { process.stderr.write("gh GraphQL endpoint must be graphql"); process.exit(78); }
 if (endpoint === "/graphql") {
   const declaration = /^query\\s*\\(([^)]*)\\)/.exec(fields.query || "")?.[1] || "";
   const required = [...declaration.matchAll(/\\$([A-Za-z_][A-Za-z0-9_]*)\\s*:\\s*[^,)]*!/g)].map((match) => match[1]);
-  if (cliEndpoint !== "graphql" || method !== "POST" || args.includes("-f") || !fields.query?.startsWith("query") || required.some((name) => fields[name] === undefined)) { process.stderr.write("Invalid GraphQL variable envelope"); process.exit(79); }
+  if (cliEndpoint !== "graphql" || method !== "POST" || args.includes("-f") !== (fields.sha !== undefined) || !fields.query?.startsWith("query") || required.some((name) => fields[name] === undefined)) { process.stderr.write("Invalid GraphQL variable envelope"); process.exit(79); }
 }
 const rules = JSON.parse(fs.readFileSync(process.env.GITHUB_READ_FAKE_STATE, "utf8"));
 const priorCalls = fs.readFileSync(process.env.GITHUB_READ_FAKE_LOG, "utf8").split("\\n").filter(Boolean).map(line => JSON.parse(line));
@@ -627,4 +629,295 @@ await test("github_read returns structured authentication failures and preserves
   controller.abort();
   await rejected;
   assert.equal((await gh.calls()).length, 1);
+});
+
+const owners = ["Acme"];
+const revisions = createGitHubRevisionTool({ owners });
+owners.push("other");
+const repository = "acme/widgets";
+const sha = "b".repeat(40);
+const baseSha = "a".repeat(40);
+const path = "config/values.yaml";
+const fileInput = { action: "file", repository, sha, path };
+const diffInput = { ...fileInput, action: "diff", baseSha };
+const pathsInput = { action: "paths", repository, baseSha, sha };
+const compare = `/repos/${repository}/compare/${baseSha}...${sha}`;
+
+function commit(oid, text, name = path) {
+  const byteSize = Buffer.byteLength(text);
+  const blob = createHash("sha1").update(`blob ${byteSize}\0`).update(text).digest("hex");
+  return { __typename: "Commit", oid, file: { path: name, mode: 0o100644, oid: blob,
+    object: { __typename: "Blob", oid: blob, byteSize, isBinary: false, isTruncated: false, text } } };
+}
+function snapshot(target, base) {
+  return { data: { repository: { nameWithOwner: "Acme/Widgets", target, base } } };
+}
+function graph(value, extra = {}) { return response("/graphql", value, { method: "POST", ...extra }); }
+function comparison(files, extra = {}) {
+  return response(compare, { url: `https://api.github.com${compare}`, base_commit: { sha: baseSha },
+    merge_base_commit: { sha: baseSha }, files, ...extra }, { fields: { page: "1", per_page: "1" } });
+}
+async function revision(input, signal) {
+  const result = await revisions.execute("revision", input, signal, undefined, {});
+  assertStructured(result);
+  assert.ok(Buffer.byteLength(content(result)) <= 16 * 1024);
+  const output = result.structuredContent;
+  assert.equal(Check(revisions.outputSchema, output), true);
+  assert.equal(output.ok, !result.isError);
+  assert.equal(output.repository, input.repository.toLowerCase());
+  assert.equal(output.sha, input.sha.toLowerCase());
+  assert.equal(output.baseSha, input.baseSha?.toLowerCase());
+  assert.equal(new Date(output.observedAt).toISOString(), output.observedAt);
+  if (!output.ok) assert.equal(output.data, undefined);
+  return output;
+}
+
+test("revision access requires explicit owners, exact commits and closed action inputs before dispatch", async t => {
+  const gh = await fakeGh(t);
+  await gh.set([]);
+  for (const owners of [[], [""], ["*"], ["name/child"], ["foo.bar"]]) {
+    assert.throws(() => createGitHubRevisionTool({ owners }));
+  }
+  assert.equal(revisions.exposure, "deferred");
+  assert.equal(revisions.annotations.readOnlyHint, true);
+  assert.equal(revisions.annotations.destructiveHint, false);
+  for (const input of [
+    ...["acme2/widgets", "other/widgets", "acme/..", "acme/.", "acme/hi.git", "acme/a/b", "acme/../other/repo",
+      "acme/foo?ref=main", "acme/foo%2fbar", "acme/{repo}", "acme/foo\n"].map(repository => ({ ...fileInput, repository })),
+    ...["abc123", "main", "a".repeat(39), "z".repeat(40), sha + "^", sha + "\n", `@${path}`].flatMap(value =>
+      [{ ...fileInput, sha: value }, { ...pathsInput, baseSha: value }]),
+    ...[null, "", "/etc/x", "../x", "dir//y", "./x", "sub/.GIT/HEAD", "x\\y", "x\ty", "\ud800", "x".repeat(513)].flatMap(path =>
+      [{ ...fileInput, path }, { ...diffInput, path }]),
+    { ...fileInput, baseSha }, { ...fileInput, offset: 0, startLine: 1 }, { ...fileInput, basePath: path },
+    { ...fileInput, action: "diff" }, { ...diffInput, startLine: 1 }, { ...diffInput, basePath: "../hidden" },
+    { ...pathsInput, limit: 101 }, { ...pathsInput, path }, { ...pathsInput, basePath: path },
+    ...[{ query: "query" }, { method: "PUT" }, { projection: "body" }, { endpoint: "/user" }, { host: "other" },
+      { owner: "other" }, { action: "write" }, { limit: 2001 }, { offset: -1 }, { offset: "0" }].map(extra => ({ ...fileInput, ...extra })),
+  ]) {
+    assert.throws(() => revisions.prepareArguments(input), TypeError, JSON.stringify(input));
+    await assert.rejects(revision(input), TypeError, JSON.stringify(input));
+  }
+  await assert.rejects(invoke(fileInput));
+  await assert.rejects(revision(fileInput, AbortSignal.abort()), { name: "AbortError" });
+  assert.deepEqual(await gh.calls(), []);
+});
+
+test("file windows preserve Git bytes, line anchors and literal GraphQL paths without typed gh expansion", async t => {
+  const gh = await fakeGh(t);
+  const name = '@dir/{owner}/$path " #.yaml';
+  const text = "α😀\r\nline 😀!\n";
+  const target = commit(sha, text, name);
+  await gh.set([graph(snapshot(target), { fields: { owner: "acme", name: "widgets", sha, path: name } })]);
+  const input = { ...fileInput, repository: "ACME/Widgets", sha: sha.toUpperCase(), path: name };
+  const first = await revision({ ...input, startLine: 2, limit: 6, baseSha: null, offset: null });
+  assert.equal(first.ok, true, JSON.stringify(first));
+  assert.deepEqual(first.data, { offset: 4, nextOffset: 10, total: 12, coverage: "page", path: name,
+    file: { blobSha: target.file.oid, bytes: Buffer.byteLength(text), mode: "100644" },
+    text: "line 😀", startLine: 2, startsMidLine: false });
+  const last = await revision({ ...input, offset: first.data.nextOffset });
+  assert.equal(last.data.coverage, "page");
+  assert.equal(last.data.nextOffset, null);
+  assert.equal(last.data.startsMidLine, true);
+  assert.equal(last.data.text, "!\n");
+  const full = await revision(input);
+  assert.equal(full.data.text, text);
+  assert.equal(full.data.coverage, "complete");
+  assert.equal((await revision({ ...input, offset: 13 })).error.code, "offset_out_of_range");
+  assert.equal((await revision({ ...input, startLine: 4 })).error.code, "line_out_of_range");
+  const calls = await gh.calls();
+  assert.equal(calls.length, 5);
+  for (const { args, fields } of calls) {
+    assert.deepEqual(args.slice(0, 7), ["api", "graphql", "--hostname", "github.com", "--method", "POST", "--include"]);
+    for (const key of ["path", "name", "owner", "sha"]) assert.equal(args[args.indexOf(`${key}=${fields[key]}`) - 1], "-f");
+    assert.ok(!fields.query.includes(name));
+    assert.match(fields.query, /followRenames: false/);
+    assert.match(fields.query, /object\(oid: \$sha\)/);
+    assert.match(fields.query, /file\(path: \$path\)/);
+    assert.equal(Object.hasOwn(fields, "baseSha"), false);
+  }
+});
+
+test("revision pages advance at the encoded limit and never return an over-budget capture", async t => {
+  const gh = await fakeGh(t);
+  const name = "🙂".repeat(512);
+  const text = "\u0001".repeat(3000) + "\n";
+  await gh.set([graph(snapshot(commit(sha, text, name), commit(baseSha, "earlier\n", name)))]);
+  const request = { ...diffInput, path: name };
+  const start = await revision(request);
+  assert.equal(start.ok, true, JSON.stringify(start));
+  let value = start.data.text;
+  let offset = start.data.nextOffset;
+  while (offset !== null) {
+    const { data } = await revision({ ...request, offset });
+    assert.equal(data.offset, [...value].length);
+    assert.ok(data.text.length > 0);
+    value += data.text;
+    offset = data.nextOffset;
+  }
+  assert.ok(value.endsWith(`-earlier\n+${text}`));
+  await gh.set([graph({ ...snapshot(commit(sha, "must not be returned")), padding: "x".repeat(1024 * 1024) })]);
+  const over = await revision(fileInput);
+  assert.equal(over.ok, false);
+  assert.equal(over.data, undefined);
+  assert.equal((await gh.calls()).length, 1);
+});
+
+test("partial, missing, binary, substituted and oversized objects cannot supply file or diff evidence", async t => {
+  const gh = await fakeGh(t);
+  const cases = [
+    [r => { r.errors = [{ message: "private" }]; }, "incomplete_graphql_response"],
+    [r => { r.data.repository.nameWithOwner = "other/widgets"; }, "repository_mismatch"],
+    [(_, repo) => { repo.target = null; }, "commit_unavailable"],
+    [(_, repo) => { repo.target.oid = baseSha; }, "commit_unavailable"],
+    [(_, repo) => { repo.target.__typename = "Tag"; }, "commit_unavailable"],
+    [(_, repo) => { repo.base = null; }, "commit_unavailable", "base"],
+    [(_, repo) => { repo.base.file.path = "different"; }, "path_unavailable", "base"],
+    [(_, repo) => { repo.target.file = null; }, "path_unavailable"],
+    [(_, repo) => { repo.target.file.mode = 0o120000; }, "not_regular_file"],
+    [(_, repo) => { repo.target.file.object.__typename = "Tree"; }, "not_regular_file"],
+    [(_, repo) => { repo.base.file.object.isTruncated = true; }, "incomplete_or_oversized_blob", "base"],
+    [(_, repo) => { repo.target = commit(sha, "x".repeat(256 * 1024 + 1)); }, "incomplete_or_oversized_blob"],
+    [(_, repo) => { repo.target.file.object.isBinary = null; }, "non_text_blob"],
+    [(_, repo) => { repo.target.file.object.isBinary = true; }, "non_text_blob"],
+    [(_, repo) => { repo.target.file.object.text = null; }, "non_text_blob"],
+    [(_, repo) => { repo.target.file.object.text = "PRIVATE"; }, "blob_mismatch"],
+    [(_, repo) => { repo.target.file.object.byteSize++; }, "blob_mismatch"],
+    [(_, repo) => { repo.base.file.oid = sha; }, "blob_mismatch", "base"],
+    [(_, repo) => { repo.base = commit(baseSha, "x\n".repeat(2050)); }, "diff_span_limit"],
+  ];
+  await gh.set(cases.map(([change], i) => {
+    const value = snapshot(commit(sha, "private"), commit(baseSha, "before"));
+    change(value, value.data.repository);
+    return graph(value, { occurrence: i + 1 });
+  }));
+  for (const [, code, side] of cases) {
+    const result = await revision(diffInput);
+    assert.equal(result.error?.code, code, JSON.stringify(result));
+    if (side) assert.equal(result.error.side, side);
+    assert.ok(!JSON.stringify(result).includes("private"));
+  }
+  assert.equal((await gh.calls()).length, cases.length);
+});
+
+test("GraphQL errors never deliver partial data and retain only a known cause and side across gh exits", async t => {
+  const gh = await fakeGh(t);
+  const missingBase = { type: "NOT_FOUND", path: ["repository", "base", "file"], message: "private" };
+  const forbidden = { type: "FORBIDDEN", path: ["repository", "target"], message: "private" };
+  const cases = [
+    [[missingBase], { code: "path_unavailable", side: "base" }],
+    [[forbidden], { code: "permission", side: "target" }],
+    [[{ type: "NOT_FOUND", path: ["repository"] }], { code: "source_unavailable" }],
+    [[{ type: "NOT_FOUND", path: ["repository", "target"] }], { code: "commit_unavailable", side: "target" }],
+    [[missingBase, forbidden], { code: "incomplete_graphql_response" }],
+    [[{ type: "private", path: ["private"] }], { code: "incomplete_graphql_response" }],
+  ];
+  for (const exit of [1, 0]) {
+    for (const [errors, expected] of cases) {
+      const value = { ...snapshot(commit(sha, "private"), commit(baseSha, "before")), errors };
+      if (errors[0].path[1] === "base") value.data.repository.base.file = null;
+      await gh.set([graph(value, { exit, error: "private" })]);
+      const result = await revision(diffInput);
+      assert.deepEqual(result.error, expected);
+      assert.ok(!JSON.stringify(result).includes("private"));
+      assert.equal((await gh.calls()).length, 1);
+    }
+  }
+  // An unsuccessful command cannot produce evidence even with an apparently valid complete response.
+  await gh.set([graph(snapshot(commit(sha, "private")), { exit: 1, error: "private" })]);
+  assert.deepEqual((await revision(fileInput)).error, { code: "github_read_failed" });
+});
+
+test("a paged selected diff uses both complete blobs, not a producer patch, and preserves rename and mode evidence", async t => {
+  const gh = await fakeGh(t);
+  const basePath = "before/$&.yaml";
+  const before = commit(baseSha, "retryBudget: 7\n", basePath);
+  const after = commit(sha, "retryBudget: 3 😀\n");
+  after.file.mode = 0o100755;
+  await gh.set([graph(snapshot(after, before), { fields: { basePath, baseSha, sha, path } })]);
+  let text = "";
+  let offset = 0;
+  let count = 0;
+  do {
+    const { data } = await revision({ ...diffInput, basePath, offset, limit: 27 });
+    assert.equal(data.coverage, "page");
+    assert.equal(data.baseFile.blobSha, before.file.oid);
+    assert.equal(data.file.blobSha, after.file.oid);
+    assert.equal(data.file.mode, "100755");
+    assert.equal(data.basePath, basePath);
+    assert.equal(data.path, path);
+    assert.equal(data.offset, [...text].length);
+    text += data.text;
+    offset = data.nextOffset;
+    assert.ok(++count < 10);
+  } while (offset !== null);
+  assert.equal((await gh.calls()).length, count);
+  assert.ok(text.startsWith(`--- ${basePath}\n+++ ${path}\n`));
+  assert.ok(text.endsWith("-retryBudget: 7\n+retryBudget: 3 😀\n"));
+  const identical = commit(baseSha, after.file.object.text);
+  await gh.set([graph(snapshot(after, identical))]);
+  const modeOnly = await revision(diffInput);
+  assert.equal(modeOnly.data.text, "");
+  assert.equal(modeOnly.data.coverage, "complete");
+  assert.notEqual(modeOnly.data.file.mode, modeOnly.data.baseFile.mode);
+});
+
+test("changed paths preserve both rename sides, byte windows and cap gaps independently of text patches", async t => {
+  const gh = await fakeGh(t);
+  const rows = Array.from({ length: 30 }, (_, i) => ({ filename: `${i}/` + "😀".repeat(400),
+    previous_filename: `prev${i}/` + "😀".repeat(400), status: "renamed", patch: "private" }));
+  await gh.set([comparison(rows)]);
+  const actual = [];
+  let digest;
+  let pages = 0;
+  let offset = 0;
+  do {
+    const { data } = await revision({ ...pathsInput, offset });
+    assert.equal(data.coverage, "page");
+    assert.equal(data.total, rows.length);
+    assert.equal(data.offset, actual.length);
+    digest ??= data.pathListSha256;
+    assert.equal(data.pathListSha256, digest);
+    assert.ok(data.items.length > 0);
+    actual.push(...data.items);
+    offset = data.nextOffset;
+    assert.ok(++pages < 30);
+  } while (offset !== null);
+  assert.deepEqual(actual, rows.map(({ filename, previous_filename, status }) => ({ path: filename, previousPath: previous_filename, status })));
+  const calls = await gh.calls();
+  assert.equal(calls.length, pages);
+  assert.ok(calls.every(call => call.endpoint === compare && call.method === "GET" && !call.args.includes("--paginate")));
+  await gh.set([comparison(rows.slice(0, 1))]);
+  const short = await revision(pathsInput);
+  assert.equal(short.data.coverage, "complete");
+  assert.notEqual(short.data.pathListSha256, digest);
+  const capped = Array.from({ length: 300 }, (_, i) => ({ filename: `src/${i}`, status: i ? "modified" : "renamed" }));
+  await gh.set([comparison(capped)]);
+  const last = await revision({ ...pathsInput, offset: 295 });
+  assert.equal(last.data.nextOffset, null);
+  assert.equal(last.data.coverage, "gap");
+  assert.deepEqual(last.data.gapReasons, ["compare_file_limit", "previous_path_unavailable"]);
+});
+
+test("wrong compare identities, substituted merge bases and missing responses are gaps, not empty path lists", async t => {
+  const gh = await fakeGh(t);
+  const row = { filename: path, status: "modified" };
+  for (const [reply, code] of [
+    [comparison([], { url: `https://api.github.com${compare.replace("acme", "other")}` }), "comparison_mismatch"],
+    [comparison([], { url: `https://api.github.com${compare.replace(sha, baseSha)}` }), "comparison_mismatch"],
+    [comparison([], { base_commit: { sha } }), "comparison_mismatch"],
+    [comparison([], { merge_base_commit: { sha } }), "merge_base_mismatch"],
+    [comparison(null), "invalid_path_list"], [comparison({}), "invalid_path_list"],
+    [comparison([row, row]), "invalid_path_list"],
+    [comparison([{ ...row, filename: "bad/../path" }]), "invalid_path_list"],
+    [response(compare, null, { status: 404, exit: 1, error: "private" }), "source_unavailable"],
+    [response(compare, null, { status: 401, exit: 1, error: "private" }), "authentication"],
+    [response(compare, null, { status: 403, exit: 1, error: "private" }), "permission"],
+    [response(compare, null, { exit: 1, error: "private" }), "github_read_failed"],
+  ]) {
+    await gh.set([reply]);
+    const result = await revision(pathsInput);
+    assert.equal(result.error?.code, code, JSON.stringify(result));
+    assert.ok(!JSON.stringify(result).includes("private"));
+    assert.equal((await gh.calls()).length, 1);
+  }
 });
