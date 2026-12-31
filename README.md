@@ -76,7 +76,7 @@ These skills are not in the package skill list. Load them explicitly or attach t
 Repository-defined Pi harness tools use `snake_case` inputs. Their result details include `ok` and `tool`. Recoverable failures also include `error.code` and `error.message`.
 
 - [**subagents**](extensions/subagents/README.md) — Runs Pi-only asynchronous subagent sessions with separate conversation context, shared host authority, normal Pi tool access, bundled agent tools and sleep prevention, selectable lifetimes, explicit blocker handoffs, and human controls.
-- [**prevent-idle**](extensions/prevent-idle.ts) — On macOS, holds a `kIOPMAssertionTypePreventUserIdleSystemSleep` assertion through `osascript` while Pi is working, then releases it when the agent settles.
+- [**prevent-idle**](extensions/prevent-idle.ts) — On macOS, uses `caffeinate -i -w <pid>` to prevent idle system sleep until the agent settles or Pi exits. The display can still sleep.
 - [**interactive-shell**](extensions/interactive-shell.ts) — Runs every `!!command` with direct terminal access while Pi's TUI is suspended. Short commands wait for a key after exit. Commands that stay open, such as a pager, return to Pi at exit. Plain `!command` retains normal captured-output behavior.
 - [**workspace**](extensions/workspace/README.md) — Binds Pi sessions to Git branch workspaces, with optional pull requests and managed worktrees. Includes the `piw` launcher.
 - [**agent-tools**](extensions/agent-tools/README.md) — Provides `read`, `find`, `grep`, `bash`, `bash_job`, `git`, `gh`, `ask_user`, and Codex-backed `web_search`. Search and process tools save output omitted from the preview when capture succeeds. See the [tool documentation](extensions/agent-tools/README.md) for availability and limits.

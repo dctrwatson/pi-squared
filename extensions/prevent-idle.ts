@@ -1,64 +1,13 @@
-/**
- * Prevent Idle Extension
- *
- * Keeps macOS awake while Pi is processing an agent run. The assertion lives
- * in a dedicated osascript process, so macOS automatically drops it when the
- * process is terminated after Pi settles or shuts down.
- */
-
 import { type ChildProcess, spawn } from "node:child_process";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 
-const OSASCRIPT_PATH = "/usr/bin/osascript";
-const ASSERTION_NAME = "Pi agent is running";
 const ASSERTION_STOP_TIMEOUT_MS = 1000;
-
-/**
- * JXA's bridge exposes IOKit string constants as JavaScript strings. Convert
- * them back to CFStrings before passing them to the C API.
- */
-export const PREVENT_IDLE_JXA = `
-ObjC.import("Foundation");
-ObjC.import("CoreFoundation");
-ObjC.import("IOKit");
-
-const utf8 = 0x08000100;
-const assertionType = $.CFStringCreateWithCString(
-  null,
-  $.kIOPMAssertionTypePreventUserIdleSystemSleep,
-  utf8,
-);
-const assertionName = $.CFStringCreateWithCString(
-  null,
-  "${ASSERTION_NAME}",
-  utf8,
-);
-const assertionId = Ref();
-const status = $.IOPMAssertionCreateWithName(
-  assertionType,
-  Number($.kIOPMAssertionLevelOn),
-  assertionName,
-  assertionId,
-);
-
-if (status !== 0) {
-  throw new Error("IOPMAssertionCreateWithName failed: " + status);
-}
-
-try {
-  while (true) {
-    $.NSThread.sleepForTimeInterval(60);
-  }
-} finally {
-  $.IOPMAssertionRelease(assertionId[0]);
-}
-`;
 
 function failureDetail(code: number | null, signal: NodeJS.Signals | null, stderr: string): string {
   const output = stderr.trim().replace(/\s+/g, " ");
   if (output) return output.slice(0, 300);
-  if (signal) return `osascript exited from ${signal}`;
-  return `osascript exited with code ${code ?? "unknown"}`;
+  if (signal) return `caffeinate exited from ${signal}`;
+  return `caffeinate exited with code ${code ?? "unknown"}`;
 }
 
 export default function (pi: ExtensionAPI) {
@@ -80,7 +29,8 @@ export default function (pi: ExtensionAPI) {
 
     let child: ChildProcess;
     try {
-      child = spawn(OSASCRIPT_PATH, ["-l", "JavaScript", "-e", PREVENT_IDLE_JXA], {
+      // -w releases the idle sleep assertion even if Pi exits without a shutdown event.
+      child = spawn("/usr/bin/caffeinate", ["-i", "-w", String(process.pid)], {
         stdio: ["ignore", "ignore", "pipe"],
       });
     } catch (error) {
