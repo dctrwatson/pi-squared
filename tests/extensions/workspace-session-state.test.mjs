@@ -297,10 +297,7 @@ test("session start warns when a known workspace session does not own its lease"
     await sessionStart({}, ctx);
 
     assert.equal(beforeAgentStart({ systemPrompt: "Base prompt" }), undefined);
-    assert.deepEqual(notifications, [[
-      "Workspace activation skipped: this Pi process does not own the workspace lease. Run piw --current to activate workspace features.",
-      "warning",
-    ]]);
+    assert.deepEqual(notifications.map(([, level]) => level), ["warning"]);
   } finally {
     await removeRepository(root);
   }

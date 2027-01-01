@@ -17,6 +17,7 @@ async function harness(t, { holdRun = false, codemode = false, reportResult = "R
   await writeFile(join(personaDirectory, "reviewer.md"), "---\nname: reviewer\ndescription: Review assigned work\n---\nReview only assigned work.\n");
   let sequence = 0;
   let nestedMode = "complete";
+  const steered = [];
   const settleRun = new Map();
   const runStarted = new Map();
   const started = (index) => {
@@ -40,7 +41,7 @@ async function harness(t, { holdRun = false, codemode = false, reportResult = "R
       if (!holdRun) settle();
       return { run };
     },
-    async steer() {},
+    async steer(text) { steered.push(text); },
     async getRunCompletion(run) {
       const result = typeof reportResult === "function" ? reportResult(run) : reportResult;
       return {
@@ -112,7 +113,7 @@ async function harness(t, { holdRun = false, codemode = false, reportResult = "R
     assert.equal(result.isError, expectedError, JSON.stringify(result));
     return result;
   };
-  return { session, call, provider, errors, joins, joining: joining.promise,
+  return { session, call, provider, errors, joins, steered, joining: joining.promise,
     prompts: () => sequence, started: (index) => started(index).promise, settle: (index = sequence) => settleRun.get(index)(),
     setNestedMode(value) { nestedMode = value; } };
 }
@@ -151,9 +152,16 @@ test("offline SDK rejects a wait and follow-up inside one nested call", async (t
   const first = await h.call("subagent", { action: "create", persona: "reviewer", prompt: "Review the work", delivery: "detached" });
   h.setNestedMode("same-turn");
   const result = await h.call("nested_subagent", { action: "wait", run_ids: [first.details.run_id] });
-  assert.equal(result.details.ok, false, result.content[0].text);
-  assert.match(result.content[0].text, /Read the previous report/);
+  assert.equal(result.details.error.code, "INVALID_INPUT");
+  assert.equal(result.details.child_id, first.details.child_id);
+  assert.ok(result.details.error.message.includes(first.details.run_id));
   assert.equal(h.prompts(), 1);
+  await h.call("subagent", { action: "wait", run_ids: [first.details.run_id] });
+  const retry = await h.call("subagent", {
+    action: "prompt", id: first.details.child_id, prompt: "Review the next change", delivery: "wait",
+  });
+  assert.equal(retry.details.runs[0].state, "completed");
+  assert.equal(h.prompts(), 2);
 });
 
 test("offline SDK saves delivery evidence with the report text", async (t) => {
@@ -206,11 +214,14 @@ for (const mode of ["omit", "throw", "redact"]) {
     await h.call("nested_subagent", { action: "wait", run_ids: [first.details.run_id] }, mode === "throw");
     const request = { action: "prompt", id: first.details.child_id, prompt: "Review the integration", delivery: "wait" };
     const unread = await h.call("subagent", request);
-    assert.equal(unread.details.ok, false, unread.content[0].text);
-    assert.match(unread.content[0].text, /Read the previous report/);
+    assert.equal(unread.details.error.code, "INVALID_INPUT");
+    assert.equal(unread.details.child_id, first.details.child_id);
+    assert.ok(unread.details.error.message.includes(first.details.run_id));
     assert.equal(h.prompts(), 1);
     await h.call("subagent", { action: "wait", run_ids: [first.details.run_id] });
-    assert.equal((await h.call("subagent", request)).details.ok, true);
+    const retry = await h.call("subagent", request);
+    assert.equal(retry.details.runs[0].state, "completed");
+    assert.equal(h.prompts(), 2);
   });
 }
 
@@ -241,28 +252,43 @@ test("purpose defaults use the initial prompt or persona description and remain 
   assert.equal(first.details.subagent.purpose, "Review alpha");
   const duplicate = await h.call("subagent", { action: "create", persona: "reviewer", prompt: "Review alpha" });
   assert.equal(duplicate.details.error.code, "INVALID_INPUT");
-  assert.ok(duplicate.details.error.message.includes("distinct purposes"));
+  assert.ok(duplicate.details.error.message.includes(`child_id=${first.details.subagent.id}`));
+  const listed = await h.call("subagent", { action: "list" });
+  assert.deepEqual(listed.details.subagents.map(({ id }) => id), [first.details.subagent.id]);
+  assert.equal(h.prompts(), 1);
   const second = await h.call("subagent", { action: "create", persona: "reviewer", purpose: "Review beta", prompt: "Review alpha", delivery: "wait" });
   assert.equal(second.details.subagent.purpose, "Review beta");
   const invalid = await h.call("subagent", { action: "prompt", id: first.details.subagent.id, purpose: "Replacement", prompt: "Next" });
   assert.equal(invalid.details.error.code, "INVALID_INPUT");
-  assert.ok(invalid.details.error.message.includes("prompt keeps"));
+  const retained = await h.call("subagent", { action: "status", id: first.details.subagent.id });
+  assert.equal(retained.details.subagent.purpose, "Review alpha");
+  assert.deepEqual(retained.details.runs.map(({ id }) => id), [first.details.runs[0].id]);
+  assert.equal(h.prompts(), 2);
   const followup = await h.call("subagent", { action: "prompt", id: first.details.subagent.id, prompt: "Review gamma", delivery: "wait" });
   assert.equal(followup.details.subagent.purpose, "Review alpha");
   const dormant = await h.call("subagent", { action: "create", persona: "reviewer" });
   assert.equal(dormant.details.subagent.purpose, "Review assigned work");
 });
 
-test("send warns that a correction can replace a report in the same active run", async (t) => {
+test("send steers the active run and exposes the report replacement warning", async (t) => {
   const h = await harness(t, { holdRun: true });
   const first = await h.call("subagent", { action: "create", persona: "reviewer", prompt: "Review the work", delivery: "detached" });
+  await h.started(1);
   await new Promise(setImmediate);
-  const sent = await h.call("subagent", { action: "send", id: first.details.run_id, prompt: "Return the full corrected report" });
+  const runId = first.details.run_id;
+  const prompt = "Return the full corrected report";
+  const sent = await h.call("subagent", { action: "send", id: runId, prompt });
   assert.equal(sent.details.ok, true, sent.content[0].text);
-  assert.ok(sent.details.reportReplacementWarning.includes("replaces its earlier report"));
-  assert.ok(sent.content[0].text.includes(sent.details.reportReplacementWarning));
+  assert.equal(sent.details.message.runId, runId);
+  assert.deepEqual(h.steered, [prompt]);
+  const warning = sent.details.reportReplacementWarning;
+  assert.ok(warning?.trim());
+  // The parent must receive the same warning in the tool text and details.
+  assert.ok(sent.content[0].text.includes(warning));
   h.settle();
-  await h.call("subagent", { action: "wait", run_ids: [first.details.run_id] });
+  const waited = await h.call("subagent", { action: "wait", run_ids: [runId] });
+  assert.equal(waited.details.runs[0].state, "completed");
+  assert.equal(h.prompts(), 1);
 });
 
 test("native codemode parses and prints a Unicode report with one output item and no decoder", async (t) => {

@@ -121,12 +121,11 @@ function switcher(calls, cancelled = false) {
 
 async function mapWorkspace(service, sessions, branch, cwd, prs) {
   const state = await service.state();
-  const paths = await service.git.paths();
   const mappedCwd = await realpath(cwd);
-  const session = await sessions.create(workspaceMetadata(paths.commonDir, branch, mappedCwd, prs));
+  const session = await sessions.create(workspaceMetadata(state.commonDir, branch, mappedCwd, prs));
   const record = {
     version: 2,
-    repository: paths.commonDir,
+    repository: state.commonDir,
     branch,
     session,
     cwd: mappedCwd,

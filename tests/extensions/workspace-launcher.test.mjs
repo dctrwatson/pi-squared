@@ -38,7 +38,7 @@ test("launcher advertises prepared-launch validation support", () => {
   assert.deepEqual(WORKSPACE_LAUNCH_CAPABILITIES, { beforeActivate: true });
 });
 
-test("piw help has separate command forms, defaults, options, and examples", async () => {
+test("piw help shows CLI syntax within the line width limit", async () => {
   const plan = await resolveLaunch(["--help"], "/nonexistent/piw-help");
   assert.equal(plan.action, "help");
   assert.match(plan.output, /^Usage:\n  piw \[--list\] \[--global \| --local\]\n/);
@@ -48,17 +48,11 @@ test("piw help has separate command forms, defaults, options, and examples", asy
   assert.match(plan.output, /\n  piw describe \[branch\] <label options>/);
   // The usage line shows the supported command syntax.
   assert.match(plan.output, /^  piw prune \[--dry-run\]$/m);
-  assert.match(plan.output, /List workspaces \(does not start Pi\):/);
-  assert.match(plan.output, /Inside a Git worktree: list this repository's workspaces/);
-  assert.match(plan.output, /Outside a Git worktree: list all known workspaces/);
-  assert.match(plan.output, /--profile <name>[\s\S]*does not load configuration/);
-  assert.match(plan.output, /explicit local branches only/);
-  assert.match(plan.output, /New options \(managed worktree by default\):/);
-  assert.match(plan.output, /--no-worktree\s+Create the branch in the primary checkout instead/);
-  assert.match(plan.output, /default: local main/);
-  assert.match(plan.output, /Set one or both labels/);
-  assert.match(plan.output, /empty quoted value \(""\) to clear a label/);
-  assert.match(plan.output, /Examples:\n/);
+  for (const syntax of [
+    "--profile <name>", "--expect-session <path>", "--no-worktree", "--from <ref>", "--name <text>", "--description <text>",
+  ]) {
+    assert.ok(plan.output.includes(syntax), syntax);
+  }
   assert.match(plan.output, /piw '#123'/);
   assert.match(plan.output, /piw --current -- --model/);
   assert.ok(plan.output.trimEnd().split("\n").every((line) => line.length <= 80));

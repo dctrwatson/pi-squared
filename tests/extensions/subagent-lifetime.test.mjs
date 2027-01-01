@@ -165,8 +165,10 @@ test("wait cancellation leaves work active and send exposes message delivery sta
   abort.abort(new Error("Stop waiting"));
   const cancelledWait = await pending;
   assert.equal(cancelledWait.details.error.code, "CANCELLED");
-  assert.match(cancelledWait.content[0].text, /child runs continue/);
   await eventually(() => h.log.prompts.length === 1);
+  const active = await h.call({ action: "wait", run_ids: [started.details.run_id], timeout_ms: 0 });
+  assert.equal(active.details.timedOut, true);
+  assert.equal(active.details.runs[0].id, started.details.run_id);
   const sent = await h.call({ action: "send", id: started.details.child_id, prompt: "Use new evidence" });
   assert.equal(sent.details.ok, true, sent.content[0].text);
   assert.match(sent.content[0].text, /run_id=.*message_id=.*status=(?:queued|delivered)/);
@@ -383,17 +385,37 @@ test("wait retrieves reports after stopped child metadata is pruned", async (t) 
         assert.equal(dormant.details.ok, true, dormant.content[0].text);
         await h.call({ action: "stop", id: dormant.details.subagent.id });
       }
+      const status = await h.call({ action: "status", id: original.details.child_id });
+      assert.equal(status.details.error.code, "SUBAGENT_FAILED");
+      const id = original.details.run_id;
       const waited = await h.wait(original);
       assert.equal(waited.details.ok, true, waited.content[0].text);
-      assert.match(waited.content[0].text, /state=completed/);
+      const [run] = waited.details.runs;
+      assert.equal(run.id, id);
+      assert.equal(run.state, "completed");
       if (large) {
-        assert.match(waited.content[0].text, /Read exact saved report bytes with action "report"/);
-        const page = await h.call({ action: "report", id: original.details.run_id });
-        assert.equal(page.details.ok, true);
-        assert.equal(page.details.page.encoding, "utf8");
-        assert.ok(page.details.page.data.includes(body.slice(0, 100)), "the decoded page retains exact report bytes");
-        assert.doesNotMatch(waited.content[0].text, /Use action "prompt"/);
-      } else assert.match(waited.content[0].text, /Original retained report/);
+        assert.ok(!waited.content[0].text.includes(body.slice(0, 100)));
+        const chunks = [];
+        let offset = 0;
+        do {
+          const response = await h.call({ action: "report", id, byte_offset: offset, sha256: run.reportRef.sha256 });
+          assert.equal(response.details.ok, true);
+          const page = response.details.page;
+          assert.equal(page.runId, id);
+          assert.equal(page.encoding, "utf8");
+          chunks.push(page.data);
+          if (page.nextOffset !== null) {
+            assert.ok(page.nextOffset > offset);
+            assert.equal(page.nextOffset, offset + Buffer.byteLength(page.data));
+          }
+          offset = page.nextOffset;
+        } while (offset !== null);
+        assert.ok(chunks.length > 1);
+        assert.equal(chunks.join(""), JSON.stringify(report(body)));
+      } else {
+        assert.ok(waited.content[0].text.includes(body));
+      }
+      assert.equal(h.log.prompts.length, 1);
     });
   }
 });
@@ -412,10 +434,10 @@ test("follow-up prompts require the latest report, not status or a timed-out wai
   assert.equal(status.details.runs[0].state, "completed");
   const request = { action: "prompt", id: first.details.child_id, prompt: "Review the next change" };
   const unread = await h.call(request);
-  assert.equal(unread.details.ok, false);
-  assert.match(unread.content[0].text, /Read the previous report.*action "wait"/);
-  assert.ok(unread.content[0].text.includes(first.details.run_id));
-  assert.match(unread.content[0].text, /No request was started/);
+  assert.equal(unread.details.error.code, "INVALID_INPUT");
+  assert.equal(unread.details.child_id, request.id);
+  assert.ok(unread.details.error.message.includes(first.details.run_id));
+  assert.equal(unread.details.run_id, undefined);
   assert.equal(h.log.prompts.length, 1);
   await h.wait(first);
   const second = await h.call(request);
@@ -424,10 +446,15 @@ test("follow-up prompts require the latest report, not status or a timed-out wai
   await new Promise(setImmediate);
   await h.wait(first);
   const stale = await h.call(request);
-  assert.equal(stale.details.ok, false);
-  assert.ok(stale.content[0].text.includes(second.details.run_id));
+  assert.equal(stale.details.error.code, "INVALID_INPUT");
+  assert.ok(stale.details.error.message.includes(second.details.run_id));
+  assert.equal(h.log.prompts.length, 2);
   await h.wait(second);
-  assert.equal((await h.call(request)).details.ok, true);
+  const retry = await h.call(request);
+  assert.equal(retry.details.ok, true);
+  assert.notEqual(retry.details.run_id, second.details.run_id);
+  await h.wait(retry);
+  assert.equal(h.log.prompts.length, 3);
 });
 
 test("a wait in the same assistant turn cannot authorize a follow-up", async (t) => {

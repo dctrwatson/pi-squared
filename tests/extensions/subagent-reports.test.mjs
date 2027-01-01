@@ -288,7 +288,8 @@ test("blank stop keeps six captures and usage; explicit retained-state reporting
   const blank = (await registry.wait([first.id])).runs[0];
   assert.equal(blank.state, "failed");
   assert.equal(blank.completionIssue, "missing-report");
-  assert.match(blank.error, /zero new live allocation enforced by the host/);
+  assert.equal(blank.id, first.id);
+  assert.equal(prompts, 1);
   assert.deepEqual(blank.result.artifacts, captures);
   assert.equal(blank.result.usage.input, 60);
   assert.equal(blank.result.usage.output, 0);
@@ -300,6 +301,8 @@ test("blank stop keeps six captures and usage; explicit retained-state reporting
   const final = (await registry.wait([recovery.id])).runs[0];
   assert.equal(final.state, "completed", "a valid report needs no assistant prose");
   assert.equal(reads, 6);
+  assert.equal(prompts, 2);
+  assert.equal(final.childId, child.id);
   assert.equal(final.metadata.liveUsage.allocation, 0);
   assert.equal(registry.runFor(first.id).state, "failed");
   assert.deepEqual(registry.readReport(recovery.id).handoff, { request: recovery.id, allocation: 0 });

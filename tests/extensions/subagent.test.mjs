@@ -229,9 +229,10 @@ test("dormant create needs no context and returns visible child identity", async
   assert.equal(first.details.error.code, "INVALID_INPUT");
   assert.match(first.content[0].text, /requires context/);
   const duplicate = await h.call({ action: "create", persona: "scout", purpose: "Inspect assigned evidence" });
-  assert.match(duplicate.content[0].text, /already retains this purpose/);
-  const listed = await h.call({ action: "list", limit: 1 });
-  assert.equal(listed.details.subagents.length, 1);
+  assert.equal(duplicate.details.error.code, "INVALID_INPUT");
+  assert.ok(duplicate.details.error.message.includes(`child_id=${created.details.subagent.id}`));
+  const listed = await h.call({ action: "list" });
+  assert.deepEqual(listed.details.subagents.map(({ id }) => id), [created.details.subagent.id]);
   assert.ok(listed.content[0].text.includes(created.details.subagent.id));
   // The list exposes the stored persona, but no run ID until dispatch.
   assert.ok(listed.content[0].text.includes("persona=scout"));
@@ -333,7 +334,10 @@ test("parent inspection is bounded, supports run-specific steering, and does not
   assert.equal(final.details.inspection.state, "completed");
   const followup = await h.call({ action: "prompt", id: created.details.child_id, prompt: "Continue" });
   assert.equal(followup.details.error.code, "INVALID_INPUT");
-  assert.match(followup.content[0].text, /Read the previous report/);
+  assert.equal(followup.details.child_id, created.details.child_id);
+  assert.ok(followup.details.error.message.includes(runId));
+  const status = await h.call({ action: "status", id: created.details.child_id });
+  assert.deepEqual(status.details.runs.map(({ id }) => id), [runId]);
 });
 
 test("list pages return complete compact entries and bounded host persona metadata", async (t) => {
@@ -347,11 +351,23 @@ test("list pages return complete compact entries and bounded host persona metada
   assert.doesNotMatch(personas.content[0].text, /Inspect only the assigned scope/);
   const skill = await h.call({ action: "create", persona: "scout", skills: ["display-only"] });
   assert.equal(skill.details.error.code, "INVALID_INPUT");
-  for (let index = 0; index < 3; index++) await h.call({ action: "create", persona: "scout", name: `area-${index}`, purpose: `Inspect area ${index}` });
-  const page = await h.call({ action: "list", offset: 1, limit: 1 });
-  assert.equal(page.details.subagents.length, 1);
-  assert.equal(page.details.omitted, 1);
-  assert.match(page.content[0].text, /repeat list with offset 2/);
+  const created = [];
+  for (let index = 0; index < 3; index++) {
+    const child = await h.call({
+      action: "create", persona: "scout", name: `area-${index}`, purpose: `Inspect area ${index}`,
+    });
+    assert.equal(child.details.ok, true);
+    created.push(child.details.subagent.id);
+  }
+  const seen = [];
+  for (let offset = 0; offset < created.length; offset++) {
+    const page = await h.call({ action: "list", offset, limit: 1 });
+    assert.equal(page.details.ok, true);
+    assert.equal(page.details.subagents.length, 1);
+    assert.equal(page.details.omitted, created.length - offset - 1);
+    seen.push(page.details.subagents[0].id);
+  }
+  assert.deepEqual(seen.sort(), created.sort());
 });
 
 test("commands retain help, toggles, first-option parsing, and human lifetime", async (t) => {
