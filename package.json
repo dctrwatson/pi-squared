@@ -36,10 +36,10 @@
     "clean": "echo 'nothing to clean'",
     "build": "echo 'nothing to build'",
     "audit:prod": "node ./scripts/audit-prod.mjs",
-    "test": "node --experimental-strip-types --test --test-concurrency=$(node -p \"Math.min(8, require('node:os').availableParallelism())\") tests/extensions/*.test.mjs tests/skills/*.test.mjs",
-    "test:quick": "node --experimental-strip-types --test $(find tests/extensions -name '*.test.mjs' ! -name 'workspace-*')",
-    "test:extensions": "node --experimental-strip-types --test tests/extensions/*.test.mjs",
-    "test:skills": "node --test tests/skills/*.test.mjs"
+    "test": "node tests/run.ts 'tests/{extensions,skills}/**/*.test.{mjs,ts}'",
+    "test:quick": "node tests/run.ts 'tests/extensions/**/!(workspace-*).test.{mjs,ts}'",
+    "test:extensions": "node tests/run.ts 'tests/extensions/**/*.test.{mjs,ts}'",
+    "test:skills": "node tests/run.ts 'tests/skills/**/*.test.{mjs,ts}'"
   },
   "peerDependencies": {
     "@earendil-works/pi-agent-core": ">=1.10.0",

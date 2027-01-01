@@ -40,7 +40,7 @@ required API contracts take precedence:
 - Use two-space indentation, double-quoted strings, and semicolons. Target 120
   columns; do not split URLs or literals only to meet that target. Do not reformat
   unrelated code or add formatting tools as part of a behavior change. Biome uses
-  these formatting rules for `extensions/**/*.ts` and `skills/**/*.ts`. It also
+  these formatting rules for `extensions/**/*.ts`, `skills/**/*.ts`, and `tests/**/*.ts`. It also
   checks `biome.json`, `package.json`, and `tsconfig.json`.
 - Keep Node.js ESM and explicit `.ts` extensions for relative imports. Use top-level
   imports and `import type` for type-only imports, not inline import types. Keep

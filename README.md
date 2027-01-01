@@ -11,14 +11,20 @@ on your `PATH` for development. On macOS, run `brew install shfmt shellcheck`.
 
 Run `npm run check` to apply safe Biome fixes, reject lint warnings and errors,
 check TypeScript, and run `npm run check:shell`. Biome checks `extensions/**/*.ts`,
-`skills/**/*.ts`, `biome.json`, `package.json`, and `tsconfig.json`.
+`skills/**/*.ts`, `tests/**/*.ts`, `biome.json`, `package.json`, and `tsconfig.json`.
 
 Run `npm run check:shell` to check shell formatting with shfmt and lint with ShellCheck.
 Run `npm run fmt:shell` to apply the formatting rules in `.editorconfig`.
 Both commands include the Bash launchers in `bin/`.
 
-Run `npm run test:quick` for the extension quick suite. Run `npm test` for all
-extension and skill tests.
+Run `npm run test:quick` for extension tests except `workspace-*`. Run `npm test`
+for all tests, or use `npm run test:extensions` or `npm run test:skills` for one suite.
+For a single file, run `node --test tests/extensions/agent-tools-inputs.test.ts`.
+
+The npm scripts run `.test.ts` and `.test.mjs` files in separate processes. They
+ignore system and user Git configuration and share the Node.js compile cache.
+To see the elapsed time for each file, run `TEST_TIMINGS=1 npm run test:quick`.
+File times include startup and can overlap.
 
 See the [production audit gate](docs/production-audit.md) and the
 [model context map](docs/model-context.md). Profiles that must validate a role

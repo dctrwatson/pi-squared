@@ -28,6 +28,6 @@
     "isolatedModules": true,
     "allowImportingTsExtensions": true
   },
-  "include": ["extensions/**/*.ts", "skills/**/*.ts"],
+  "include": ["extensions/**/*.ts", "skills/**/*.ts", "tests/**/*.ts"],
   "exclude": ["node_modules"]
 }

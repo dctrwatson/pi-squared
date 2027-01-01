@@ -33,6 +33,7 @@
     "includes": [
       "extensions/**/*.ts",
       "skills/**/*.ts",
+      "tests/**/*.ts",
       "biome.json",
       "package.json",
       "tsconfig.json",
