@@ -9,7 +9,7 @@ Install this package as a global Pi package. Put `bin/piw` on your `PATH`. The l
 1. Start `pi` at the root of a linked Git worktree, for example after `gwt feature/example`. Work as usual. Pi does not create workspace records.
 2. After you send a message, run `/ws adopt` to keep this conversation and enable workspace features. You do not need to commit, stash, switch directories, or restart Pi. The command does not fork the session or change the index or files. It initializes an empty PM repository. It does not create plans or logs.
 3. Resume with `piw --current` in the worktree or `piw <branch>` from the primary checkout. Ask Pi to link the branch's PR if it is not already linked.
-4. Merge the PR on GitHub. Close Pi and return to the primary checkout. Run `piw prune --dry-run`, then `piw prune` to remove eligible worktrees. Keep the PM path that `piw` prints.
+4. Merge the PR on GitHub. Check Git status in both source and PM. Uncommitted changes in either repository block removal. Close Pi and return to the primary checkout. Run `piw prune --dry-run`, then `piw prune` to remove eligible worktrees. Keep the PM path that `piw` prints.
 
 Adoption requires a saved conversation on a local branch. It refuses a primary or detached checkout, a conflicting lease, or a different saved conversation on the branch. You can repeat the command in the same conversation. You can also adopt a worktree after you start its bound session with `piw --current`. A binding alone does not give Pi permission to remove an ordinary worktree.
 
@@ -210,9 +210,11 @@ The extension refuses branch changes when the target checkout has staged, unstag
 
 `piw prune --dry-run` reports candidates and reasons for skipped workspaces without changing bindings, leases, worktrees, or PM. `piw prune` checks again. It uses `gh repo view` and `gh pr view` to verify the repository, branch, and merge state of every tracked PR. All tracked PRs must be merged. At least one merged head commit must match the current local tip. Reference links do not count. A local merge or a deleted remote branch is not proof of a PR merge.
 
-Prune skips the primary and current checkouts, ordinary worktrees, active sessions, locked or changed checkouts, dirty source or PM repositories, and uncertain state. Ignored source files also block removal. Move or remove them first. If another workspace links to a sibling PM repository, prune the dependent workspace first. If GitHub is unavailable, retry after you restore access. Pi leaves recovery data from older unfinished workspace merges for manual inspection.
+Prune skips the primary and current checkouts, ordinary worktrees, active sessions, locked or changed checkouts, dirty source or PM repositories, and uncertain state. Ignored source files, `assume-unchanged` or `skip-worktree` flags, initialized submodules, and submodule repositories in the worktree's Git directory also block removal. This includes sparse checkouts with `skip-worktree` entries. Inspect local data before you clear a flag or remove a file. If GitHub is unavailable, retry after you restore access. Pi leaves recovery data from older unfinished workspace merges for manual inspection.
 
-Prune removes only the Git worktree and workspace binding. It keeps the local branch and the session file. It keeps adopted PM in place and moves a local sibling PM repository to `<git-common-dir>/pi-workspaces/pm/<id>` when possible. If the sibling is a link, prune removes only the link. It prints the retained PM path.
+Prune removes the Git worktree and workspace binding. It keeps the local branch, session file, and PM repository. It prints the retained PM path. It does not move PM because other workspaces or repositories can use it. For an external PM worktree, prune removes only the link. When you recreate the managed worktree for the same branch, Pi can reuse the retained sibling PM repository.
+
+Before it removes a checkout, Pi records the pending cleanup in local `pi-workspace.prune-cleanup` config. If cleanup fails, `piw prune` prints the PM path and exits with an error. Fix the reported problem and run `piw prune` again before you reopen that branch. Pi checks the binding before it finishes cleanup. A dry run only reports pending cleanup.
 
 ## Limits
 

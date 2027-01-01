@@ -101,6 +101,8 @@ export interface WorkspaceLaunchCandidate {
 export interface PruneResult {
   pruned: string[];
   wouldPrune?: string[];
+  cleanedUp?: string;
+  cleanupPending?: { branch: string; path: string; reason: string };
   retainedPm?: Array<{ branch: string; path: string }>;
   skipped: Array<{ branch: string; reason: string }>;
 }

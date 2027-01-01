@@ -1,5 +1,5 @@
 import { constants } from "node:fs";
-import { access, mkdir, realpath, symlink } from "node:fs/promises";
+import { access, lstat, mkdir, realpath, symlink } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { conciseProcessError, NodeProcessRunner, type ProcessRunner, WorkspaceError } from "./process.ts";
 import type { Worktree } from "./types.ts";
@@ -261,23 +261,59 @@ export class GitRepository {
   }
 
   async assertClean(cwd: string, prune?: "source" | "pm"): Promise<void> {
+    const refuse = (message: string) =>
+      new WorkspaceError(prune ? `${prune === "pm" ? "PM" : "Source"} checkout at ${cwd}: ${message}` : message);
+    if (prune) {
+      const index = await this.tryRun(["ls-files", "-v", "--stage", "-z"], cwd);
+      if (!index.ok || index.stderr) throw refuse("Cannot verify the Git index");
+      for (const entry of index.stdout.split("\0")) {
+        if (/^[a-zS] /.test(entry)) throw refuse("Clear assume-unchanged and skip-worktree flags before prune");
+        if (!entry.slice(2).startsWith("160000 ")) continue;
+        const tab = entry.indexOf("\t");
+        const submodule = entry.slice(tab + 1);
+        if (tab < 0 || !submodule || submodule.includes("\ufffd")) throw refuse("Cannot verify a submodule path");
+        // Git refuses to remove initialized submodules even when submodule.active excludes them.
+        try {
+          await lstat(join(cwd, submodule, ".git"));
+        } catch (error) {
+          if (error instanceof Error && "code" in error && error.code === "ENOENT") continue;
+          throw refuse("Cannot verify submodules");
+        }
+        throw refuse("Refusing to prune a checkout with an initialized submodule");
+      }
+    }
+    if (prune === "source") {
+      const gitDir = await this.tryRun(["rev-parse", "--absolute-git-dir"], cwd);
+      if (!gitDir.ok || gitDir.stderr || !gitDir.stdout.trim()) throw refuse("Cannot verify the Git directory");
+      // Deinitializing a submodule does not remove its repository from the worktree's Git directory.
+      const hasModules = await lstat(join(gitDir.stdout.trim(), "modules")).then(
+        () => true,
+        (error: unknown) => {
+          if (error instanceof Error && "code" in error && error.code === "ENOENT") return false;
+          throw refuse("Cannot verify the submodule repositories");
+        },
+      );
+      if (hasModules) throw refuse("The Git directory still contains submodule repositories");
+    }
     const untracked = prune ? "--untracked-files=normal" : "--untracked-files=all";
     const args = ["status", "--porcelain=v1", "-z", untracked, "--ignore-submodules=none"];
     // Preview must not refresh the index. Git removes ignored files with the checkout, even without --force.
     if (prune) args.unshift("--no-optional-locks");
     if (prune === "source") args.push("--ignored=matching");
     const probe = await this.tryRun(args, cwd);
-    if (!probe.ok || (prune && probe.stderr)) throw new WorkspaceError(`Cannot verify checkout status at ${cwd}`);
+    if (!probe.ok || (prune && probe.stderr)) {
+      throw refuse(prune ? "Cannot verify checkout status" : `Cannot verify checkout status at ${cwd}`);
+    }
     const status = probe.stdout;
     if (prune === "source" && status.split("\0").some((entry) => entry.startsWith("!! "))) {
-      throw new WorkspaceError("Move or remove ignored files before you prune this checkout");
+      throw refuse("Move or remove ignored files before you prune this checkout");
     }
-    if (status) throw new WorkspaceError("Refusing to change a checkout with staged, unstaged, or untracked files");
+    if (status) throw refuse("Refusing to change a checkout with staged, unstaged, or untracked files");
 
     const submodules = await this.tryRun(["submodule", "status", "--recursive"], cwd);
-    if (prune && !submodules.ok) throw new WorkspaceError(`Cannot verify submodules at ${cwd}`);
+    if (prune && (!submodules.ok || submodules.stderr)) throw refuse("Cannot verify submodules");
     if (submodules.ok && submodules.stdout.split("\n").some((line) => line.startsWith("+") || line.startsWith("U"))) {
-      throw new WorkspaceError("Refusing to change a checkout with a dirty submodule");
+      throw refuse("Refusing to change a checkout with a dirty submodule");
     }
 
     for (const path of [
@@ -289,9 +325,9 @@ export class GitRepository {
       "rebase-merge",
     ]) {
       const gitPath = await this.tryRun(["rev-parse", "--git-path", path], cwd);
-      if (prune && !gitPath.ok) throw new WorkspaceError(`Cannot verify Git operation state at ${cwd}`);
+      if (prune && !gitPath.ok) throw refuse("Cannot verify Git operation state");
       if (gitPath.ok && (await existingPath(resolve(cwd, gitPath.stdout.trim())))) {
-        throw new WorkspaceError("Refusing to change a checkout during a merge or rebase");
+        throw refuse("Refusing to change a checkout during a merge or rebase");
       }
     }
   }

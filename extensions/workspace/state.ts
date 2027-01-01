@@ -286,7 +286,7 @@ export class WorkspaceState {
       "--local",
       "--null",
       "--get-regexp",
-      "^branch\\..*\\.pi-workspace-(session|pr|base|base-oid|name|description|id|merge-cleanup)$|^pi-workspace\\.last$",
+      "^branch\\..*\\.pi-workspace-(session|pr|base|base-oid|name|description|id|merge-cleanup)$|^pi-workspace\\.(last|prune-cleanup)$",
     ];
     const result = await this.git.runner.run("git", args, { cwd: this.git.cwd });
     if (result.code !== 0 && (result.code !== 1 || result.stderr)) throw conciseProcessError("git", args, result);

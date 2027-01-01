@@ -1,9 +1,9 @@
-import { lstat } from "node:fs/promises";
+import { lstat, rename } from "node:fs/promises";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { WORKSPACE_SESSION_TYPE } from "../../extensions/workspace/sessions.ts";
 import {
   assert, chmod, dirname, execFileSync, git, GitRepository, hostname, join, mkdir, NodeProcessRunner, readFile,
-  realpath, removeRepository, repository, resolve, rm, stableHash, switcher, test, workspaceMetadata,
+  realpath, removeRepository, repository, resolve, rm, spawnSync, stableHash, switcher, test, workspaceMetadata,
   workspaceExtension, WorkspaceService, writeFile,
 } from "./workspace-test-support.mjs";
 
@@ -108,7 +108,7 @@ for (const kind of ["new", "adopt", "external", "legacy"]) {
     assert.deepEqual(result.skipped, []);
     assert.deepEqual(result.pruned, [branch]);
     const retained = result.retainedPm[0].path;
-    if (kind === "external" || kind === "adopt") assert.equal(retained, pm);
+    assert.equal(retained, pm);
     if (kind === "external") await assert.rejects(lstat(join(dirname(cwd), "pm")), { code: "ENOENT" });
     assert.equal(git(retained, "rev-parse", "HEAD"), pmCommit);
     assert.equal(await readFile(join(retained, "decision.md"), "utf8"), "keep these records\n");
@@ -203,14 +203,36 @@ test("a reference alone never authorizes removal", async (t) => {
   assert.deepEqual(github.calls, []);
 });
 
-test("prune cannot break another workspace's link to a sibling PM repository", async (t) => {
-  const { pm, service, cwd } = await fixture(t);
-  const other = await service.create({ branch: "another", parallel: true, pm }, {
+test("prune and re-creation keep cross-repository PM links and linked PM worktrees intact", async (t) => {
+  const { pm, service, cwd, record } = await fixture(t);
+  const pmCommit = await commitPm(pm);
+  const otherRoot = await realpath(await repository());
+  t.after(() => removeRepository(otherRoot));
+  const otherService = new WorkspaceService(otherRoot);
+  const other = await otherService.create({ branch: "another", parallel: true, pm }, {
     parallel: true, switchSession: switcher([]),
   });
-  assert.deepEqual((await service.prune()).pruned, []);
-  assert.equal(await realpath(join(dirname(other.record.cwd), "pm")), pm);
-  assert.equal(git(cwd, "branch", "--show-current"), branch);
+  const otherPm = join(dirname(other.record.cwd), "pm");
+  const pmWorktree = join(otherRoot, "linked-pm");
+  git(pm, "worktree", "add", "--quiet", "--detach", pmWorktree);
+  const checkPm = async () => {
+    assert.equal(await realpath(otherPm), pm);
+    assert.equal(git(otherPm, "rev-parse", "HEAD"), pmCommit);
+    assert.equal(git(pmWorktree, "rev-parse", "HEAD"), pmCommit);
+  };
+  assert.deepEqual((await service.prune()).pruned, [branch]);
+  await checkPm();
+  const target = { type: "branch", branch };
+  const cancelled = [];
+  await assert.rejects(service.activate(target, { parallel: true, switchSession: switcher(cancelled, true) }));
+  assert.equal(cancelled.length, 1);
+  await assert.rejects(lstat(cwd), { code: "ENOENT" });
+  await checkPm();
+  const recreated = await service.activate(target, { parallel: true, switchSession: switcher([]) });
+  assert.equal(recreated.record.cwd, cwd);
+  assert.notEqual(recreated.record.session, record.session);
+  assert.equal(await realpath(join(dirname(recreated.record.cwd), "pm")), pm);
+  await checkPm();
 });
 
 test("prune leaves unfinished merge recovery data for manual inspection", async (t) => {
@@ -266,6 +288,9 @@ test("current, live, locked, dirty, and uncertain workspaces stay intact after P
   for (const dir of [cwd, pm]) {
     const file = join(dir, "untracked.txt");
     await writeFile(file, "uncommitted work");
+    const dry = await service.prune({ dryRun: true });
+    // The diagnostic must identify the checkout with uncommitted work.
+    assert.ok(dry.skipped[0].reason.includes(dir));
     await skip();
     assert.equal(await readFile(file, "utf8"), "uncommitted work");
     await rm(file);
@@ -347,4 +372,151 @@ test("a failed git worktree remove preserves the binding, PM, labels and PRs for
   assert.equal(await realpath(pm), pm);
   service.git.removeWorktree = remove;
   assert.deepEqual((await service.prune()).pruned, [branch]);
+});
+
+test("prune refuses Git index flags that can hide tracked changes", async (t) => {
+  const { service, cwd, pm } = await fixture(t);
+  await commitPm(pm);
+  for (const [dir, name] of [[cwd, "README.md"], [pm, "decision.md"]]) {
+    const file = join(dir, name);
+    const original = await readFile(file);
+    for (const flag of ["assume-unchanged", "skip-worktree"]) {
+      git(dir, "update-index", `--${flag}`, "--", name);
+      await writeFile(file, "hidden change");
+      assert.equal(git(dir, "status", "--porcelain"), "");
+      for (const dryRun of [true, false]) {
+        const result = await service.prune({ dryRun });
+        assert.deepEqual(result.pruned, []);
+        if (dryRun) assert.deepEqual(result.wouldPrune, []);
+        assert.ok(result.skipped[0].reason.includes(dir));
+        assert.equal(await readFile(file, "utf8"), "hidden change");
+      }
+      git(dir, "update-index", `--no-${flag}`, "--", name);
+      await writeFile(file, original);
+    }
+  }
+  assert.deepEqual((await service.prune()).pruned, [branch]);
+});
+
+test("prune and preview reject initialized submodules even when inactive in Git config", async (t) => {
+  const { service, cwd, pm, github } = await fixture(t);
+  await commitPm(pm);
+  git(cwd, "-c", "protocol.file.allow=always", "submodule", "add", "--quiet", pm, "some module");
+  git(cwd, "commit", "-qm", "add submodule");
+  github.pr.headRefOid = git(cwd, "rev-parse", "HEAD");
+  git(cwd, "config", "submodule.some module.active", "false");
+  assert.equal(git(cwd, "status", "--porcelain"), "");
+  assert.ok(git(cwd, "submodule", "status").startsWith("-"));
+  for (const dryRun of [true, false]) {
+    const result = await service.prune({ dryRun });
+    assert.deepEqual(result.pruned, []);
+    if (dryRun) assert.deepEqual(result.wouldPrune, []);
+    assert.equal(result.skipped[0].branch, branch);
+    assert.equal(git(join(cwd, "some module"), "rev-parse", "HEAD"), git(pm, "rev-parse", "HEAD"));
+  }
+  git(cwd, "submodule", "deinit", "--", "some module");
+  assert.deepEqual((await service.prune({ dryRun: true })).wouldPrune, []);
+  assert.deepEqual((await service.prune()).pruned, []);
+  const gitDir = git(cwd, "rev-parse", "--absolute-git-dir");
+  await rename(join(gitDir, "modules"), join(dirname(cwd), "preserved-submodules"));
+  const preview = await service.prune({ dryRun: true });
+  assert.deepEqual(preview.wouldPrune, [branch], JSON.stringify(preview.skipped));
+  assert.deepEqual((await service.prune()).pruned, [branch]);
+});
+
+test("an unrelated config lock blocks prune without changing the worktree or config", async (t) => {
+  const { service, cwd, state, record } = await fixture(t);
+  const lock = join(state.commonDir, "config.lock");
+  await writeFile(lock, "another operation", { flag: "wx" });
+  const config = await readFile(join(state.commonDir, "config"));
+  for (const dryRun of [true, false]) {
+    const result = await service.prune({ dryRun });
+    assert.deepEqual(result.pruned, []);
+    if (dryRun) assert.deepEqual(result.wouldPrune, []);
+    assert.equal(result.skipped[0].branch, branch);
+    assert.equal((await state.getWorkspace(branch)).session, record.session);
+    assert.equal(await realpath(cwd), cwd);
+    assert.deepEqual(await readFile(join(state.commonDir, "config")), config);
+    assert.equal(await readFile(lock, "utf8"), "another operation");
+  }
+  await rm(lock);
+  assert.deepEqual((await service.prune()).pruned, [branch]);
+});
+
+test("a branch cannot be rebound between worktree removal and cleanup", async (t) => {
+  const { service, state, record, root } = await fixture(t);
+  const lock = join(state.commonDir, "config.lock");
+  const remove = service.git.removeWorktree.bind(service.git);
+  service.git.removeWorktree = async (cwd) => {
+    await remove(cwd);
+    await writeFile(lock, "another operation", { flag: "wx" });
+  };
+  const partial = await service.prune();
+  assert.equal(partial.cleanupPending.branch, branch);
+  await rm(lock);
+  const calls = [];
+  for (const parallel of [false, true]) {
+    await assert.rejects(service.activate({ type: "branch", branch }, { parallel, switchSession: switcher(calls) }));
+  }
+  assert.deepEqual(calls, []);
+  assert.equal(git(root, "branch", "--show-current"), "main");
+  assert.equal((await state.getWorkspace(branch)).session, record.session);
+  assert.equal((await service.prune()).cleanedUp, branch);
+  assert.equal(await state.getWorkspace(branch), undefined);
+});
+
+test("partial config cleanup reports all pruned paths and retries without GitHub", async (t) => {
+  const { service, state, pm, github, cwd, root } = await fixture(t);
+  const secondBranch = "second";
+  const secondPr = { ...github.pr, number: 43, url: `${url.slice(0, -1)}3`, headRefName: secondBranch };
+  github.view = (target) => json(target === secondPr.url || target === "43" ? secondPr : github.pr);
+  const { record: second } = await service.create({ branch: secondBranch, parallel: true }, {
+    parallel: true, switchSession: switcher([]),
+  });
+  const secondPm = join(dirname(second.cwd), "pm");
+  const manager = SessionManager.open(second.session);
+  const source = new WorkspaceService(second.cwd, { git: new GitRepository(second.cwd, service.git.runner) });
+  await source.linkPullRequest({ type: "pr", number: 43 }, second, (metadata) => {
+    manager.appendCustomEntry(WORKSPACE_SESSION_TYPE, metadata);
+  });
+  await state.releaseLease(second);
+  const lock = join(state.commonDir, "config.lock");
+  const run = service.git.runner.run;
+  service.git.runner.run = async (command, args, options) => {
+    const response = await run(command, args, options);
+    if (command === "git" && args.includes("--unset-all") && args.at(-1) === state.prKey(secondBranch)) {
+      assert.equal(response.code, 0);
+      await writeFile(lock, "another operation", { flag: "wx" });
+    }
+    return response;
+  };
+  const result = await service.prune();
+  service.git.runner.run = run;
+  assert.deepEqual(result.pruned, [branch, secondBranch]);
+  assert.deepEqual(result.retainedPm, [{ branch, path: pm }, { branch: secondBranch, path: secondPm }]);
+  assert.equal(result.cleanupPending.branch, secondBranch);
+  assert.equal(result.cleanupPending.path, secondPm);
+  await assert.rejects(lstat(cwd), { code: "ENOENT" });
+  await assert.rejects(lstat(second.cwd), { code: "ENOENT" });
+  assert.equal(await state.getWorkspace(branch), undefined);
+  assert.equal((await state.getWorkspace(secondBranch)).session, second.session);
+  assert.equal(await state.getConfig(state.prKey(secondBranch)), undefined);
+  assert.equal(await readFile(lock, "utf8"), "another operation");
+  const retry = spawnSync(resolve("bin/piw"), ["prune"], { cwd: root, encoding: "utf8" });
+  assert.equal(retry.status, 1, retry.stderr);
+  assert.ok(retry.stdout.includes(secondPm));
+  const dry = spawnSync(resolve("bin/piw"), ["prune", "--dry-run"], { cwd: root, encoding: "utf8" });
+  assert.equal(dry.status, 0, dry.stderr);
+  assert.ok(dry.stdout.includes(secondPm));
+  assert.equal((await state.getWorkspace(secondBranch)).session, second.session);
+  await rm(lock);
+  github.calls.length = 0;
+  const recovered = await service.prune();
+  assert.equal(recovered.cleanedUp, secondBranch);
+  assert.equal(recovered.cleanupPending, undefined);
+  assert.deepEqual(recovered.retainedPm, [{ branch: secondBranch, path: secondPm }]);
+  assert.deepEqual(github.calls, []);
+  assert.equal(await state.getWorkspace(secondBranch), undefined);
+  assert.equal(await state.getLast(), undefined);
+  assert.equal(await realpath(secondPm), secondPm);
 });

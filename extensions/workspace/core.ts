@@ -6,8 +6,16 @@ import { dirname, join, resolve, sep } from "node:path";
 import type { WorkspacePmRoot } from "../shared/workspace-pm.ts";
 import { canonicalPath, GitRepository, type RepositoryPaths } from "./git.ts";
 import { normalizeWorkspaceLabels } from "./labels.ts";
-import { assertNoPlainSession, claimWorktree, durablePmPath, retainWorkspacePm, workspacePmRoot } from "./pm.ts";
+import { assertNoPlainSession, claimWorktree, durablePmPath, workspacePmRoot } from "./pm.ts";
 import { WorkspaceError } from "./process.ts";
+import {
+  assertNoPendingPrune,
+  canReuseRetainedPm,
+  finishPruneCleanup,
+  prunePathExists,
+  readPruneCleanup,
+  recordPruneCleanup,
+} from "./prune-cleanup.ts";
 import {
   PiSessionStore,
   readWorkspaceSession,
@@ -420,6 +428,7 @@ export class WorkspaceService {
       if (branch !== binding.branch)
         throw new WorkspaceError("The current workspace branch changed before its pull request was linked");
       const config = await state.readWorkspaceConfig();
+      assertNoPendingPrune(config, branch);
       const snapshot = await state.getWorkspaceSnapshot(branch, config);
       const record = snapshot?.record;
       if (!record || resolve(record.session) !== resolve(binding.session) || !(await samePath(record.cwd, cwd))) {
@@ -794,7 +803,9 @@ export class WorkspaceService {
     const state = await this.state();
     return state.withMutationLock(async () => {
       const branch = options.branch ?? (await this.git.branch());
-      const record = await state.getWorkspace(branch);
+      const config = await state.readWorkspaceConfig();
+      assertNoPendingPrune(config, branch);
+      const record = (await state.getWorkspaceSnapshot(branch, config))?.record;
       if (!record) throw new WorkspaceError(`No workspace state exists for ${branch}`);
       const snapshot = await state.snapshot([state.nameKey(branch), state.descriptionKey(branch)]);
       try {
@@ -874,6 +885,28 @@ export class WorkspaceService {
     const paths = await this.git.paths();
     const state = await this.state(paths);
     const result: PruneResult = { pruned: [], skipped: [], ...(options.dryRun ? { wouldPrune: [] } : {}) };
+    const reportPending = (branch: string, path: string, reason: string) => {
+      result.cleanupPending = { branch, path, reason };
+    };
+    let pending = await readPruneCleanup(state);
+    if (pending) {
+      if (options.dryRun) {
+        reportPending(pending.branch, pending.pm.root, "Run piw prune to retry cleanup");
+        return result;
+      }
+      try {
+        await state.withMutationLock(async () => {
+          pending = await readPruneCleanup(state);
+          if (!pending || !(await finishPruneCleanup(state, pending))) return;
+          result.cleanedUp = pending.branch;
+          result.retainedPm = [{ branch: pending.branch, path: pending.pm.root }];
+        });
+      } catch (error) {
+        if (!pending) throw error;
+        reportPending(pending.branch, pending.pm.root, error instanceof Error ? error.message : String(error));
+        return result;
+      }
+    }
     let repository: Promise<string | undefined> | undefined;
     for (const { record } of await state.listWorkspaceSnapshots()) {
       const { branch, cwd, session } = record;
@@ -882,6 +915,7 @@ export class WorkspaceService {
         (record.worktreeId === undefined && !(await this.git.isManagedWorktree(cwd, paths)))
       )
         continue;
+      let pendingPath: string | undefined;
       try {
         if (cwd === paths.currentCwd) throw new WorkspaceError("workspace is the current checkout");
         const lease = await state.readLease(session, true);
@@ -917,20 +951,27 @@ export class WorkspaceService {
         }
         await state.withMutationLock(async () => {
           const pm = await this.checkPrune(state, record, tip);
-          // Keep the binding intact if Git refuses or the user interrupts worktree removal.
-          await this.git.removeWorktree(cwd);
+          const cleanup = { branch, cwd, session, pm };
+          await recordPruneCleanup(state, cleanup);
+          pendingPath = pm.root;
+          try {
+            await this.git.removeWorktree(cwd);
+          } catch (error) {
+            if ((await prunePathExists(cwd)) && !(await finishPruneCleanup(state, cleanup))) pendingPath = undefined;
+            throw error;
+          }
           result.pruned.push(branch);
           result.retainedPm ??= [];
-          result.retainedPm.push({ branch, path: await retainWorkspacePm(state, pm) });
-          await state.removeKnownStaleLease(session);
-          await state.removeWorkspace(branch);
+          result.retainedPm.push({ branch, path: pm.root });
+          await finishPruneCleanup(state, cleanup);
         });
       } catch (error) {
         const reason = error instanceof Error ? error.message : String(error);
-        if (result.pruned.includes(branch)) {
-          throw new WorkspaceError(`Removed ${branch}, but workspace cleanup is incomplete: ${reason}`);
+        if (!result.pruned.includes(branch)) result.skipped.push({ branch, reason });
+        if (pendingPath) {
+          reportPending(branch, pendingPath, reason);
+          break;
         }
-        result.skipped.push({ branch, reason });
       }
     }
     return result;
@@ -975,14 +1016,8 @@ export class WorkspaceService {
     if (!pm || pm.root === cwd || pm.root.startsWith(cwd + sep) || (await realpath(session)).startsWith(cwd + sep)) {
       throw new WorkspaceError("cannot preserve the PM repository or session");
     }
-    if (pm.alias === pm.root && pm.alias === join(dirname(cwd), "pm")) {
-      // Moving this repository must not break another workspace's PM link.
-      for (const other of paths.worktrees) {
-        if (other.cwd === cwd || !(await this.git.isManagedWorktree(other.cwd, paths))) continue;
-        if ((await canonicalPath(join(dirname(other.cwd), "pm"))) === pm.root) {
-          throw new WorkspaceError("another workspace uses this PM repository");
-        }
-      }
+    if (await prunePathExists(join(state.commonDir, "config.lock"))) {
+      throw new WorkspaceError("Git config is locked. Wait for the other Git operation to finish");
     }
     await assertNoPlainSession(state, cwd);
     await this.git.assertClean(pm.root, "pm");
@@ -1011,6 +1046,7 @@ export class WorkspaceService {
       }
       await this.git.assertLocalBranch(branch);
       const config = await state.readWorkspaceConfig();
+      assertNoPendingPrune(config, branch);
       const file = resolve(session);
       const stored = await readWorkspaceSession(file);
       // Pi creates the file on the first conversation message. Do not pre-create it behind the live manager.
@@ -1119,6 +1155,7 @@ export class WorkspaceService {
     const state = startup?.state ?? (await this.state());
     const currentMetadata = startup?.metadata ?? (await this.currentMetadata(session));
     const config = await state.readWorkspaceConfig();
+    assertNoPendingPrune(config, currentMetadata.branch);
     const currentRecord: WorkspaceRecord = {
       version: 2,
       repository: currentMetadata.repository,
@@ -1168,11 +1205,13 @@ export class WorkspaceService {
     }
     return state.withMutationLock(async () => {
       const metadata = await this.currentMetadata(session);
+      const config = await state.readWorkspaceConfig();
+      assertNoPendingPrune(config, metadata.branch);
       const record: WorkspaceRecord = {
         version: 2,
         repository: metadata.repository,
         branch: metadata.branch,
-        ...(await state.getWorkspaceLabels(metadata.branch)),
+        ...(await state.getWorkspaceLabels(metadata.branch, config)),
         session: resolve(session),
         cwd: metadata.cwd,
         ...workspacePullRequestFields(metadata.prs),
@@ -1206,6 +1245,7 @@ export class WorkspaceService {
       const ownerPid = options.leasePid ?? process.pid;
       await this.assertCheckoutAvailable(state, cwd, ownerPid);
       const config = await state.readWorkspaceConfig();
+      assertNoPendingPrune(config, branch);
       const binding = await state.getWorkspaceSnapshot(branch, config);
       if (binding) checkSavedSession(binding);
       const existing = binding?.record;
@@ -1241,6 +1281,7 @@ export class WorkspaceService {
     const state = await this.state();
     return state.withMutationLock(async () => {
       const config = await state.readWorkspaceConfig();
+      assertNoPendingPrune(config, branch);
       const binding = await state.getWorkspaceSnapshot(branch, config);
       if (!binding || !(await this.recordMatchesRepository(binding.record, state))) {
         throw new WorkspaceError(`No workspace state exists for ${branch}`);
@@ -1345,6 +1386,7 @@ export class WorkspaceService {
             ? target.branch
             : detail?.branch;
       if (!branch) throw new WorkspaceError("Pull request has no branch");
+      assertNoPendingPrune(config, branch);
       if (options.preparedCandidate && (target.type !== "branch" || options.preparedCandidate.branch !== branch)) {
         throw new WorkspaceError("Prepared activation requires its explicit local branch target");
       }
@@ -1489,6 +1531,7 @@ export class WorkspaceService {
           ? "main"
           : await this.git.localBranchForRef(options.from === "current" ? "HEAD" : options.from);
       await this.git.assertNewBranch(options.branch);
+      assertNoPendingPrune(await state.readWorkspaceConfig(), options.branch);
       const rollback: Rollback = {
         primary,
         previousPrimaryBranch: options.parallel ? undefined : await this.git.branch(primary),
@@ -1828,8 +1871,13 @@ export class WorkspaceService {
     externalPm?: string,
   ): Promise<string> {
     const workspace = state.workspacePath(branch);
-    if (await pathExists(workspace))
+    const reusePm = await prunePathExists(workspace);
+    if (reusePm && !(await canReuseRetainedPm(state, branch))) {
       throw new WorkspaceError("Managed workspace path already exists and is not reusable");
+    }
+    if (reusePm && externalPm && (await canonicalPath(externalPm)) !== state.workspacePmPath(branch)) {
+      throw new WorkspaceError(`This workspace already has PM data at ${state.workspacePmPath(branch)}`);
+    }
     const path = state.worktreePath(branch);
     if (detached) {
       if (!from) throw new WorkspaceError("Managed detached worktree requires a ref");
@@ -1839,14 +1887,14 @@ export class WorkspaceService {
     }
     const cwd = await canonicalPath(path);
     rollback.createdWorktree = cwd;
-    rollback.createdWorkspace = workspace;
+    if (!reusePm) rollback.createdWorkspace = workspace;
     let pm = externalPm;
-    if (!rollback.createdBranch && !pm) {
+    if (!reusePm && !rollback.createdBranch && !pm) {
       const previousId = await state.getConfig(state.worktreeIdKey(branch));
       const previousPm = previousId && durablePmPath(state, previousId);
       if (previousPm && (await pathExists(previousPm))) pm = previousPm;
     }
-    await this.git.initializeWorkspacePm(state.workspacePmPath(branch), pm);
+    if (!reusePm) await this.git.initializeWorkspacePm(state.workspacePmPath(branch), pm);
     rollback.worktreeId = (await claimWorktree(state, cwd)).id;
     return cwd;
   }

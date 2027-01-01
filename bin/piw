@@ -26,11 +26,23 @@ try {
       if (plan.wouldPrune.length === 0) console.log("No workspace would be pruned.");
       for (const branch of plan.wouldPrune) console.log(`Would prune ${branch}.`);
     } else {
-      if (plan.pruned.length === 0) console.log("No workspace was pruned.");
+      if (plan.pruned.length === 0 && !plan.cleanedUp) console.log("No workspace was pruned.");
       for (const branch of plan.pruned) console.log(`Pruned ${branch}.`);
+      if (plan.cleanedUp) console.log(`Finished prune cleanup for ${plan.cleanedUp}.`);
       for (const { branch, path } of plan.retainedPm ?? []) console.log(`Kept PM data for ${branch} at ${path}`);
     }
     for (const entry of plan.skipped) console.log(`Skipped ${entry.branch}: ${entry.reason}.`);
+    if (plan.cleanupPending) {
+      const { branch, path, reason } = plan.cleanupPending;
+      if (!plan.retainedPm?.some((entry) => entry.branch === branch)) {
+        console.log(`Kept PM data for ${branch} at ${path}`);
+      }
+      console.error(`piw: Cleanup for ${branch} is incomplete: ${reason}.`);
+      if (plan.wouldPrune === undefined) {
+        console.error("piw: Run piw prune again after you fix the error.");
+        process.exitCode = 1;
+      }
+    }
   } else {
     process.stdout.write(plan.output);
   }

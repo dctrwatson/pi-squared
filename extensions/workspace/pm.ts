@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { lstat, mkdir, readdir, readFile, realpath, rename, rmdir, unlink, writeFile } from "node:fs/promises";
+import { lstat, readdir, readFile, realpath, rmdir, unlink, writeFile } from "node:fs/promises";
 import { hostname } from "node:os";
 import { dirname, join } from "node:path";
 import type { WorkspacePmRoot } from "../shared/workspace-pm.ts";
@@ -132,22 +132,14 @@ export async function workspacePmRoot(
   return { source, alias, root };
 }
 
-export async function retainWorkspacePm(state: WorkspaceState, pm: WorkspacePmRoot): Promise<string> {
+export async function retainWorkspacePm(pm: WorkspacePmRoot): Promise<void> {
   const workspace = dirname(pm.source);
-  if (pm.alias !== join(workspace, "pm")) return pm.root;
-  let retained = pm.root;
+  // Other repositories and linked worktrees can use this PM repository. Keep its root at the same path.
+  if (pm.alias !== join(workspace, "pm") || pm.alias === pm.root) return;
   try {
-    if ((await lstat(pm.alias)).isSymbolicLink()) {
-      await unlink(pm.alias);
-    } else {
-      const archive = durablePmPath(state, randomUUID());
-      await mkdir(dirname(archive), { recursive: true });
-      await rename(pm.alias, archive);
-      retained = archive;
-    }
+    if ((await lstat(pm.alias)).isSymbolicLink() && (await realpath(pm.alias)) === pm.root) await unlink(pm.alias);
     await rmdir(workspace);
   } catch {
-    // A legacy PM repository can be on another volume. Keep it in place. Never remove the parent recursively.
+    // Leave the directory if it contains other entries. Do not remove it recursively.
   }
-  return retained;
 }
