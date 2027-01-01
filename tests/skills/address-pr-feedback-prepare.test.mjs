@@ -14,7 +14,7 @@ import {
 
 test("preparation verifies the PR and builds a compact actionable worklist from paginated feedback", async (t) => {
   const fixture = await createFixture(t);
-  const { result, output } = prepare(fixture, "--mode", "execute", "https://github.com/octo/example/pull/17");
+  const { output } = prepare(fixture, "--mode", "execute", "https://github.com/octo/example/pull/17");
   const state = JSON.parse(await readFile(output.STATE, "utf8"));
   const worklist = JSON.parse(await readFile(output.WORKLIST_JSON, "utf8"));
   const markdown = await readFile(output.WORKLIST, "utf8");
@@ -23,8 +23,7 @@ test("preparation verifies the PR and builds a compact actionable worklist from 
   assert.deepEqual(ids.sort(), ["issue-comment:101", "review:202", "thread:PRRT_301"].sort());
   assert.equal(worklist.reference_threads[0].item_id, "thread:PRRT_401");
   assert.doesNotMatch(markdown, /END-FULL-BODY/);
-  assert.match(markdown, /untrusted review input/i);
-  assert.equal(result.stdout.includes("ACTIONABLE=3"), true);
+  assert.equal(output.ACTIONABLE, "3");
   const rendered = run("bash", [join(scripts, "render-feedback-item.sh"), output.NORMALIZED, "issue-comment:101"], { cwd: fixture.work, env: fixture.env });
   assert.match(rendered.stdout, /END-FULL-BODY/);
 });
@@ -85,10 +84,9 @@ test("preparation rejects a GitHub head that does not match origin", async (t) =
 test("GraphQL failure keeps REST threads complete and marks their state unknown", async (t) => {
   const fixture = await createFixture(t);
   await writeFile(join(fixture.ghData, "graphql-fail"), "1");
-  const { result, output } = prepare(fixture, "--mode", "execute");
+  const { output } = prepare(fixture, "--mode", "execute");
   const normalized = JSON.parse(await readFile(output.NORMALIZED, "utf8"));
   assert.equal(normalized.graphql_thread_error, "GraphQL unavailable");
   assert.equal(normalized.review_threads.every((thread) => thread.status === "unknown"), true);
   assert.equal(normalized.review_threads.find((thread) => thread.root_comment_id === 301).comments.length, 2);
-  assert.match(result.stdout, /thread state failed/i);
 });

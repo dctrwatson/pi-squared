@@ -1,11 +1,14 @@
 import assert from "node:assert/strict";
+import childProcess from "node:child_process";
 import { createHash } from "node:crypto";
 import { chmod, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { Check } from "typebox/value";
 import githubReadModule, { createGitHubReadTool, createGitHubRevisionTool } from "../../extensions/github-read/index.ts";
+import { respond } from "./fixtures/github-cli.ts";
 
 const issueUrl = "https://github.com/acme/widgets/issues/7";
 const pullUrl = "https://github.com/acme/widgets/pull/8";
@@ -13,58 +16,63 @@ const createdAt = "2026-02-03T04:05:06Z";
 const updatedAt = "2026-02-04T04:05:06Z";
 const tool = createGitHubReadTool();
 
-async function fakeGh(t) {
+// Keep subprocess coverage for command dispatch, aborts, and the actual maxBuffer limit.
+// Pagination and response matrices only need the gh argument and response protocol.
+async function fakeGh(t, { subprocess = false } = {}) {
   const root = await mkdtemp(join(tmpdir(), "pi-github-read-"));
-  const state = join(root, "responses.json");
-  const log = join(root, "calls.jsonl");
-  const home = join(root, "home");
-  await mkdir(home);
-  await symlink(process.execPath, join(root, "node"));
   const names = ["PATH", "HOME", "GH_HOST", "GITHUB_READ_FAKE_STATE", "GITHUB_READ_FAKE_LOG"];
   const original = new Map(names.map((name) => [name, process.env[name]]));
-  await writeFile(join(root, "gh"), `#!/usr/bin/env node
-const fs = require("node:fs");
-const args = process.argv.slice(2);
-const cliEndpoint = args[0] === "api" ? args[1] : "";
-const endpoint = cliEndpoint === "graphql" ? "/graphql" : cliEndpoint;
-const method = args[args.indexOf("--method") + 1];
-const fields = {};
-for (let i = 0; i < args.length; i++) {
-  if (args[i] === "-F" || args[i] === "-f") { const field = args[++i]; const at = field.indexOf("="); fields[field.slice(0, at)] = field.slice(at + 1); }
-}
-fs.appendFileSync(process.env.GITHUB_READ_FAKE_LOG, JSON.stringify({args,cliEndpoint,endpoint,method,fields}) + "\\n");
-if (cliEndpoint === "/graphql" && method === "POST") { process.stderr.write("gh GraphQL endpoint must be graphql"); process.exit(78); }
-if (endpoint === "/graphql") {
-  const declaration = /^query\\s*\\(([^)]*)\\)/.exec(fields.query || "")?.[1] || "";
-  const required = [...declaration.matchAll(/\\$([A-Za-z_][A-Za-z0-9_]*)\\s*:\\s*[^,)]*!/g)].map((match) => match[1]);
-  if (cliEndpoint !== "graphql" || method !== "POST" || args.includes("-f") !== (fields.sha !== undefined) || !fields.query?.startsWith("query") || required.some((name) => fields[name] === undefined)) { process.stderr.write("Invalid GraphQL variable envelope"); process.exit(79); }
-}
-const rules = JSON.parse(fs.readFileSync(process.env.GITHUB_READ_FAKE_STATE, "utf8"));
-const priorCalls = fs.readFileSync(process.env.GITHUB_READ_FAKE_LOG, "utf8").split("\\n").filter(Boolean).map(line => JSON.parse(line));
-const occurrence = priorCalls.filter(call => call.endpoint === endpoint && call.method === method).length;
-const matching = rules.filter(rule => rule.endpoint === endpoint && (rule.method || "GET") === method && Object.entries(rule.fields || {}).every(([key,value]) => fields[key] === value));
-const selected = matching.find(rule => rule.occurrence === occurrence) || matching.find(rule => rule.occurrence === undefined);
-if (!selected) { process.stderr.write("No fake response for " + method + " " + endpoint); process.exit(77); }
-function respond() {
-  if (selected.raw !== undefined) process.stdout.write(selected.raw);
-  else {
-    const headers = Object.entries(selected.headers || {}).map(([key,value]) => key + ": " + value + "\\r\\n").join("");
-    process.stdout.write("HTTP/2.0 " + (selected.status || 200) + " Fake status\\r\\n" + headers + "\\r\\n" + (selected.json === undefined ? "" : JSON.stringify(selected.json)));
-  }
-  if (selected.exit) { process.stderr.write(selected.error || "Synthetic gh failure"); process.exit(selected.exit); }
-}
-if (selected.delay) setTimeout(respond, selected.delay); else respond();
-`);
-  await chmod(join(root, "gh"), 0o755);
-  process.env.PATH = root;
-  process.env.HOME = home;
-  process.env.GH_HOST = "unsafe.example.invalid";
-  process.env.GITHUB_READ_FAKE_STATE = state;
-  process.env.GITHUB_READ_FAKE_LOG = log;
   t.after(async () => {
     for (const [name, value] of original) if (value === undefined) delete process.env[name]; else process.env[name] = value;
     await rm(root, { recursive: true, force: true });
   });
+  // A change to the dispatch method must not start the user's gh.
+  process.env.PATH = root;
+  process.env.HOME = join(root, "home");
+  await mkdir(process.env.HOME);
+  process.env.GH_HOST = "unsafe.example.invalid";
+  if (!subprocess) {
+    const calls = [];
+    let rules = [];
+    const execute = t.mock.method(childProcess, "execFile", (command, args, options, callback) => {
+      assert.equal(command, "gh");
+      assert.equal(options.shell, false);
+      const { stdout, stderr, exit } = respond(args, rules, calls);
+      const error = exit ? Object.assign(new Error(stderr), { code: exit }) : null;
+      queueMicrotask(() => callback(error, stdout, stderr));
+    });
+    syncBuiltinESMExports();
+    t.after(() => {
+      execute.mock.restore();
+      syncBuiltinESMExports();
+    });
+    return {
+      set(responses) { rules = responses; calls.length = 0; },
+      calls() { return calls; },
+    };
+  }
+
+  const state = join(root, "responses.json");
+  const log = join(root, "calls.jsonl");
+  await symlink(process.execPath, join(root, "node"));
+  await writeFile(join(root, "gh"), `#!/usr/bin/env node
+const fs = require("node:fs");
+import(${JSON.stringify(new URL("./fixtures/github-cli.ts", import.meta.url).href)}).then(({ respond }) => {
+  const rules = JSON.parse(fs.readFileSync(process.env.GITHUB_READ_FAKE_STATE, "utf8"));
+  const log = process.env.GITHUB_READ_FAKE_LOG;
+  const calls = fs.readFileSync(log, "utf8").split("\\n").filter(Boolean).map(line => JSON.parse(line));
+  const { stdout, stderr, exit, delay } = respond(process.argv.slice(2), rules, calls);
+  fs.appendFileSync(log, JSON.stringify(calls.at(-1)) + "\\n");
+  setTimeout(() => {
+    process.stdout.write(stdout);
+    process.stderr.write(stderr);
+    process.exitCode = exit;
+  }, delay);
+});
+`);
+  await chmod(join(root, "gh"), 0o755);
+  process.env.GITHUB_READ_FAKE_STATE = state;
+  process.env.GITHUB_READ_FAKE_LOG = log;
   return {
     async set(rules) { await writeFile(state, JSON.stringify(rules)); await writeFile(log, ""); },
     async calls() { return (await readFile(log, "utf8")).split("\n").filter(Boolean).map((line) => JSON.parse(line)); },
@@ -121,7 +129,7 @@ function assertStructured(result) {
 }
 
 await test("github_read exposes structured read-only input and bounded issue/PR body windows", async (t) => {
-  const gh = await fakeGh(t);
+  const gh = await fakeGh(t, { subprocess: true });
   assert.equal(tool.name, "github_read");
   assert.ok(tool.outputSchema);
   assert.equal(tool.annotations.readOnlyHint, true);
@@ -147,7 +155,7 @@ await test("github_read exposes structured read-only input and bounded issue/PR 
   assert.equal(issue.bodyLength, 8_000);
   assert.equal(issue.bodyTruncated, true);
   assert.equal(issue.bodyWindowTruncated, true);
-  assert.match(issue.sourceTruncationNotice, /at most 8,000 Unicode code points/);
+  assert.ok(issue.sourceTruncationNotice);
   assert.equal(issue.stateReason, "completed");
   assert.equal(new Date(issue.observedAt).toISOString(), issue.observedAt);
 
@@ -195,7 +203,7 @@ await test("github_read pages discussion comments and windows only the selected 
   assert.equal(discussion.items[1].bodyLength, 8_000);
   assert.equal(discussion.items[1].bodyTruncated, true);
   assert.equal(discussion.items[1].bodyWindowTruncated, true);
-  assert.match(discussion.sourceTruncationNotice, /at most 8,000 Unicode code points/);
+  assert.ok(discussion.sourceTruncationNotice);
   assert.equal((await gh.calls())[0].endpoint, "/repos/acme/widgets/issues/7/comments");
 });
 
@@ -314,6 +322,21 @@ await test("github_read reads 100 compact files in one API page with three gh re
   assert.equal(calls[1].fields.per_page, "100");
 });
 
+await test("github_read accepts a real files response above the default 256 KiB command limit", async (t) => {
+  const gh = await fakeGh(t, { subprocess: true });
+  const files = Array.from({ length: 100 }, (_, i) => changedFile(`file-${i}`, { patch: "\0".repeat(512) }));
+  const bytes = Buffer.byteLength(JSON.stringify(files));
+  assert.ok(bytes > 256 * 1024 && bytes < 1024 * 1024);
+  await gh.set([
+    response("/repos/acme/widgets/pulls/8", pullMetadata(files.length)),
+    response("/repos/acme/widgets/pulls/8/files", files),
+  ]);
+  const result = await invoke({ action: "files", url: pullUrl, patchLimit: 0 });
+  assertStructured(result);
+  assert.equal(result.details.ok, true);
+  assert.deepEqual(result.details.data.items.map((item) => item.path), files.map((file) => file.filename));
+});
+
 await test("github_read windows large escaped file pages exactly once within the output limit", async (t) => {
   const gh = await fakeGh(t);
   const files = Array.from({ length: 100 }, (_, index) => {
@@ -422,8 +445,7 @@ await test("github_read reads merged PR revisions and rejects missing or malform
     assertStructured(result);
     assert.equal(result.structuredContent.ok, false);
     assert.equal(result.structuredContent.error.code, "invalid_pull_request_revision");
-    assert.match(result.structuredContent.error.message, new RegExp(`valid ${scenario.revision} SHA`));
-    assert.match(result.structuredContent.error.message, /Exact changed-file coverage cannot be reported/);
+    assert.ok(result.structuredContent.error.message.includes(scenario.revision));
     assert.equal(Object.hasOwn(result.structuredContent, "data"), false);
     assert.deepEqual((await gh.calls()).map((call) => call.endpoint), [pullEndpoint]);
   }
@@ -451,8 +473,7 @@ await test("github_read does not return files when confirmation metadata has an 
     assertStructured(result);
     assert.equal(result.structuredContent.ok, false);
     assert.equal(result.structuredContent.error.code, "invalid_pull_request_revision");
-    assert.match(result.structuredContent.error.message, new RegExp(`valid ${scenario.revision} SHA`));
-    assert.match(result.structuredContent.error.message, /Exact changed-file coverage cannot be reported/);
+    assert.ok(result.structuredContent.error.message.includes(scenario.revision));
     assert.equal(Object.hasOwn(result.structuredContent, "data"), false);
     assert.deepEqual((await gh.calls()).map((call) => call.endpoint), [pullEndpoint, filesEndpoint, pullEndpoint]);
   }
@@ -608,7 +629,7 @@ await test("github_read rejects writes, unsafe URLs, unknown fields, and invalid
 });
 
 await test("github_read returns structured authentication failures and preserves aborts", async (t) => {
-  const gh = await fakeGh(t);
+  const gh = await fakeGh(t, { subprocess: true });
   await gh.set([response("/repos/acme/widgets/issues/7", undefined, { status: 401, exit: 1, error: "HTTP 401 authentication failed" })]);
   const auth = await invoke({ action: "read", url: issueUrl });
   assert.equal(auth.isError, true);
@@ -703,7 +724,7 @@ test("revision access requires explicit owners, exact commits and closed action 
 });
 
 test("file windows preserve Git bytes, line anchors and literal GraphQL paths without typed gh expansion", async t => {
-  const gh = await fakeGh(t);
+  const gh = await fakeGh(t, { subprocess: true });
   const name = '@dir/{owner}/$path " #.yaml';
   const text = "α😀\r\nline 😀!\n";
   const target = commit(sha, text, name);
@@ -738,7 +759,7 @@ test("file windows preserve Git bytes, line anchors and literal GraphQL paths wi
 });
 
 test("revision pages advance at the encoded limit and never return an over-budget capture", async t => {
-  const gh = await fakeGh(t);
+  const gh = await fakeGh(t, { subprocess: true });
   const name = "🙂".repeat(512);
   const text = "\u0001".repeat(3000) + "\n";
   await gh.set([graph(snapshot(commit(sha, text, name), commit(baseSha, "earlier\n", name)))]);

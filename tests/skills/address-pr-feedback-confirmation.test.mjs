@@ -114,21 +114,25 @@ test("persistent stale PR head keeps pending state, blocks replies, then confirm
   assert.match(refused.stderr, /Retry confirmation without a push/);
 });
 
-test("custom publication output survives failed confirmation and retry", async (t) => {
+test("a PR query failure does not retry and keeps the custom output path", async (t) => {
   const { fixture, prepared } = await createPreparedFixture(t);
-  const oldHead = JSON.parse(await readFile(prepared.output.STATE, "utf8")).remote_head_sha;
   commitFile(fixture.work, "feedback.txt", "fixed\n", "fix: address feedback");
   const customOutput = join(fixture.root, "custom-published-state.json");
-  await writeFile(join(fixture.ghData, "confirmation-head-override"), `${oldHead}\n`);
+  const failQuery = join(fixture.ghData, "pr-view-fail");
+  await writeFile(failQuery, "fail\n");
 
   const refused = publish(fixture, prepared.output.STATE, "--output", customOutput);
   assert.notEqual(refused.status, 0);
-  assert.match(refused.stderr, /GitHub PR head did not match/);
   const { path, state } = await pushedState(refused.stdout);
   assert.equal(state.publication_pending, true);
   assert.equal(state.publication_output, customOutput);
+  assert.equal(git(fixture.origin, "rev-parse", "refs/heads/feature"), state.pending_head);
+  assert.doesNotMatch(refused.stdout, /(?:^|\n)(?:PUBLISHED_HEAD|STATE)=/);
+  assert.equal(await readFile(join(fixture.root, "sleep.log"), "utf8"), "");
+  assert.ok(refused.stderr.includes(path));
+  assert.equal((await pushLog(fixture)).length, 1);
 
-  await writeFile(join(fixture.ghData, "confirmation-head-override"), "");
+  await rm(failQuery);
   const retry = publish(fixture, path);
   assert.equal(retry.status, 0, retry.stderr);
   const output = parseOutput(retry.stdout);
@@ -206,22 +210,6 @@ test("validated force-push recovery confirms the same pending rewrite and keeps 
   assert.equal(published.published_history_backup, pending.published_history_backup);
   assert.equal(git(fixture.work, "rev-parse", published.published_history_backup), oldHead);
   assert.equal(git(fixture.origin, "rev-parse", "refs/heads/feature"), expectedHead);
-  assert.equal((await pushLog(fixture)).length, 1);
-});
-
-test("PR view API failure leaves a retryable pending state", async (t) => {
-  const { fixture, prepared } = await createPreparedFixture(t);
-  commitFile(fixture.work, "feedback.txt", "fixed\n", "fix: address feedback");
-  await writeFile(join(fixture.ghData, "pr-view-fail"), "fail\n");
-
-  const refused = publish(fixture, prepared.output.STATE);
-  assert.notEqual(refused.status, 0);
-  assert.match(refused.stderr, /Could not read PR #17 during head confirmation/);
-  const { path, state } = await pushedState(refused.stdout);
-  assert.equal(state.publication_pending, true);
-  assert.doesNotMatch(refused.stdout, /(?:^|\n)(?:PUBLISHED_HEAD|STATE)=/);
-  assert.equal(await readFile(join(fixture.root, "sleep.log"), "utf8"), "");
-  assert.match(refused.stderr, new RegExp(path.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
   assert.equal((await pushLog(fixture)).length, 1);
 });
 

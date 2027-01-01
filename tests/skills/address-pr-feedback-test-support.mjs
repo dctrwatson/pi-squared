@@ -1,28 +1,16 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { execFileSync, spawnSync } from "node:child_process";
+import { execFileSync } from "node:child_process";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { chmod, cp, mkdtemp, mkdir, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { run } from "./cli-test-support.ts";
 
 const repoRoot = resolve(import.meta.dirname, "../..");
 const skillDir = join(repoRoot, "skills/revise-pr");
 const scripts = join(skillDir, "scripts");
 const realGit = execFileSync("which", ["git"], { encoding: "utf8" }).trim();
-
-function run(command, args, options = {}) {
-  const result = spawnSync(command, args, {
-    cwd: options.cwd,
-    env: options.env ?? process.env,
-    input: options.input,
-    encoding: "utf8",
-  });
-  if (!options.allowFailure && result.status !== 0) {
-    throw new Error(`${command} ${args.join(" ")} failed (${result.status})\nstdout:\n${result.stdout}\nstderr:\n${result.stderr}`);
-  }
-  return result;
-}
 
 function git(cwd, ...args) {
   return execFileSync(realGit, args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
@@ -79,15 +67,14 @@ async function initializeFixture(root) {
   await mkdir(fakeBin);
   await mkdir(ghData);
   await mkdir(posts);
-  git(root, "init", "--bare", origin);
-  git(root, "init", work);
+  git(root, "init", "--bare", "--initial-branch=main", origin);
+  git(root, "init", "--initial-branch=main", work);
   git(work, "config", "user.name", "Test User");
   git(work, "config", "user.email", "test@example.com");
   git(work, "remote", "add", "origin", origin);
   await writeFile(join(work, "README.md"), "base\n");
   git(work, "add", "README.md");
   git(work, "commit", "-m", "initial");
-  git(work, "branch", "-M", "main");
   git(work, "push", "-u", "origin", "main");
   git(work, "checkout", "-b", "feature");
   commitFile(work, "feature.txt", "feature\n", "feat: initial feature");

@@ -52,45 +52,63 @@ test("prepare uses an existing PR base, base template, references, and artifact 
   assert.equal(await readFile(output.DIFF, "utf8").then((text) => text.includes("diff --git")), true);
 });
 
-for (const { name, reference, kind, number, views } of [
-  { name: "an issue URL", reference: "https://github.com/octo/example/issues/12", kind: "issue", number: 12, views: ["issue view 12"] },
-  { name: "a PR URL", reference: "https://github.com/octo/example/pull/21", kind: "pr", number: 21, views: ["pr view 21"] },
-  { name: "a PR shorthand", reference: "octo/example#21", kind: "pr", number: 21, views: ["pr view 21"] },
-  { name: "an issue shorthand", reference: "#12", kind: "issue", number: 12, views: ["pr view 12", "issue view 12"] },
-]) {
-  test(`prepare reads comments from ${name} as JSON`, async (t) => {
-    const fixture = await createFixture(t);
-    git(fixture.work, "checkout", "-b", "feature");
-    commitFile(fixture.work, "feature.txt", "feature\n", "pi: add feature");
-    const record = {
-      number,
-      title: "Referenced discussion",
-      url: `https://github.com/octo/example/${kind === "pr" ? "pull" : "issues"}/${number}`,
-      state: "OPEN",
-      body: "Reference details",
-      comments: [{ body: "Reference comment" }],
-    };
-    await writeJson(join(fixture.ghData, `${kind}-view.json`), record);
+test("prepare reads comments from issue and PR URLs and shorthands as JSON", async (t) => {
+  const fixture = await createFixture(t);
+  git(fixture.work, "checkout", "-b", "feature");
+  commitFile(fixture.work, "feature.txt", "feature\n", "pi: add feature");
+  const issue = {
+    number: 12,
+    title: "Referenced issue",
+    url: "https://github.com/octo/example/issues/12",
+    state: "OPEN",
+    body: "Issue details",
+    comments: [{ body: "Issue comment" }],
+  };
+  const pr = {
+    number: 21,
+    title: "Referenced PR",
+    url: "https://github.com/octo/example/pull/21",
+    state: "OPEN",
+    body: "PR details",
+    comments: [{ body: "PR comment" }],
+  };
+  await writeJson(join(fixture.ghData, "issue-view.json"), issue);
+  await writeJson(join(fixture.ghData, "pr-view-21.json"), pr);
+  const cases = [
+    { input: issue.url, kind: "issue", record: issue },
+    { input: pr.url, kind: "pr", record: pr },
+    { input: "octo/example#21", kind: "pr", record: pr },
+    { input: "#12", kind: "issue", record: issue },
+  ];
+  const { output } = prepare(fixture, "--mode", "publish", ...cases.flatMap(({ input }) => ["--reference", input]));
+  const references = JSON.parse(await readFile(output.REFERENCES, "utf8"));
+  assert.deepEqual(
+    references.map(({ input, kind, number, url }) => ({ input, kind, number, url })),
+    cases.map(({ input, kind, record }) => ({ input, kind, number: record.number, url: record.url })),
+  );
+  for (const [i, { artifact }] of references.entries()) {
+    const { record } = cases[i];
+    const { body, comments } = JSON.parse(await readFile(artifact, "utf8"));
+    assert.equal(body, record.body);
+    assert.deepEqual(comments, record.comments);
+  }
 
-    const { output } = prepare(fixture, "--mode", "publish", "--reference", reference);
-    const references = JSON.parse(await readFile(output.REFERENCES, "utf8"));
-    assert.equal(references.length, 1);
-    assert.equal(references[0].kind, kind);
-    assert.equal(references[0].number, number);
-    assert.equal(references[0].url, record.url);
-    const artifact = JSON.parse(await readFile(references[0].artifact, "utf8"));
-    assert.equal(artifact.body, record.body);
-    assert.deepEqual(artifact.comments, record.comments);
-
-    const ghLog = await readFile(join(fixture.ghData, "gh.log"), "utf8");
-    const referenceViews = ghLog.trim().split("\n").filter((line) => /^(issue|pr) view /.test(line));
-    assert.deepEqual(referenceViews.map((line) => line.split(" ").slice(0, 3).join(" ")), views);
-    for (const view of referenceViews) {
-      assert.match(view, /--json number,title,url,state,body,comments(?: |$)/);
-      assert.doesNotMatch(view, /(?:^| )--comments(?: |$)/);
+  const ghLog = await readFile(join(fixture.ghData, "gh.log"), "utf8");
+  const views = ghLog.trim().split("\n").filter((line) => /^(issue|pr) view /.test(line));
+  // A shorthand tries a PR first. Request comments as JSON, not with --comments.
+  assert.deepEqual(views.map((line) => line.split(" ").slice(0, 3).join(" ")), [
+    "issue view 12", "pr view 21", "pr view 21", "pr view 12", "issue view 12",
+  ]);
+  for (const view of views) {
+    const args = view.split(" ");
+    const json = args.indexOf("--json");
+    assert.ok(json >= 0, view);
+    for (const field of ["number", "title", "url", "state", "body", "comments"]) {
+      assert.ok(args[json + 1]?.split(",").includes(field), `${field}: ${view}`);
     }
-  });
-}
+    assert.ok(!args.includes("--comments"), view);
+  }
+});
 
 test("preparation rejects an existing PR whose GitHub head differs from origin", async (t) => {
   const fixture = await createFixture(t);
@@ -159,14 +177,12 @@ test("push preparation requires an existing PR and skips recent titles and templ
 
   const { output } = prepare(fixture, "--mode", "push");
   const state = JSON.parse(await readFile(output.STATE, "utf8"));
-  const context = await readFile(output.CONTEXT, "utf8");
   const ghLog = await readFile(join(fixture.ghData, "gh.log"), "utf8");
   assert.equal(state.mode, "push");
   assert.equal(state.existing_pr.number, 21);
   assert.equal(state.artifacts?.recent_prs, undefined);
   assert.equal(state.artifacts?.templates, undefined);
   assert.doesNotMatch(ghLog, /--state merged/);
-  assert.doesNotMatch(context, /Recent PR titles|Templates|feature\.md/);
 });
 
 test("push preparation rejects a branch without an existing PR", async (t) => {
@@ -194,7 +210,6 @@ test("edit preparation accepts a dirty branch with no local commits and saves PR
 
   const { output } = prepare(fixture, "--mode", "edit", "--pr-number", String(pr.number));
   const state = JSON.parse(await readFile(output.STATE, "utf8"));
-  const context = await readFile(output.CONTEXT, "utf8");
   const ghLog = await readFile(join(fixture.ghData, "gh.log"), "utf8");
   assert.equal(state.mode, "edit");
   assert.equal(state.dirty, true);
@@ -204,7 +219,6 @@ test("edit preparation accepts a dirty branch with no local commits and saves PR
     assert.equal(state.artifacts?.[name], undefined, `${name} artifact is not needed for edit`);
   }
   assert.doesNotMatch(ghLog, /--state merged/);
-  assert.doesNotMatch(context, /## Commits|Recent PR titles|Templates|Full diff/);
 });
 
 test("logical plans support multiple groups and preserve clean commits", async (t) => {

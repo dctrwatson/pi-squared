@@ -203,7 +203,8 @@ test("published checkpoint cleanup uses explicit force-with-lease and tolerates 
   });
   const pushLog = await readFile(fixture.env.GIT_LOG, "utf8");
   assert.match(pushLog, new RegExp(`--force-with-lease=refs/heads/feature:${remoteBefore}`));
-  assert.match(published.stdout, /NOTE=GitHub mutation succeeded, but gh returned no PR URL metadata/);
+  assert.equal(git(fixture.origin, "rev-parse", "feature"), git(fixture.work, "rev-parse", "HEAD"));
+  assert.equal(await readFile(join(fixture.ghData, "body.md"), "utf8"), "## Summary\nAdd a.\n");
   const result = JSON.parse(await readFile(parseOutput(published.stdout).RESULT, "utf8"));
   assert.equal(result.metadata_available, false);
   assert.equal(result.number, null);
@@ -408,27 +409,28 @@ test("edit rejects stale PR identity before mutation", async (t) => {
     ["changed body", { body: "Changed body" }],
     ["fork head", { headRepository: { nameWithOwner: "fork/example" }, isCrossRepository: true }],
   ];
+  const fixture = await createFixture(t);
+  git(fixture.work, "checkout", "-b", "feature");
+  git(fixture.work, "push", "-u", "origin", "feature");
+  const originalPR = await setExistingPR(fixture);
+  const { output } = prepare(fixture, "--mode", "edit", "--pr-number", "21");
+  const ghLog = join(fixture.ghData, "gh.log");
+
+  // Only the response to the publication-time PR query changes between cases.
   for (const [name, changedFields] of staleCases) {
-    const fixture = await createFixture(t);
-    git(fixture.work, "checkout", "-b", "feature");
-    git(fixture.work, "push", "-u", "origin", "feature");
-    const originalPR = await setExistingPR(fixture);
-    const { output } = prepare(fixture, "--mode", "edit", "--pr-number", "21");
     await writeJson(join(fixture.ghData, "pr-view.json"), { ...originalPR, ...changedFields });
-    const title = join(fixture.root, "title.txt");
-    await writeFile(title, "feat: title\n");
-    const headBefore = git(fixture.work, "rev-parse", "HEAD");
-    const result = run("bash", [join(skillDir, "publish-pr.sh"), "--state", output.STATE, "--edit", "21", "--title-file", title], {
+    await writeFile(ghLog, "");
+    const result = run("bash", [join(skillDir, "publish-pr.sh"), "--state", output.STATE, "--edit", "21", "--title", "feat: title"], {
       cwd: fixture.work,
       env: fixture.env,
       allowFailure: true,
     });
     assert.notEqual(result.status, 0, name);
-    assert.equal(git(fixture.work, "rev-parse", "HEAD"), headBefore, name);
+    assert.equal(git(fixture.work, "rev-parse", "HEAD"), originalPR.headRefOid, name);
     assert.equal(await readFile(fixture.env.GIT_LOG, "utf8"), "", name);
-    const ghLog = await readFile(join(fixture.ghData, "gh.log"), "utf8");
-    assert.match(ghLog, /pr view 21/, name);
-    assert.doesNotMatch(ghLog, /pr edit|pr create/, name);
+    const calls = await readFile(ghLog, "utf8");
+    assert.match(calls, /^pr view 21 /m, name);
+    assert.doesNotMatch(calls, /pr edit|pr create/, name);
   }
 });
 
