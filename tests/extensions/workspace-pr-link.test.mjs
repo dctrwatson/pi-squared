@@ -222,6 +222,70 @@ test("activates the mapped session by either linked PR but not by an unlinked PR
   }
 });
 
+test("PR lookups and divergence prompts leave the mutation lock free and recheck the local tip", async (t) => {
+  const ctx = await fixture({ branch: "feature" });
+  t.after(() => removeRepository(ctx.root));
+  const run = ctx.runner.run.bind(ctx.runner);
+  ctx.runner.run = async (command, args, options) => {
+    if (command === "gh") assert.equal(await ctx.service.git.refOid(ctx.state.mutationLockRef), undefined);
+    return run(command, args, options);
+  };
+  const target = { type: "pr", number: 42 };
+  await link(ctx, target, appendMetadata(ctx.sessions, ctx.record, []));
+  const calls = [];
+  const options = { parallel: false, currentSession: ctx.record.session, switchSession: switcher(calls) };
+  await ctx.service.activate(target, options);
+  assert.deepEqual(calls, []);
+  git(ctx.root, "commit", "--allow-empty", "-m", "local change");
+  let changed;
+  await assert.rejects(ctx.service.activate(target, {
+    ...options,
+    resolvePullRequestDivergence: async () => {
+      await ctx.state.withMutationLock(async () => {
+        git(ctx.root, "commit", "--allow-empty", "-m", "changed during prompt");
+        changed = git(ctx.root, "rev-parse", "HEAD");
+      });
+      return "reset";
+    },
+  }));
+  assert.equal(git(ctx.root, "rev-parse", "HEAD"), changed);
+  assert.deepEqual(calls, []);
+  await ctx.service.activate(target, { ...options, resolvePullRequestDivergence: async () => "reset" });
+  assert.equal(git(ctx.root, "rev-parse", "HEAD"), ctx.head);
+  assert.deepEqual(calls, []);
+  assert.equal((await ctx.state.readLease(ctx.record.session)).pid, process.pid);
+});
+
+test("a failed repository lookup is retryable and an explicit verified link upgrades a saved reference", async (t) => {
+  const ctx = await fixture({ branch: "feature" });
+  t.after(() => removeRepository(ctx.root));
+  const run = ctx.runner.run.bind(ctx.runner);
+  let offline = true;
+  ctx.runner.run = async (command, args, options) => {
+    if (offline && command === "gh" && args[0] === "repo") return { code: 1, stdout: "", stderr: "HTTP 502" };
+    return run(command, args, options);
+  };
+  const target = { type: "pr", number: 42, url: "https://github.com/owner/repo/pull/42" };
+  const entries = [];
+  const append = appendMetadata(ctx.sessions, ctx.record, entries);
+  await assert.rejects(link(ctx, target, append));
+  assert.equal((await ctx.state.getWorkspace(ctx.branch)).prs, undefined);
+  assert.deepEqual(entries, []);
+  offline = false;
+  const tracked = await link(ctx, target, append);
+  assert.equal(tracked.pr.headRef, ctx.branch);
+  ctx.prOverrides.set(43, { headRepository: null });
+  const other = { type: "pr", number: 43 };
+  assert.equal((await link(ctx, other, append)).pr.referenceOnly, true);
+  ctx.prOverrides.clear();
+  const upgraded = await link(ctx, other, append);
+  assert.equal(upgraded.pr.headRef, ctx.branch);
+  assert.deepEqual((await ctx.state.getWorkspace(ctx.branch)).prs, [tracked.pr, upgraded.pr]);
+  ctx.prOverrides.set(43, { headRepository: null });
+  assert.deepEqual(await link(ctx, other, append), upgraded);
+  assert.equal(entries.length, 3);
+});
+
 test("links other branches, forks, and unavailable heads as references", async (t) => {
   for (const [name, pr] of [
     ["other head branch", { headRefName: "other-branch" }],

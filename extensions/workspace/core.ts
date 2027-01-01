@@ -69,6 +69,14 @@ interface ListingChecks {
   checkoutBranches: Map<string, string>;
 }
 
+interface PullRequestUpdate {
+  session: string;
+  cwd: string;
+  localOid: string;
+  remoteOid: string;
+  choice: "keep-local" | "fast-forward" | "reset";
+}
+
 interface BranchMutation {
   branch: string;
   oldOid: string;
@@ -311,16 +319,15 @@ export class WorkspaceService {
     return new WorkspaceState(this.git, paths.commonDir, paths.primaryCwd, paths.currentCwd);
   }
 
-  private async githubRepository(required: boolean): Promise<string | undefined> {
+  private async githubRepository(): Promise<string> {
     const baseResult = await this.git.runner.run("gh", ["repo", "view", "--json", "nameWithOwner"], {
       cwd: this.git.cwd,
     });
     if (baseResult.code !== 0) {
-      if (!required) return undefined;
       throw new WorkspaceError(`gh repo view failed: ${(baseResult.stderr || baseResult.stdout).trim().slice(0, 300)}`);
     }
     const baseRepository = repositoryName(this.parseGhJson(baseResult.stdout, "gh repo view"));
-    if (!baseRepository && required) throw new WorkspaceError("gh repo view returned no repository identity");
+    if (!baseRepository) throw new WorkspaceError("gh repo view returned no repository identity");
     return baseRepository;
   }
 
@@ -376,7 +383,7 @@ export class WorkspaceService {
   }
 
   async pullRequest(target: Extract<WorkspaceTarget, { type: "pr" }>): Promise<PullRequestDetails> {
-    const baseRepository = await this.githubRepository(true);
+    const baseRepository = await this.githubRepository();
     const detail = await this.lookupPullRequest(target);
     if (!baseRepository || !sameRepository(detail.baseRepository, baseRepository)) {
       throw new WorkspaceError("Pull request does not belong to this repository");
@@ -392,7 +399,8 @@ export class WorkspaceService {
     const detail = await this.lookupPullRequest(target);
     const canTrack =
       !detail.referenceOnly && detail.branch === branch && sameRepository(detail.baseRepository, detail.headRepository);
-    const localRepository = !target.url || canTrack ? await this.githubRepository(!target.url) : undefined;
+    // A failed repository lookup is not proof that the PR belongs to another repository.
+    const localRepository = !target.url || canTrack ? await this.githubRepository() : undefined;
     const sameBase = localRepository !== undefined && sameRepository(detail.baseRepository, localRepository);
     if (!target.url && !sameBase) throw new WorkspaceError("Pull request does not belong to this repository");
     if (canTrack && sameBase) return this.pullRequestIdentity(detail);
@@ -405,51 +413,54 @@ export class WorkspaceService {
     appendMetadata: (metadata: WorkspaceMetadata) => void,
   ): Promise<{ branch: string; pr: PullRequest }> {
     const state = await this.state();
-    return state.withMutationLock(async () => {
-      const validateBinding = async (): Promise<{ record: WorkspaceRecord; cwd: string }> => {
-        const paths = await this.git.paths();
-        const cwd = await canonicalPath(paths.currentCwd);
-        const branch = await this.git.branch(cwd);
-        if (branch !== binding.branch)
-          throw new WorkspaceError("The current workspace branch changed before its pull request was linked");
-        const record = await state.getWorkspace(binding.branch);
-        if (!record || resolve(record.session) !== resolve(binding.session) || !(await samePath(record.cwd, cwd))) {
-          throw new WorkspaceError("The active session does not match the current workspace binding");
-        }
-        if (!(await this.recordIsValid(record, state))) {
-          throw new WorkspaceError("The current workspace binding is not valid");
-        }
-        const lease = await state.readLease(record.session);
-        if (
-          !lease ||
-          lease.version !== 1 ||
-          lease.repository !== state.commonDir ||
-          lease.branch !== binding.branch ||
-          lease.session !== record.session ||
-          lease.pid !== process.pid ||
-          lease.hostname !== hostname() ||
-          !(await state.processIsLive(lease))
-        ) {
-          throw new WorkspaceError("The current process does not own the active workspace lease");
-        }
-        return { record, cwd };
-      };
+    const validateBinding = async (): Promise<{ record: WorkspaceRecord; cwd: string }> => {
+      const paths = await this.git.paths();
+      const cwd = await canonicalPath(paths.currentCwd);
+      const branch = await this.git.branch(cwd);
+      if (branch !== binding.branch)
+        throw new WorkspaceError("The current workspace branch changed before its pull request was linked");
+      const config = await state.readWorkspaceConfig();
+      const snapshot = await state.getWorkspaceSnapshot(branch, config);
+      const record = snapshot?.record;
+      if (!record || resolve(record.session) !== resolve(binding.session) || !(await samePath(record.cwd, cwd))) {
+        throw new WorkspaceError("The active session does not match the current workspace binding");
+      }
+      if (!(await this.recordIsValid(record, state, snapshot))) {
+        throw new WorkspaceError("The current workspace binding is not valid");
+      }
+      const lease = await state.readLease(record.session);
+      if (
+        !lease ||
+        lease.version !== 1 ||
+        lease.repository !== state.commonDir ||
+        lease.branch !== binding.branch ||
+        lease.session !== record.session ||
+        lease.pid !== process.pid ||
+        lease.hostname !== hostname() ||
+        !(await state.processIsLive(lease))
+      ) {
+        throw new WorkspaceError("The current process does not own the active workspace lease");
+      }
+      return { record, cwd };
+    };
 
-      const initial = await validateBinding();
-      const pr = await this.pullRequestForLink(target, binding.branch);
+    const initial = await validateBinding();
+    const pr = await this.pullRequestForLink(target, binding.branch);
+    return state.withMutationLock(async () => {
       const current = await validateBinding();
       if (current.cwd !== initial.cwd)
         throw new WorkspaceError("The current workspace changed before its pull request was linked");
       const prs = current.record.prs ?? [];
       const existing = prs.find((linked) => sameUrl(linked.url, pr.url));
       const result = { branch: binding.branch, pr };
-      // A reference does not replace a tracked link or become one on retry.
-      if (existing && (existing.referenceOnly || pr.referenceOnly)) return { ...result, pr: existing };
-      if (existing && !samePullRequest(existing, pr)) {
+      // Only an explicit link with a verified head can upgrade a reference. Never downgrade a tracked link.
+      if (existing && pr.referenceOnly) return { ...result, pr: existing };
+      if (existing && !existing.referenceOnly && !samePullRequest(existing, pr)) {
         throw new WorkspaceError(`Pull request #${pr.number} does not match its saved link`);
       }
       if (
         existing &&
+        !existing.referenceOnly &&
         !pr.referenceOnly &&
         existing.url === pr.url &&
         existing.baseRepository === pr.baseRepository &&
@@ -880,7 +891,7 @@ export class WorkspaceService {
         const tip = await this.git.localBranchOid(branch);
         if (!tip) throw new WorkspaceError("local branch is missing");
         // Do not hold the repository lock during network calls. A reference cannot authorize checkout removal.
-        repository ??= this.githubRepository(true);
+        repository ??= this.githubRepository();
         const local = await repository;
         let mergedTip = false;
         for (const pr of tracked) {
@@ -1314,13 +1325,14 @@ export class WorkspaceService {
   }
 
   async activate(target: WorkspaceTarget | { type: "current" }, options: ActivationOptions): Promise<Activation> {
+    if (options.expectedSession && target.type !== "branch") {
+      throw new WorkspaceError("Expected session requires an explicit local branch target");
+    }
     const repository = await this.git.paths();
     const state = await this.state(repository);
+    const detail = target.type === "pr" ? await this.pullRequest(target) : undefined;
+    const update = detail ? await this.planPullRequestUpdate(state, detail, options) : undefined;
     return state.withMutationLock(async () => {
-      if (options.expectedSession && target.type !== "branch") {
-        throw new WorkspaceError("Expected session requires an explicit local branch target");
-      }
-      const detail = target.type === "pr" ? await this.pullRequest(target) : undefined;
       // A concurrent command can switch branches before we get the lock. Resolve --current under the lock.
       const [worktrees, config] = await Promise.all([this.git.worktrees(), state.readWorkspaceConfig()]);
       if (worktrees[0]?.cwd !== repository.primaryCwd) throw new WorkspaceError("The primary checkout changed");
@@ -1364,7 +1376,17 @@ export class WorkspaceService {
       if (pr && existing && !existing.prs?.some((linked) => isPullRequest(linked) && samePullRequest(linked, pr))) {
         throw new WorkspaceError(`Pull request #${pr.number} is not linked to workspace ${branch}`);
       }
-      const trustedPullRequest = Boolean(pr && existing && (await this.recordIsValid(existing, state)));
+      const trustedPullRequest = Boolean(pr && existing && (await this.recordIsValid(existing, state, binding)));
+      if (
+        detail &&
+        (trustedPullRequest !== Boolean(update) ||
+          (update &&
+            (existing?.session !== update.session ||
+              existing.cwd !== update.cwd ||
+              (await this.git.localBranchOid(branch)) !== update.localOid)))
+      ) {
+        throw new WorkspaceError("The pull request workspace changed during lookup. Retry the command.");
+      }
       const ownerPid = options.leasePid ?? process.pid;
       const lease = existing ? await state.readLease(existing.session) : undefined;
       const ownLease = lease?.pid === ownerPid && lease.hostname === hostname() && lease.session === existing?.session;
@@ -1408,8 +1430,8 @@ export class WorkspaceService {
       // The network or the mutation lock can outlast the idle check in the UI.
       options.validateIdle?.();
       try {
-        if (trustedPullRequest && detail && existing) {
-          await this.resolvePullRequestDivergence(branch, detail, existing, options, rollback);
+        if (update && update.choice !== "keep-local") {
+          await this.applyPullRequestUpdate(branch, update, paths, rollback);
         }
         const activation = await this.prepareActivationBranch(
           state,
@@ -1523,26 +1545,34 @@ export class WorkspaceService {
     };
   }
 
-  private async resolvePullRequestDivergence(
-    branch: string,
+  // The network and the user can take arbitrary time. Check this plan again under the mutation lock.
+  private async planPullRequestUpdate(
+    state: WorkspaceState,
     detail: PullRequestDetails,
-    existing: WorkspaceRecord,
     options: ActivationOptions,
-    rollback: Rollback,
-  ): Promise<void> {
+  ): Promise<PullRequestUpdate | undefined> {
+    const { branch, headOid: remoteOid } = detail;
+    const snapshot = await state.getWorkspaceSnapshot(branch, await state.readWorkspaceConfig());
+    if (
+      !snapshot ||
+      !snapshot.record.prs?.some((pr) => samePullRequest(pr, detail)) ||
+      !(await this.recordIsValid(snapshot.record, state, snapshot))
+    )
+      return undefined;
+    const { session, cwd } = snapshot.record;
     const localOid = await this.git.localBranchOid(branch);
-    const remoteOid = detail.headOid;
     if (!localOid || !remoteOid) throw new WorkspaceError("Trusted pull request branch has no commit");
-    if (localOid === remoteOid) return;
-    if (!(await this.git.hasCommit(remoteOid))) {
-      await this.git.fetchCommit(`https://github.com/${detail.headRepository}.git`, remoteOid);
-    }
-    const canFastForward = await this.git.isAncestor(localOid, remoteOid);
+    const plan = { session, cwd, localOid, remoteOid };
+    if (localOid === remoteOid) return { ...plan, choice: "keep-local" };
     if (!options.resolvePullRequestDivergence) {
       throw new WorkspaceError(
         `Pull request #${detail.number} differs from the local branch. Run /ws #${detail.number} in Pi to choose an update.`,
       );
     }
+    if (!(await this.git.hasCommit(remoteOid))) {
+      await this.git.fetchCommit(`https://github.com/${detail.headRepository}.git`, remoteOid);
+    }
+    const canFastForward = await this.git.isAncestor(localOid, remoteOid);
     const choice = await options.resolvePullRequestDivergence({
       branch,
       number: detail.number,
@@ -1552,29 +1582,44 @@ export class WorkspaceService {
       canFastForward,
     });
     if (choice === "cancel") throw new WorkspaceError("Pull request activation was cancelled");
-    if (choice === "keep-local") return;
+    if (choice === "keep-local") return { ...plan, choice };
     if (choice === "fast-forward" && !canFastForward) {
       throw new WorkspaceError("The local pull request branch cannot fast-forward to the remote head");
     }
     if (choice !== "fast-forward" && choice !== "reset") {
       throw new WorkspaceError("Pull request update choice is invalid");
     }
-    await this.git.assertClean(existing.cwd);
+    return { ...plan, choice };
+  }
+
+  private async applyPullRequestUpdate(
+    branch: string,
+    update: PullRequestUpdate,
+    paths: RepositoryPaths,
+    rollback: Rollback,
+  ): Promise<void> {
+    const { cwd, localOid, remoteOid, choice } = update;
+    const checkout = paths.worktrees.find((entry) => entry.branch === branch);
+    if (checkout && !(await samePath(checkout.cwd, cwd))) {
+      throw new WorkspaceError("The pull request branch is now checked out in another worktree");
+    }
+    await this.git.assertClean(cwd);
     if (choice === "reset") {
       const recovery = `refs/pi-workspace/recovery/${stableHash(branch, 32)}/${Date.now()}-${randomUUID()}`;
       if (!(await this.git.updateRef(recovery, localOid, "0".repeat(localOid.length)))) {
         throw new WorkspaceError("Could not create a pull request recovery ref");
       }
     }
-    const checkedOut = (await this.git.branch(existing.cwd)) === branch;
-    if (checkedOut) {
-      if (choice === "fast-forward") await this.git.fastForward(existing.cwd, remoteOid);
-      else await this.git.resetHard(existing.cwd, remoteOid);
-      rollback.branchMutation = { branch, oldOid: localOid, newOid: remoteOid };
+    if (checkout) {
+      if ((await this.git.branch(cwd)) !== branch || (await this.git.branchOid(cwd)) !== localOid) {
+        throw new WorkspaceError("The checkout changed before the pull request update");
+      }
+      if (choice === "fast-forward") await this.git.fastForward(cwd, remoteOid);
+      else await this.git.resetHard(cwd, remoteOid);
     } else {
       await this.git.updateBranch(branch, remoteOid, localOid);
-      rollback.branchMutation = { branch, oldOid: localOid, newOid: remoteOid };
     }
+    rollback.branchMutation = { branch, oldOid: localOid, newOid: remoteOid };
   }
 
   private async sessionForWorkspace(
