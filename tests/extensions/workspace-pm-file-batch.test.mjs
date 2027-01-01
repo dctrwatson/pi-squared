@@ -2,7 +2,7 @@ import { link, symlink } from "node:fs/promises";
 import { createEventBus } from "../../node_modules/@earendil-works/pi-coding-agent/dist/core/event-bus.js";
 import { createAgentToolsExtension } from "../../extensions/agent-tools/index.ts";
 import {
-  test, assert, dirname, join, readFile, rm, writeFile,
+  test, assert, dirname, join, readFile, realpath, rm, writeFile,
   FakeSessions, git, repository, removeRepository, switcher, WorkspaceService, workspaceExtension,
 } from "./workspace-test-support.mjs";
 
@@ -48,6 +48,11 @@ async function setup(t, linked = false) {
     root, cwd, ctx, alias, pm,
     start: async () => handlers.get("session_start")({ reason: "startup" }, ctx),
     shutdown: async () => handlers.get("session_shutdown")({ reason: "quit" }, ctx),
+    prompt(cwd) {
+      const systemPromptOptions = { cwd, sections: {} };
+      handlers.get("before_agent_start")({ systemPromptOptions }, { ...ctx, cwd });
+      return systemPromptOptions.sections.workspace;
+    },
     run: async (name, input, context = ctx) => {
       const tool = tools.get(name);
       const result = await tool.execute("batch", tool.prepareArguments(input), undefined, undefined, context);
@@ -59,8 +64,12 @@ async function setup(t, linked = false) {
 
 for (const linked of [false, true]) {
   test(`PM batches work in an active managed workspace (${linked ? "linked" : "local"} PM)`, async (t) => {
-    const { cwd, pm, start, run } = await setup(t, linked);
+    const { root, cwd, pm, start, run, prompt } = await setup(t, linked);
     await start();
+    // The prompt must supply the canonical PM path even when the turn uses a different cwd.
+    const canonicalPm = JSON.stringify(await realpath(pm));
+    assert.ok(prompt(cwd).includes(canonicalPm));
+    assert.ok(prompt(root).includes(canonicalPm));
     const files = [
       { path: "source.txt", content: "source before\n" },
       { path: "../pm/plans/task.txt", content: "PM before\n" },

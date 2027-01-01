@@ -44,6 +44,16 @@ test("workspace PM skill loads through native discovery", () => {
   assert.equal(skills[0].filePath, WORKSPACE_PM_SKILL_PATH);
 });
 
+test("package skill discovery exposes delegation without enabling workspace PM", () => {
+  const dir = resolve("skills");
+  const { skills, diagnostics } = loadSkillsFromDir({ dir, source: "path" });
+  assert.deepEqual(diagnostics, []);
+  const delegate = skills.find(({ name }) => name === "delegate-implementation");
+  assert.equal(delegate.filePath, join(dir, "delegate-implementation", "SKILL.md"));
+  assert.ok(delegate.description.length > 0);
+  assert.equal(skills.some(({ name }) => name === "workspace-pm"), false);
+});
+
 test("primary branch round trips resume the mapped central session", async () => {
   const root = await repository();
   try {
@@ -348,8 +358,9 @@ test("an active managed workspace appends stable guidance and exposes PM", async
     assert.equal(beforeAgentStart(promptEvent, ctx), undefined);
     const guidance = promptEvent.systemPromptOptions.sections.workspace;
     assert.equal(typeof guidance, "string");
-    // These are resource references, not the surrounding guidance prose.
-    assert.ok(guidance.includes("../pm"));
+    // The prompt must give the canonical PM path for tools that read it.
+    const pm = await realpath(join(dirname(created.record.cwd), "pm"));
+    assert.ok(guidance.includes(JSON.stringify(pm)));
     assert.ok(guidance.includes("workspace-pm"));
     assert.equal(promptEvent.systemPrompt, "Pi base\n\nUser addendum");
     assert.equal(promptEvent.systemPromptOptions.sections.earlier, "Earlier extension");

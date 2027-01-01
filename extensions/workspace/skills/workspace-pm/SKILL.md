@@ -1,26 +1,31 @@
 ---
 name: workspace-pm
-description: Use when work depends on or changes durable workspace records, or when you delegate implementation through PR merge.
+description: Save and retrieve working context across phases, compactions, and handoffs for the current workspace goal.
 ---
 
 # Workspace PM
 
-Use the `Active workspace PM` path for reads and Git commands. It is a separate Git repository. In an adopted worktree, `../pm/` is a batch tool alias only. This skill grants no write, commit, or lifecycle authority. Use one assigned PM writer. Read-only and source-only helpers propose updates to the parent. The parent integrates durable findings.
+Use PM as temporary working memory until the goal is complete. PM is a separate Git repository. This skill grants no authority to write, commit, or delete files.
 
-- Before work that depends on records, read the PM `README.md` if present and the relevant records together. Reuse them until they change.
-- At a milestone, review round, or handoff, record changes to requirements, plans, tasks, status, decisions and rationale, or research. Skip routine progress. Link to commits and PRs instead of copying their contents. Save blockers, decisions, and open risks before a pause or handoff.
-- Prefer one existing record. Add a short Markdown file only when necessary. From the source root, batch related `edit` or `write` operations with `../pm/<file>` paths.
-- Review the PM diff once per checkpoint. When authorized, commit owned PM changes together, separately from source. Otherwise report them to the parent.
-- Keep code and deliverable documentation in the source repository. Do not store transient reasoning, conversations, logs, or secrets in PM.
+## Preserve working context across phases
 
-## Delegated implementation
+- Before you change focus, save findings you will need again if they would be costly to reconstruct. Do not wait for compaction. Include relevant evidence, decisions and reasons, or dependencies between PRs. Record what failed and what would justify another attempt.
+- Prefer one note with descriptive headings. If you need several notes, use `README.md` as a short index. Edit the affected sections instead of rewriting the note.
+- At milestones, review rounds, and handoffs, update the plan and open tasks if they changed. Link commits and PRs. Skip routine progress logs.
+- In a handoff, include the goal, user constraints, unfinished work, key failures, blockers, risks, and next step. Verify that the PM section contains the supporting details. Then cite the file and heading instead of repeating those details. If you cannot verify the section, include the essential details.
+- Before you finish, preserve lasting requirements and decisions in code, tests, documentation, or commit history in the source repository. Deliverables must not depend on PM.
 
-When you manage implementation through subagents:
+## Recover missing context
 
-- Use one task-lifetime implementation subagent for each context-bounded task.
-- Retain that subagent until every PR from the task is merged. Do not stop it after initial validation, independent review, PR creation, or approval.
-- Keep retained implementers idle when they have no current work. Idle subagents do not use the four concurrent work slots.
-- Route accepted findings from independent reviewers and PR reviewers to the same implementation subagent. Reuse it for fixes and follow-up validation.
-- Stop it before merge only when the user explicitly ends the task, approves a replacement, or accepts a final non-merge disposition for every associated PR.
-- Keep independent reviewers separate from the implementation subagent. The manager owns feedback dispositions and directs accepted fixes.
-- In the task or handoff, summarize each PR feedback round once. Include dispositions, fixes, validation, and open items. Record changes to the implementation subagent's assignment and lifecycle.
+Pi's summary can omit findings and PM references. Do not reload notes just because a summary is present.
+
+- After compaction or resume, read only the sections you need for the next step. If a reference is missing or stale, check the index or search PM by topic before you repeat an investigation.
+- Verify facts that can change against the current source, Git, or PR state. Do not infer permission from PM notes. If the scope is unclear, check the user's instructions or ask.
+
+## Work with PM
+
+- Use the absolute `Active workspace PM` path for reads, Git, and single-file calls.
+- By default, the parent writes PM. Helpers send findings to the parent. If you assign another writer, give that writer the absolute PM path. Standard subagents cannot use the batch alias. Use only one writer at a time.
+- From the active source root, batch related changes with `../pm/<file>` in `write({ files: [...] })` or `edit({ edits: [...] })`. One entry is a batch. Never use the alias in a top-level `path` or after a directory change.
+- Check PM Git status, staged and unstaged changes, and the contents of new files. If authorized, commit only your PM changes together, separately from source. Otherwise, tell the parent or user which files remain uncommitted. Uncommitted PM changes block `piw prune`.
+- Do not store conversations, transient reasoning, logs, or secrets in PM.

@@ -1,6 +1,6 @@
 # Workspace extension
 
-Use this extension to bind a Git branch to one Pi session. Use `piw new <branch>` to start a workspace, or run `/ws adopt` in an existing linked worktree. Both give you a session lease, GitHub PR links, and a separate Git repository for project records (PM).
+Use this extension to bind a Git branch to one Pi session. Use `piw new <branch>` to start a workspace, or run `/ws adopt` in an existing linked worktree. Both give you a session lease, GitHub PR links, and a separate Git repository for the current goal's working context (PM).
 
 Install this package as a global Pi package. Put `bin/piw` on your `PATH`. The launcher requires the workspace extension.
 
@@ -77,9 +77,15 @@ A PR that uses the workspace branch as its head in the same repository becomes a
 
 When Pi owns a valid workspace, the extension appends stable coding guidance to the incoming system prompt. It limits work to agreed repositories, checkouts, and scope. A prepared workspace or tool access does not expand authority. It requires repository guidance and Git status before edits, protection for unrelated work, focused context retrieval, validation that meets repository requirements and fits the change, and reports of verified results and limits. It does not include a live branch, HEAD, Git status, assignment, time, or PM content. Plain Pi sessions receive no workspace guidance. Workspaces with PM expose the `workspace-pm` skill and the `Active workspace PM` path. After adoption, the model can load the skill on the next turn. Pi adds the native `/skill:workspace-pm` command at the next resource discovery.
 
-The `workspace-pm` skill groups related updates at milestones, review rounds, and handoffs. It does not require a progress log. Save decisions, blockers, and unresolved risks before you pause or transfer work.
+Before you change focus, use the [workspace-pm skill](skills/workspace-pm/SKILL.md) to save findings that would be costly to reconstruct. In a handoff, cite the file and heading after you verify the section. The skill does not require a progress log or a file for each task.
 
-With `agent-tools` loaded, batch `edit` and `write` accept `../pm/<file>` from the active workspace's source directory. In an adopted checkout this is a tool alias, not a filesystem path. Use the `Active workspace PM` path for `read`, shell commands, and Git. See [batch path rules](../../docs/file-tools.md#batch-paths-and-commit-rules).
+PM helps the agent recover information. It does not change Pi's compaction process. Saving a note does not free space in the active context. Pi can keep a recent `write` call in full after compaction. The native summarizer uses its own instructions and does not look up PM notes. Its summary can omit both findings and file references.
+
+If the next step needs information missing after compaction or resume, read the relevant PM section. If the summary has no reference, search the notes by topic before you repeat an investigation.
+
+PM serves only the current goal. Put information that must outlast the goal in the source repository. The parent normally writes PM. The [delegate-implementation skill](../../skills/delegate-implementation/SKILL.md) covers implementation subagents through PR merge, with or without PM.
+
+Use the absolute `Active workspace PM` path for `read`, Git, shell commands, and single-file calls. It stays valid after you change the working directory. With `agent-tools` loaded, batch `edit` and `write` accept `../pm/<file>` only from the active workspace's source root. In an adopted checkout this prefix is a batch alias, not a filesystem path. Standard subagents do not have this alias. See [batch path rules](../../docs/file-tools.md#batch-paths-and-commit-rules).
 
 ## Launcher
 
@@ -170,7 +176,7 @@ The extension stores workspace bindings and labels in shared local Git config:
 - `branch.<branch>.pi-workspace-id` identifies a worktree that Pi created or that you adopted.
 - `pi-workspace.last` is the last branch name.
 
-Session headers and `pi-workspace` custom session metadata contain the detailed workspace validation data. Labels are branch config, not branch identity. Git branch rename moves branch-scoped config, including labels. Clearing a label removes its config value. `piw describe` and `/ws describe` update labels only; they do not launch or switch Pi, change a session name, or alter leases or sessions. Lease names use the central session path, so a rename keeps its live lease. New managed worktrees are at `<git-common-dir>/pi-workspaces/<12-character-branch-hash>/src`. The extension initializes an empty Git repository at the sibling `pm` path for durable project records. When `create_workspace` gets `pm`, that sibling path is a symlink to the specified existing PM worktree. While its workspace is active, the `workspace-pm` skill is available for plans, tasks, decisions, and related records. New workspaces need no Git exclude entry. Lease files remain below `<git-common-dir>/pi-workspaces/.state`. A private Git ref provides the operation lock.
+Session headers and `pi-workspace` custom session metadata contain the detailed workspace validation data. Labels are branch config, not branch identity. Git branch rename moves branch-scoped config, including labels. Clearing a label removes its config value. `piw describe` and `/ws describe` update labels only; they do not launch or switch Pi, change a session name, or alter leases or sessions. Lease names use the central session path, so a rename keeps its live lease. New managed worktrees are at `<git-common-dir>/pi-workspaces/<12-character-branch-hash>/src`. The extension initializes an empty Git repository at the sibling `pm` path for temporary working notes. When `create_workspace` gets `pm`, that sibling path is a symlink to the specified existing PM worktree. While its workspace is active, the `workspace-pm` skill is available for plans, tasks, decisions, and related records. New workspaces need no Git exclude entry. Lease files remain below `<git-common-dir>/pi-workspaces/.state`. A private Git ref provides the operation lock.
 
 Adoption puts PM in `<git-common-dir>/pi-workspaces/pm/<workspace-id>`. It does not use or change a sibling `pm` directory. Pi records the ID in the worktree's Git administration directory and in branch config. A replacement worktree at the same path does not inherit the ID. A plain Pi session with this extension in an existing workspace protects the checkout from pruning without taking its session lease.
 

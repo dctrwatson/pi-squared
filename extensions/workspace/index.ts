@@ -791,8 +791,7 @@ export default function workspaceExtension(pi: ExtensionAPI, options: WorkspaceE
     }
     let pmGuidance = "";
     if (pmRoot) {
-      const path = pmRoot.alias === join(dirname(pmRoot.source), "pm") ? "`../pm`" : JSON.stringify(pmRoot.root);
-      pmGuidance = `\n\nActive workspace PM: ${path}. Load \`workspace-pm\` for durable project records.`;
+      pmGuidance = `\n\nActive workspace PM: ${JSON.stringify(pmRoot.root)}. Load \`workspace-pm\` to save or recover working context.`;
     }
     event.systemPromptOptions.sections.workspace = `${WORKSPACE_PROMPT_GUIDANCE}${pmGuidance}`;
   });
