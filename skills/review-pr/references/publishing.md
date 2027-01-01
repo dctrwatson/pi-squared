@@ -21,9 +21,18 @@ Replies, thread resolution, CI triggers, and merges need separate authorization.
 Load `writing-style` if available. Apply the user's selections, exclusions, and tone. Keep requested non-blocking
 comments with an approval. Do not include private session notes or restricted information.
 
-By default, put a short signature in italics on the last line of the review or standalone reply body. Leave a blank
-line before it. Match the signature to the agent's contribution, for example, `*— Reviewed by an agent*` or
-`*— Response by an agent*`. Sign the review once, not each inline comment.
+By default, sign each review once, not each inline comment. Sign each standalone reply separately. Put the
+signature in italics on the last line of the body. Leave a blank line before it.
+
+Choose the signature for each review pass or reply. Check it again before posting. Permission to post alone
+does not imply supervision or direction.
+
+| Signature | When to use it |
+|---|---|
+| `*— Automated agent review*` | No human checked this review pass. |
+| `*— Supervised agent review*` | The user checked the overall findings and direction of this pass. |
+| `*— Automated agent reply*` | The agent answered the thread without user direction on what to say. |
+| `*— Directed agent reply*` | The user shaped the answer or stance. |
 
 Prefer one inline comment per issue. Describe the condition and its effect. Ask a question when the intent is unclear.
 Suggest a fix only when the evidence supports it. Put cross-file concerns and findings without a valid diff line in
