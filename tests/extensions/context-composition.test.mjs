@@ -129,9 +129,10 @@ ${skillBody}
     }
   }
 
-  const sharedProcessStatusGuideline = registration.tools.get("git").promptGuidelines[0];
-  assert.equal(sharedProcessStatusGuideline, registration.tools.get("gh").promptGuidelines[0]);
-  assert.equal(occurrences(prompt, sharedProcessStatusGuideline), 1, "shared Git/GH guidance is deduplicated");
+  // The loop above checks that Pi emits each shared guideline only once.
+  const gitRules = registration.tools.get("git").promptGuidelines;
+  const ghRules = registration.tools.get("gh").promptGuidelines;
+  assert.ok(gitRules.some((rule) => ghRules.includes(rule)), "git and gh supply shared guidance");
 
   for (const [name, tool] of registration.tools) {
     if (selectedTools.includes(name)) continue;

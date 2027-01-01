@@ -91,7 +91,9 @@ async function fixture(t, { mode = "print", tools, extraTools = [], beforeRefres
   function response(message) {
     return (context) => {
       const current = getCurrentSystemMessage(context.messages);
-      captures.push({ names: current.toolsAdded?.map((tool) => tool.name) ?? [], text: getSystemMessageText(current), current });
+      const names = current.toolsAdded?.map((tool) => tool.name) ?? [];
+      const definitions = names.map((name) => session.getToolDefinition(name));
+      captures.push({ names, definitions, text: getSystemMessageText(current) });
       return message;
     };
   }
@@ -102,6 +104,12 @@ function hasDeclaration(capture, name, expected) {
 }
 function hasMetadata(capture, tool, expected) {
   assert.equal(capture.text.includes(`- ${tool.name}: ${tool.promptSnippet}`), expected, `${tool.name} snippet`);
+  // A visible tool can also supply a hidden tool's guideline (for example, git and gh).
+  for (const guideline of tool.promptGuidelines ?? []) {
+    const shared = capture.definitions.some((other) =>
+      other && other.name !== tool.name && other.promptGuidelines?.includes(guideline));
+    assert.equal(capture.text.includes(guideline), expected || shared, `${tool.name} guideline: ${guideline}`);
+  }
 }
 
 test("real default registration declares only available tools and retains requested names", async (t) => {
@@ -141,9 +149,6 @@ test("real two-request contexts omit unavailable guidance and later enable, hide
     assert.ok(capture.text.includes("KEEP_GLOBAL_RULE"));
     assert.ok(capture.text.includes("MUTATED_NOOP_SNIPPET"));
     assert.ok(capture.text.includes("MUTATED_NOOP_RULE"));
-    assert.ok(!capture.text.includes("Use ask_user only"));
-    assert.ok(!capture.text.includes("Use web_search for current"));
-    assert.ok(!capture.text.includes("gh has no TTY"));
   }
   assert.deepEqual(f.session.getActiveToolNames(), active);
   const enabledBin = join(f.root, "enabled");
@@ -241,8 +246,6 @@ test("real model switches retain available Codex fallbacks and hide an unavailab
   await f.session.prompt("selected model has a Codex fallback");
   hasDeclaration(f.captures.at(-1), "web_search", true);
   hasMetadata(f.captures.at(-1), f.session.getToolDefinition("web_search"), true);
-  assert.ok(f.captures.at(-1).text.includes("Use web_search for current"));
-  assert.ok(f.captures.at(-1).text.includes("A search summary is not source text."));
   assert.ok(!f.captures.at(-1).text.includes("web_read"));
   await f.session.setModel(backend.getModel("custom"));
   backend.setResponses([f.response(fauxAssistantMessage("compatible"))]);
@@ -256,7 +259,6 @@ test("real model switches retain available Codex fallbacks and hide an unavailab
   await f.session.prompt("compatible selection is not available");
   hasDeclaration(f.captures.at(-1), "web_search", false);
   hasMetadata(f.captures.at(-1), f.session.getToolDefinition("web_search"), false);
-  assert.ok(!f.captures.at(-1).text.includes("Use web_search for current"));
   assert.deepEqual(f.session.getActiveToolNames(), active);
 });
 
@@ -292,14 +294,12 @@ test("real late job controls refresh declarations during a run and metadata on t
   // before_agent_start metadata changes stay in effect until the next prompt.
   for (const capture of f.captures) {
     hasMetadata(capture, jobTool, false);
-    assert.ok(!capture.text.includes("JOB_RULE_FIXTURE"));
   }
   assert.deepEqual(f.session.getActiveToolNames(), active);
   f.provider.setResponses([f.response(fauxAssistantMessage("next run"))]);
   await f.session.prompt("inspect retained job");
   hasDeclaration(f.captures[2], "bash_job", true);
   hasMetadata(f.captures[2], jobTool, true);
-  assert.ok(f.captures[2].text.includes("JOB_RULE_FIXTURE"));
   const disabled = active.filter((name) => name !== "bash_job");
   f.api.setActiveTools(disabled);
   f.provider.setResponses([f.response(fauxAssistantMessage("disabled"))]);
