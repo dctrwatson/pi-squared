@@ -1,6 +1,9 @@
 import { randomUUID } from "node:crypto";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
-import { dirname, resolve } from "node:path";
+import { homedir } from "node:os";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import type * as Pi from "@earendil-works/pi-coding-agent";
 import type { SessionManager } from "@earendil-works/pi-coding-agent";
 import { canonicalPath } from "./git.ts";
 import { WorkspaceError } from "./process.ts";
@@ -232,15 +235,44 @@ function setDefaultSessionName(manager: SessionManager, branch: string): void {
 }
 
 export class PiSessionStore implements SessionStore {
-  readonly sessionDir: string | undefined;
+  readonly #sessionDir;
 
-  constructor(sessionDir?: string) {
-    this.sessionDir = sessionDir;
+  constructor(
+    sessionDir?:
+      | string
+      | ((cwd: string, pi: Pick<typeof Pi, "parseArgs" | "SessionManager" | "SettingsManager">) => string | undefined),
+  ) {
+    this.#sessionDir = typeof sessionDir === "function" ? sessionDir : () => sessionDir;
+  }
+
+  static forLaunch(args: string[]): PiSessionStore {
+    return new PiSessionStore((cwd, { parseArgs, SettingsManager }) => {
+      const path =
+        (args.length > 0 ? parseArgs(args).sessionDir : undefined) ||
+        process.env.PI_CODING_AGENT_SESSION_DIR ||
+        SettingsManager.create(cwd).getSessionDir();
+      if (!path) return undefined;
+      // piw starts Pi in the target checkout, not in the launcher's directory.
+      if (path === "~") return homedir();
+      if (path.startsWith("~/")) return join(homedir(), path.slice(2));
+      if (path.startsWith("file://")) return fileURLToPath(path);
+      return resolve(cwd, path);
+    });
+  }
+
+  static forSession(manager: Pick<SessionManager, "getCwd" | "getSessionDir">): PiSessionStore {
+    return new PiSessionStore((_, { SessionManager }) => {
+      const path = manager.getSessionDir();
+      // The extension API reports the effective directory, including the cwd-specific default.
+      if (!path || path === SessionManager.create(manager.getCwd()).getSessionDir()) return undefined;
+      return resolve(path);
+    });
   }
 
   async create(metadata: WorkspaceMetadata): Promise<string> {
-    const { SessionManager } = await import("@earendil-works/pi-coding-agent");
-    const manager = SessionManager.create(metadata.cwd, this.sessionDir);
+    const pi = await import("@earendil-works/pi-coding-agent");
+    const { SessionManager } = pi;
+    const manager = SessionManager.create(metadata.cwd, this.#sessionDir(metadata.cwd, pi));
     const path = await ensurePersisted(manager);
     const persisted = SessionManager.open(path);
     setDefaultSessionName(persisted, metadata.branch);
@@ -251,8 +283,9 @@ export class PiSessionStore implements SessionStore {
   }
 
   async fork(source: string, metadata: WorkspaceMetadata): Promise<string> {
-    const { SessionManager } = await import("@earendil-works/pi-coding-agent");
-    const manager = SessionManager.forkFrom(source, metadata.cwd, this.sessionDir);
+    const pi = await import("@earendil-works/pi-coding-agent");
+    const { SessionManager } = pi;
+    const manager = SessionManager.forkFrom(source, metadata.cwd, this.#sessionDir(metadata.cwd, pi));
     const path = await ensurePersisted(manager);
     const persisted = SessionManager.open(path);
     setDefaultSessionName(persisted, metadata.branch);

@@ -20,6 +20,7 @@ import { protectPlainCheckout, workspacePmRoot } from "./pm.ts";
 import { savedPullRequestLabels, savedPullRequestNumbers, savedPullRequestTarget } from "./pr-display.ts";
 import { WorkspaceError } from "./process.ts";
 import {
+  PiSessionStore,
   sessionHasAutomaticWorkspaceName,
   WORKSPACE_SESSION_NAME_TYPE,
   WORKSPACE_SESSION_TYPE,
@@ -656,7 +657,11 @@ export async function handleWorkspace(
 
 export default function workspaceExtension(pi: ExtensionAPI, options: WorkspaceExtensionOptions = {}): void {
   registerLaunchPi(pi);
-  const createService = options.createService ?? ((cwd: string) => new WorkspaceService(cwd));
+  const createService = (cwd: string, ctx?: ExtensionContext) =>
+    options.createService?.(cwd) ??
+    new WorkspaceService(cwd, {
+      sessions: ctx?.sessionManager ? PiSessionStore.forSession(ctx.sessionManager) : undefined,
+    });
   let workspaceCwd: string | undefined;
   let completionCandidates: Promise<WorkspaceCompletionCandidates> | undefined;
   let owned: { branch: string; cwd: string; session: string } | undefined;
@@ -743,7 +748,7 @@ export default function workspaceExtension(pi: ExtensionAPI, options: WorkspaceE
           throw new WorkspaceError("A workspace description is required");
         if (params.pm && !pm) throw new WorkspaceError("A PM path is required");
         const repositoryCwd = cwd ? resolve(ctx.cwd, cwd) : ctx.cwd;
-        const service = createService(repositoryCwd);
+        const service = createService(repositoryCwd, ctx);
         const activation = await service.create(
           {
             branch,
@@ -793,7 +798,7 @@ export default function workspaceExtension(pi: ExtensionAPI, options: WorkspaceE
   const getArgumentCompletions = async (argumentPrefix: string): Promise<AutocompleteItem[] | null> =>
     getWorkspaceArgumentCompletions(argumentPrefix, await loadCompletionCandidates());
   const handleCommand = async (args: string, ctx: ExtensionCommandContext): Promise<void> => {
-    const service = createService(ctx.cwd);
+    const service = createService(ctx.cwd, ctx);
     const adopt = async () => {
       const manager = ctx.sessionManager;
       const session = manager.getSessionFile();

@@ -6,6 +6,7 @@ import { workspaceLabelText } from "./labels.ts";
 import { savedPullRequestLabels } from "./pr-display.ts";
 import { WorkspaceError } from "./process.ts";
 import { readWorkspaceRepositories, workspaceAgentDir } from "./registry.ts";
+import { PiSessionStore } from "./sessions.ts";
 import type {
   NewWorkspaceOptions,
   PruneResult,
@@ -410,7 +411,7 @@ export async function resolveLaunch(
   if (options.beforeActivate && (parsed.list || parsed.prune || parsed.create || parsed.describe)) {
     throw new WorkspaceError("beforeActivate requires an explicit existing local branch target");
   }
-  const service = new WorkspaceService(cwd);
+  const service = new WorkspaceService(cwd, { sessions: PiSessionStore.forLaunch(parsed.piArgs) });
   if (parsed.list) {
     return listWorkspaces(service, parsed.listScope);
   }
