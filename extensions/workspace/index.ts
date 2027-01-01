@@ -1,7 +1,7 @@
 import { hostname } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import type { ExtensionAPI, ExtensionCommandContext, Skill } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext, Skill } from "@earendil-works/pi-coding-agent";
 import type { AutocompleteItem } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import { registerWorkspacePmProvider, type WorkspacePmRoot } from "../shared/workspace-pm.ts";
@@ -13,13 +13,13 @@ import {
   parseWorkspaceTarget,
   WorkspaceService,
 } from "./core.ts";
-import { normalizeWorkspaceLabels } from "./labels.ts";
+import { normalizeWorkspaceLabels, workspaceLabelText } from "./labels.ts";
 import { registerLaunchPi } from "./launch-pi.ts";
 import { protectPlainCheckout, workspacePmRoot } from "./pm.ts";
 import { savedPullRequestLabels, savedPullRequestNumbers, savedPullRequestTarget } from "./pr-display.ts";
 import { WorkspaceError } from "./process.ts";
 import { sessionHasAutomaticWorkspaceName, WORKSPACE_SESSION_NAME_TYPE, WORKSPACE_SESSION_TYPE } from "./sessions.ts";
-import type { PullRequestDivergenceChoice, WorkspaceStatus } from "./types.ts";
+import type { PullRequestDivergenceChoice, WorkspaceRecord, WorkspaceStatus } from "./types.ts";
 
 export const WORKSPACE_PM_SKILL_PATH = join(
   dirname(fileURLToPath(import.meta.url)),
@@ -526,6 +526,7 @@ export async function handleWorkspace(
   ctx: ExtensionCommandContext,
   service = new WorkspaceService(ctx.cwd),
   adopt?: () => Promise<void>,
+  onRename?: (record: WorkspaceRecord) => void,
 ): Promise<void> {
   if (!isTui(ctx)) return;
   try {
@@ -537,6 +538,7 @@ export async function handleWorkspace(
     if (words[0] === "describe") {
       const options = parseWorkspaceDescribe(words.slice(1));
       const record = await service.describe(options);
+      if (options.name !== undefined) onRename?.(record);
       ctx.ui.notify(`Workspace labels updated for ${record.branch}.`, "info");
       return;
     }
@@ -598,9 +600,16 @@ export default function workspaceExtension(pi: ExtensionAPI, options: WorkspaceE
   let completionCandidates: Promise<WorkspaceCompletionCandidates> | undefined;
   let owned: { branch: string; cwd: string; session: string } | undefined;
   let adoptedSkill: Skill | undefined;
+  let initialTitle: (() => void) | undefined;
   let releasePlainCheckout: (() => Promise<void>) | undefined;
   let pmRoot: WorkspacePmRoot | undefined;
   registerWorkspacePmProvider(pi.events, (session) => (owned?.session === session ? pmRoot : undefined));
+
+  function setWorkspaceTitle(ctx: ExtensionContext, record: WorkspaceRecord): void {
+    initialTitle = undefined;
+    const title = workspaceLabelText(record.name) ?? workspaceLabelText(record.branch);
+    if (title && ctx.hasUI) ctx.ui.setTitle(title);
+  }
 
   const registerPrLinkTool = (active: boolean): void => {
     if (typeof pi.registerTool !== "function") return;
@@ -723,7 +732,7 @@ export default function workspaceExtension(pi: ExtensionAPI, options: WorkspaceE
     getWorkspaceArgumentCompletions(argumentPrefix, await loadCompletionCandidates());
   const handleCommand = async (args: string, ctx: ExtensionCommandContext): Promise<void> => {
     const service = createService(ctx.cwd);
-    await handleWorkspace(args, ctx, service, async () => {
+    const adopt = async () => {
       const manager = ctx.sessionManager;
       const session = manager.getSessionFile();
       if (!session) throw new WorkspaceError("Adoption requires a saved Pi session");
@@ -750,7 +759,11 @@ export default function workspaceExtension(pi: ExtensionAPI, options: WorkspaceE
         pi.setSessionName(record.branch);
         pi.appendEntry(WORKSPACE_SESSION_NAME_TYPE, { branch: record.branch });
       }
+      setWorkspaceTitle(ctx, record);
       ctx.ui.notify(`Workspace ${record.branch} is active. PM repository: ${pm.root}`, "info");
+    };
+    await handleWorkspace(args, ctx, service, adopt, (record) => {
+      if (owned?.session === record.session) setWorkspaceTitle(ctx, record);
     });
   };
 
@@ -766,7 +779,11 @@ export default function workspaceExtension(pi: ExtensionAPI, options: WorkspaceE
     getArgumentCompletions,
     handler: handleCommand,
   });
-  pi.on("resources_discover", () => (pmRoot ? { skillPaths: [WORKSPACE_PM_SKILL_PATH] } : { skillPaths: [] }));
+  pi.on("resources_discover", () => {
+    // Pi writes its default title after it binds extensions and loads their resources.
+    if (initialTitle) setImmediate(() => initialTitle?.());
+    return { skillPaths: pmRoot ? [WORKSPACE_PM_SKILL_PATH] : [] };
+  });
   pi.on("before_agent_start", (event) => {
     if (!owned) return;
     if (adoptedSkill && !event.systemPromptOptions.skills.some((skill) => skill.name === adoptedSkill?.name)) {
@@ -819,6 +836,7 @@ export default function workspaceExtension(pi: ExtensionAPI, options: WorkspaceE
       if (!record) return;
       owned = { branch: record.branch, cwd: record.cwd, session: record.session };
       registerPrLinkTool(true);
+      if (ctx.mode === "tui") initialTitle = () => setWorkspaceTitle(ctx, record);
       if (record.worktreeId !== undefined || (await service.git.isManagedWorktree(record.cwd, state))) {
         pmRoot = await workspacePmRoot(state, record).catch(() => undefined);
         if (!pmRoot) ctx.ui.notify("Workspace PM repository is unavailable; PM guidance is disabled.", "warning");
@@ -829,6 +847,7 @@ export default function workspaceExtension(pi: ExtensionAPI, options: WorkspaceE
     }
   });
   pi.on("session_shutdown", async (event, ctx) => {
+    initialTitle = undefined;
     pmRoot = undefined;
     registerPrLinkTool(false);
     adoptedSkill = undefined;

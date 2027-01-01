@@ -1,3 +1,4 @@
+import { hostname } from "node:os";
 import {
   test,
   assert,
@@ -18,6 +19,40 @@ function registerExtension(createService) {
   }, { createService });
   return { commands, tools };
 }
+
+test("the terminal title follows the active workspace name or branch, not other workspaces", async () => {
+  const record = { session: "/sessions/auth", cwd: "/repo", branch: "feature/auth", name: "Auth review" };
+  const handlers = new Map();
+  const commands = new Map();
+  const titles = [];
+  const ctx = {
+    cwd: record.cwd, mode: "tui", hasUI: true,
+    sessionManager: { getSessionFile: () => record.session, getSessionName: () => "Custom", getEntries: () => [] },
+    ui: { setTitle: (title) => titles.push(title), notify() {} },
+  };
+  const service = {
+    git: { tryRun: () => ({ ok: true, stdout: "true" }), isManagedWorktree: () => false },
+    state: () => ({ readLease: (session) => ({ session, pid: process.pid, hostname: hostname() }) }),
+    currentMetadata: () => ({ branch: record.branch }),
+    registerCurrent: () => record,
+    describe: ({ branch, name }) => ({ ...record, name, session: branch ? "/sessions/other" : record.session }),
+  };
+  workspaceExtension({
+    registerCommand(name, command) { commands.set(name, command); },
+    on(event, handler) { handlers.set(event, handler); },
+    appendEntry() {},
+  }, { createService: () => service });
+  await handlers.get("session_start")({}, ctx);
+  handlers.get("resources_discover")({}, ctx);
+  // Pi sets its default title after resource discovery.
+  ctx.ui.setTitle("default");
+  await new Promise((resolve) => setImmediate(resolve));
+  const ws = commands.get("ws");
+  await ws.handler('describe other --name "Other"', ctx);
+  await ws.handler('describe --name "Sign-in"', ctx);
+  await ws.handler('describe --name ""', ctx);
+  assert.deepEqual(titles, ["default", record.name, "Sign-in", record.branch]);
+});
 
 test("workspace describe updates labels without switching sessions", async () => {
   const calls = [];
