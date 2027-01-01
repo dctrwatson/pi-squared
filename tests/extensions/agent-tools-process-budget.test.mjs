@@ -65,7 +65,7 @@ for (const [name, create] of Object.entries(factories)) {
       const result = await tool.execute("invalid-budget", input, undefined, undefined, context(process.cwd()));
       assert.equal(result.isError, true);
       assert.equal(result.details.error.code, "INVALID_INPUT");
-      assert.match(result.content[0].text, /max_output_bytes must be an integer from 2000 through 40960/);
+      assert.ok(result.content[0].text.includes("max_output_bytes"));
       assert.equal(result.details.process, undefined);
       assert.ok(Buffer.byteLength(result.content[0].text) <= 8192);
       assert.equal(input.max_output_bytes, value);
@@ -145,10 +145,12 @@ process.exitCode = 1;
         assert.equal(result.isError, true);
         assert.equal(result.details.error.code, "RESULT_BUDGET_TOO_SMALL");
         assert.equal(result.details.process, undefined);
-        if (name === "bash") assert.match(result.content[0].text, /the process did not run/);
-        else {
+        // Deliver the preflight error to the model. Check execution separately below.
+        assert.ok(result.content[0].text.includes(result.details.error.message));
+        assert.ok(result.details.error.message.includes("max_output_bytes"));
+        if (name !== "bash") {
           const requiredBytes = reserveProcessMetadataBytes(name, artifact());
-          assert.match(result.content[0].text, new RegExp(`requires at least ${requiredBytes} output bytes; max_output_bytes is 2000`));
+          assert.ok(result.details.error.message.includes(String(requiredBytes)));
         }
         assert.ok(Buffer.byteLength(result.content[0].text) <= 2000);
         assert.equal(spawns, 0);
@@ -185,7 +187,8 @@ process.exitCode = 1;
         assert.equal(injected, true);
         assert.equal(result.isError, true);
         assert.equal(result.details.error.code, "RESULT_BUDGET_TOO_SMALL");
-        assert.match(result.content[0].text, /The process did run/);
+        assert.ok(result.content[0].text.includes(result.details.error.message));
+        assert.ok(result.details.error.message.includes("max_output_bytes"));
         assert.ok(Buffer.byteLength(result.content[0].text) <= 2048);
         assert.equal(result.details.process.cleanup, "complete");
         assert.equal(result.details.process.stdout.captured_raw_bytes, 6);

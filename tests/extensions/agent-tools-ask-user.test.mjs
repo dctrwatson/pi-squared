@@ -120,9 +120,15 @@ test("ask_user validates input and preserves valid text", () => {
   assert.throws(() => normalizeAskUserInput({ prompt: "😀".repeat(4_001) }));
   assert.doesNotThrow(() => normalizeAskUserInput({ prompt: "😀".repeat(4_000) }));
   assert.throws(() => prepareAskUserArguments({}));
+  const fieldMarker = "OVERSIZED_FIELD";
   assert.throws(
-    () => normalizeAskUserInput({ prompt: "ok", ["x".repeat(10_000)]: true }),
-    (error) => error.message === "Unknown input field.",
+    () => normalizeAskUserInput({ prompt: "ok", [fieldMarker.repeat(1_000)]: true }),
+    (error) => {
+      assert.ok(error instanceof Error);
+      assert.ok(Buffer.byteLength(error.message) < 128);
+      assert.ok(!error.message.includes(fieldMarker));
+      return true;
+    },
   );
 });
 

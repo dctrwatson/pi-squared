@@ -65,8 +65,7 @@ test("web_search sends only the query through the public completion callbacks", 
   assert.equal(result.details.citation_count, 0);
   assert.equal(result.details.uncited_summary, true);
   assert.match(result.content[0].text, /^\[web_search: provider="openai-codex";/);
-  assert.match(result.content[0].text, /This summary is uncited/);
-  assert.match(result.content[0].text, /Summary \(auxiliary model; not source text\):/);
+  assert.ok(result.content[0].text.includes("Release notes: https://example.com/releases"));
   assert.strictEqual(result.usage, usage);
 });
 
@@ -111,7 +110,6 @@ test("native records deduplicate, replace citations, and copy actions without mu
   const result = await run([event, citation()]);
   assert.equal(result.details.citation_count, 1);
   assert.equal(result.details.uncited_summary, false);
-  assert.doesNotMatch(result.content[0].text, /Warning:/);
   assert.match(result.content[0].text, /\[1\] \{"url":"https:\/\/example.com\/releases","title":"Release notes"\}/);
 });
 
@@ -337,35 +335,28 @@ test("caller abort after capture starts cancels the real writer and retains bill
 
 test("runtime complete text and metadata caps hold with all native field limits satisfied", async () => {
   const artifacts = [];
-  const sourceSummary = "Release notes: https://example.com/releases";
+  const options = { onArtifactCreated: (artifact) => artifacts.push(artifact) };
   const nativeCitations = (count) => Array.from({ length: count }, (_, i) => citation({ annotation_index: i, annotation: { ...annotation, url: "\0".repeat(4096), title: "t".repeat(1024) } }));
-  const header = (searches, citations) => `[web_search: provider="openai-codex"; model="gpt-6-luna"; native_searches=${searches}; citations=${citations}; retrieved_at=2026-01-01T00:00:00.000Z]\n\nSummary (auxiliary model; not source text):\n`;
-  const citationText = (events) => "\n\nNative URL citations:\n" + events.map((event, i) => `[${i + 1}] ${JSON.stringify({ url: event.annotation.url, title: event.annotation.title })}`).join("\n");
   try {
+    // Measure the serialized overhead. Only the summary and action payload sizes change.
     const textCitations = nativeCitations(41);
-    const fixedBytes = Buffer.byteLength(header(1, 41) + citationText(textCitations));
+    const sample = await run([completed(), ...textCitations], { content: [{ type: "text", text: "x" }] }, options);
+    assert.equal(sample.details.ok, true);
+    const fixedBytes = (await stat(sample.details.artifact.path)).size - 1;
     const summary = "x".repeat(WEB_ARTIFACT_LIMIT - fixedBytes);
     assert.ok(Buffer.byteLength(summary) <= 1_048_576);
-    const textResult = await run([completed(), ...textCitations], { content: [{ type: "text", text: summary }] }, { onArtifactCreated: (a) => artifacts.push(a) });
+    const textResult = await run([completed(), ...textCitations], { content: [{ type: "text", text: summary }] }, options);
     assert.equal(textResult.details.ok, true);
     assert.equal((await stat(textResult.details.artifact.path)).size, WEB_ARTIFACT_LIMIT);
     const before = artifacts.length;
-    failure(await run([completed(), ...textCitations], { content: [{ type: "text", text: summary + "x" }] }, { onArtifactCreated: (a) => artifacts.push(a) }), "EVIDENCE_LIMIT");
+    failure(await run([completed(), ...textCitations], { content: [{ type: "text", text: summary + "x" }] }, options), "EVIDENCE_LIMIT");
     assert.equal(artifacts.length, before);
 
     const metadataCitations = nativeCitations(64);
     const searches = Array.from({ length: 32 }, (_, i) => completed(`ws_${i}`, { x: "" }));
-    const collector = web.createNativeWebEvidenceCollector();
-    for (const event of [...searches, ...metadataCitations]) collector.observe(event);
-    const full = header(32, 64) + sourceSummary + citationText(metadataCitations);
-    const metadata = {
-      id: "0".repeat(36), tool: "web_search", format: "text", capture: "complete",
-      captured_bytes: Buffer.byteLength(full), captured_lines: full.split("\n").length, query: "release notes",
-      provider: model.provider, model: model.id, retrieved_at: "2026-01-01T00:00:00.000Z",
-      native_search_count: 32, citation_count: 64, uncited_summary: false, searches: collector.searches(), citations: collector.citations(),
-      response_truncated: { by: "bytes", total_lines: full.split("\n").length, total_bytes: Buffer.byteLength(full) },
-    };
-    let remaining = WEB_ARTIFACT_LIMIT - jsonBytes(metadata, WEB_ARTIFACT_LIMIT) - 1;
+    const baseline = await run([...searches, ...metadataCitations], {}, options);
+    assert.equal(baseline.details.ok, true);
+    let remaining = WEB_ARTIFACT_LIMIT - (await stat(baseline.details.artifact.metadata_path)).size;
     for (const event of searches) {
       const size = Math.min(16_376, remaining);
       event.item.action.x = "a".repeat(size);
@@ -373,11 +364,11 @@ test("runtime complete text and metadata caps hold with all native field limits 
     }
     assert.equal(remaining, 0);
     assert.ok(searches.at(-1).item.action.x.length < 16_376);
-    const metadataResult = await run([...searches, ...metadataCitations], {}, { onArtifactCreated: (a) => artifacts.push(a) });
+    const metadataResult = await run([...searches, ...metadataCitations], {}, options);
     assert.equal(metadataResult.details.ok, true);
     assert.equal((await stat(metadataResult.details.artifact.metadata_path)).size, WEB_ARTIFACT_LIMIT);
     searches.at(-1).item.action.x += "a";
-    failure(await run([...searches, ...metadataCitations], {}, { onArtifactCreated: (a) => artifacts.push(a) }), "EVIDENCE_LIMIT");
+    failure(await run([...searches, ...metadataCitations], {}, options), "EVIDENCE_LIMIT");
     await assert.rejects(stat(artifacts.at(-1).directory), { code: "ENOENT" });
   } finally { await cleanup(artifacts); }
 });

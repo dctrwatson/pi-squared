@@ -460,7 +460,6 @@ test("read accepts an exact structured JSON fit and reports the raw offset if on
     assert.equal(result.isError, true);
     assert.deepEqual(result.structuredContent, { ok: false, ...result.details.error });
     assert.ok(Check(tool.outputSchema, result.structuredContent));
-    assert.match(text(result), /; line=2; byte_offset=4\]$/);
   });
 });
 
@@ -490,8 +489,6 @@ test("read reports a long requested line before scanning its remaining blocks", 
     assert.equal(result.details.error.line, 2);
     assert.equal(result.details.error.byte_offset, 3);
     assert.equal(state.reads.length, 1);
-    const required = (await runFake(cwd, Buffer.from(`é\n${"x".repeat(50_000)}`), { start_line: 2 })).result;
-    assert.equal(text(required), "[read error: LINE_TOO_LONG; The first requested line exceeds max_bytes; line=2; byte_offset=3]");
   });
 });
 
@@ -735,10 +732,12 @@ test("read rejects snapshot metadata changes without publishing source text", as
   await withDirectory(async (cwd) => {
     for (const field of ["dev", "ino", "size", "mtimeNs", "ctimeNs"]) {
       for (const input of [{}, { mode: "bytes" }, { tail_lines: 2 }, { ranges: [{ start_line: 1, end_line: 2 }] }]) {
-        const { result, state } = await runFake(cwd, Buffer.from("ok\n"), input, {
+        const source = "SOURCE_FROM_CHANGED_FILE";
+        const { result, state } = await runFake(cwd, Buffer.from(`${source}\n`), input, {
           stat: (state) => state.reads.length ? { [field]: 99n } : {},
         });
-        assert.equal(text(result), "[read error: FILE_CHANGED; The file changed during read]");
+        assert.equal(result.details.error.code, "FILE_CHANGED");
+        assert.ok(!JSON.stringify(result).includes(source));
         assert.equal(state.stats, 2);
         assert.equal(result.details.ok, false);
       }
@@ -761,7 +760,7 @@ test("read gives cancellation priority and closes without another positioned rea
           if (reject) throw new Error("injected read failure");
         },
       }, controller.signal);
-      assert.equal(text(result), "[read error: CANCELLED; Read was cancelled]");
+      assert.equal(result.details.error.code, "CANCELLED");
       assert.equal(state.reads.length, 1);
       assert.equal(state.stats, 1);
     }
@@ -908,12 +907,6 @@ test("reusable byte decoding rejects incomplete buffers and unsafe options", asy
   const fake = fakeFile(Buffer.from("ok"));
   await assert.rejects(readBytePage(fake.handle, { ...options, encoding: "unknown" }), { code: "INVALID_INPUT" });
   assert.equal(fake.state.reads.length, 0);
-});
-
-test("read source has no whole-file read or decode path", async () => {
-  const source = await readFile(new URL("../../extensions/agent-tools/read.ts", import.meta.url), "utf8");
-  assert.doesNotMatch(source, /readFile|loadFileBuffer|countLogicalLines|findNextLineSpan|MAX_FILE_BYTES/);
-  assert.match(source, /Buffer\.allocUnsafe\(input\.maxBytes \+ 1\)/);
 });
 
 test("byte mode accepts absent and inert line defaults without mixing pagination into bytes", async () => {

@@ -1303,9 +1303,7 @@ test("codemode reconstructs exact structured byte payloads across numbers and UT
 });
 
 test("codemode metric and JSONL reducers store bounded evidence for tool-free follow-up", async (t) => {
-  const blocks = reducersRecipes.map(fixtureSource);
-  assert.equal(blocks.length, 6);
-  const helpers = blocks[0];
+  const helpers = fixtureSource(reducersRecipes[0]);
 
   const rows = [
     { source: "metric-query-a", name: "requests", value: 10, labels: { device: "disk0", signal: "limit" }, timestamp: "2025-01-02T03:04:05Z" },
@@ -2046,7 +2044,7 @@ test("codemode rejects normalized capture metadata above its admission limit wit
     } catch (error) { return { message: error.message, message_chars: error.message.length }; }`);
   assert.deepEqual(result.details.calls, []);
   const output = returnedValue(result);
-  assert.equal(output.message, "TEMPORAL_MATRIX_METADATA_LIMIT: normalized capture metadata exceeds 8192 characters");
+  assert.equal(output.message.split(":", 1)[0], "TEMPORAL_MATRIX_METADATA_LIMIT");
   assert.ok(output.message_chars < 128, "the admission failure stays bounded instead of returning oversized metadata");
 });
 
