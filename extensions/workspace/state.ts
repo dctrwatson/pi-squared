@@ -1,7 +1,8 @@
 import { createHash, randomUUID } from "node:crypto";
-import { mkdir, open, readFile, stat, unlink, writeFile } from "node:fs/promises";
+import { link, lstat, mkdir, readFile, rename, stat, unlink, writeFile } from "node:fs/promises";
 import { hostname } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import type { GitRepository } from "./git.ts";
 import { normalizeWorkspaceLabels, workspaceLabelText } from "./labels.ts";
 import { conciseProcessError, WorkspaceError } from "./process.ts";
@@ -11,6 +12,19 @@ import type { LeaseRecord, WorkspaceLabels, WorkspaceRecord } from "./types.ts";
 
 const CONFIG_PREFIX = "pi-workspace";
 const MUTATION_LOCK_REF = "refs/pi-workspace/mutation-lock";
+const MUTATION_LOCK_WAIT_MS = 5_000;
+
+// Readers ignore the staging file. A hard link publishes a new record without replacing an existing one.
+export async function publishWorkspaceFile(path: string, content: string, replace = false): Promise<void> {
+  const temporary = join(dirname(path), `.pi-workspace-${randomUUID()}.tmp`);
+  try {
+    await writeFile(temporary, content, { flag: "wx", mode: 0o600 });
+    if (replace) await rename(temporary, path);
+    else await link(temporary, path);
+  } finally {
+    await unlink(temporary).catch(() => undefined);
+  }
+}
 
 export interface WorkspaceRecordSnapshot {
   record: WorkspaceRecord;
@@ -234,7 +248,8 @@ export class WorkspaceState {
   ): Promise<WorkspaceRecordSnapshot | undefined> {
     const session = config.get(this.sessionKey(branch));
     if (!session) return undefined;
-    const stored = await readWorkspaceSession(session);
+    // Keep the checkout and links for diagnostics and explicit recovery, never for automatic resume.
+    const stored = await readWorkspaceSession(session, true);
     const prUrls = config.getAll(this.prKey(branch));
     const baseBranch = config.get(this.baseKey(branch));
     const baseOid = config.get(this.baseOidKey(branch));
@@ -295,6 +310,7 @@ export class WorkspaceState {
   }
 
   async rememberRepository(): Promise<void> {
+    if (this.primaryCwd === this.commonDir) return;
     try {
       await rememberWorkspaceRepository(this.commonDir, this.primaryCwd);
     } catch {
@@ -341,25 +357,30 @@ export class WorkspaceState {
     return join(this.leasesRoot, `${stableHash(session, 32)}.json`);
   }
 
-  async readLease(session: string, strict = false): Promise<LeaseRecord | undefined> {
+  async readLease(session: string, strict = true): Promise<LeaseRecord | undefined> {
+    const path = this.leasePath(session);
     try {
-      const lease: LeaseRecord = JSON.parse(await readFile(this.leasePath(session), "utf8"));
+      if (!(await lstat(path)).isFile()) throw new WorkspaceError("Not a regular file");
+      const lease: LeaseRecord = JSON.parse(await readFile(path, "utf8"));
       if (
-        strict &&
-        (lease.version !== 1 ||
-          lease.session !== session ||
-          lease.repository !== this.commonDir ||
-          !Number.isSafeInteger(lease.pid) ||
-          lease.pid <= 0 ||
-          !lease.hostname ||
-          !lease.branch)
+        lease?.version !== 1 ||
+        lease.session !== session ||
+        lease.repository !== this.commonDir ||
+        !Number.isSafeInteger(lease.pid) ||
+        lease.pid <= 0 ||
+        typeof lease.hostname !== "string" ||
+        !lease.hostname ||
+        typeof lease.branch !== "string" ||
+        !lease.branch ||
+        typeof lease.startedAt !== "string" ||
+        typeof lease.updatedAt !== "string"
       ) {
-        throw new WorkspaceError("Invalid workspace lease");
+        throw new WorkspaceError("Invalid workspace lease record");
       }
       return lease;
     } catch (error) {
       if (strict && !(error instanceof Error && "code" in error && error.code === "ENOENT")) {
-        throw new WorkspaceError("Cannot verify the workspace lease");
+        throw new WorkspaceError(`Cannot verify the workspace lease at ${path}`);
       }
       return undefined;
     }
@@ -393,7 +414,11 @@ export class WorkspaceState {
           branch: record.branch,
           updatedAt: now(),
         };
-        await writeFile(path, JSON.stringify(refreshed), { mode: 0o600 });
+        try {
+          await publishWorkspaceFile(path, JSON.stringify(refreshed), true);
+        } catch {
+          throw new WorkspaceError(`Could not refresh the workspace lease at ${path}`);
+        }
         return refreshed;
       }
       if (await this.processIsLive(existing)) {
@@ -414,14 +439,12 @@ export class WorkspaceState {
       updatedAt: now(),
     };
     try {
-      const handle = await open(path, "wx", 0o600);
-      await handle.writeFile(JSON.stringify(lease));
-      await handle.close();
+      await publishWorkspaceFile(path, JSON.stringify(lease));
       return lease;
     } catch {
       const concurrent = await this.readLease(record.session);
       if (concurrent) throw new WorkspaceError(`Workspace ${record.branch} is active in another Pi session`);
-      throw new WorkspaceError(`Could not acquire workspace lease for ${record.branch}`);
+      throw new WorkspaceError(`Could not acquire the workspace lease at ${path}`);
     }
   }
 
@@ -434,7 +457,7 @@ export class WorkspaceState {
   }
 
   async releaseLease(record: Pick<WorkspaceRecord, "branch" | "session">, ownerPid = process.pid): Promise<void> {
-    const lease = await this.readLease(record.session);
+    const lease = await this.readLease(record.session, false);
     if (!lease || lease.pid !== ownerPid || lease.hostname !== hostname() || lease.session !== record.session) return;
     try {
       await unlink(this.leasePath(record.session));
@@ -475,18 +498,29 @@ export class WorkspaceState {
     };
     const ownerOid = await this.git.writeBlob(JSON.stringify(owner));
     const zeroOid = "0".repeat(ownerOid.length);
-    for (let attempt = 0; attempt < 4; attempt++) {
+    const deadline = performance.now() + MUTATION_LOCK_WAIT_MS;
+    let pause = 20;
+    do {
       if (await this.git.updateRef(this.mutationLockRef, ownerOid, zeroOid)) {
         return () => this.git.updateRef(this.mutationLockRef, undefined, ownerOid);
       }
       const currentOid = await this.git.refOid(this.mutationLockRef);
-      if (!currentOid) continue;
-      const currentOwner = this.mutationLockOwner(await this.git.readBlob(currentOid));
-      if (!currentOwner || processIsLive(currentOwner.pid, currentOwner.hostname)) {
-        throw new WorkspaceError("Another workspace operation is in progress");
+      if (currentOid) {
+        const currentOwner = this.mutationLockOwner(await this.git.readBlob(currentOid));
+        // A nested operation cannot wait for its own process. An unknown owner cannot be verified.
+        if (!currentOwner || currentOwner.hostname !== owner.hostname || currentOwner.pid === owner.pid) break;
+        if (
+          !processIsLive(currentOwner.pid, currentOwner.hostname) &&
+          (await this.git.updateRef(this.mutationLockRef, undefined, currentOid))
+        ) {
+          continue;
+        }
       }
-      await this.git.updateRef(this.mutationLockRef, undefined, currentOid);
-    }
+      const remaining = deadline - performance.now();
+      if (remaining <= 0) break;
+      await delay(Math.min(pause, remaining));
+      pause = Math.min(pause * 2, 100);
+    } while (performance.now() < deadline);
     throw new WorkspaceError("Another workspace operation is in progress");
   }
 

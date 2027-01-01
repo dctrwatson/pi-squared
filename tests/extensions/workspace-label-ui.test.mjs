@@ -21,7 +21,7 @@ function registerExtension(createService) {
 }
 
 test("the terminal title follows the active workspace name or branch, not other workspaces", async () => {
-  const record = { session: "/sessions/auth", cwd: "/repo", branch: "feature/auth", name: "Auth review" };
+  const record = { session: "/sessions/auth", cwd: "/repo", repository: "/repo/.git", branch: "feature/auth", name: "Auth review" };
   const handlers = new Map();
   const commands = new Map();
   const titles = [];
@@ -32,8 +32,8 @@ test("the terminal title follows the active workspace name or branch, not other 
   };
   const service = {
     git: { tryRun: () => ({ ok: true, stdout: "true" }), isManagedWorktree: () => false },
-    state: () => ({ readLease: (session) => ({ session, pid: process.pid, hostname: hostname() }) }),
-    currentMetadata: () => ({ branch: record.branch }),
+    state: () => ({ readLease: (session) => ({ session, branch: record.branch, repository: record.repository, pid: process.pid, hostname: hostname() }) }),
+    currentMetadata: () => ({ branch: record.branch, repository: record.repository }),
     registerCurrent: () => record,
     describe: ({ branch, name }) => ({ ...record, name, session: branch ? "/sessions/other" : record.session }),
   };
@@ -160,6 +160,9 @@ test("workspace picker keeps branch identity visible with labels", async () => {
   await picker(service, {
     mode: "tui",
     cwd: "/repo",
+    sessionManager: { getSessionFile: () => undefined },
+    isIdle: () => true,
+    waitForIdle: async () => {},
     ui: {
       notify() {},
       async select(_title, choices) { selected.push(...choices); return choices[0]; },
@@ -191,6 +194,9 @@ test("workspace picker keeps the selected record when its recency label changes"
     }, {
       mode: "tui",
       cwd: "/repo",
+      sessionManager: { getSessionFile: () => undefined },
+      isIdle: () => true,
+      waitForIdle: async () => {},
       ui: {
         notify() {},
         async select(_title, choices) {

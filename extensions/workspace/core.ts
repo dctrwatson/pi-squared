@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { constants } from "node:fs";
-import { access, mkdir, realpath, rm, unlink } from "node:fs/promises";
+import { access, lstat, mkdir, realpath, rm, unlink } from "node:fs/promises";
 import { hostname } from "node:os";
 import { dirname, join, resolve, sep } from "node:path";
 import type { WorkspacePmRoot } from "../shared/workspace-pm.ts";
@@ -11,11 +11,13 @@ import { WorkspaceError } from "./process.ts";
 import {
   PiSessionStore,
   readWorkspaceSession,
+  recoverTruncatedSession,
   type SessionStore,
   samePullRequest,
   samePullRequests,
   type WorkspaceSessionSnapshot,
   workspaceMetadata,
+  workspaceMetadataMatches,
 } from "./sessions.ts";
 import { stableHash, type WorkspaceConfigSnapshot, type WorkspaceRecordSnapshot, WorkspaceState } from "./state.ts";
 import type {
@@ -49,6 +51,9 @@ export interface ActivationOptions {
   switchSession: (session: string) => Promise<{ cancelled: boolean }>;
   resolvePullRequestDivergence?: (divergence: PullRequestDivergence) => Promise<PullRequestDivergenceChoice>;
   leasePid?: number;
+  currentSession?: string;
+  onCurrentRename?: (record: WorkspaceRecord) => void;
+  validateIdle?: () => void;
   expectedSession?: string;
   preparedCandidate?: WorkspaceLaunchCandidate;
 }
@@ -147,6 +152,28 @@ function isPullRequest(value: unknown): value is PullRequest {
 
 function workspacePullRequestFields(prs: PullRequest[] | undefined): Pick<WorkspaceRecord, "prs" | "prUrls"> {
   return prs?.length ? { prs, prUrls: prs.map((pr) => pr.url) } : {};
+}
+
+function sessionProblem(binding: WorkspaceRecordSnapshot): WorkspaceStatus["sessionProblem"] {
+  if (!binding.session) return "unreadable";
+  if (binding.session.truncated) return "truncated";
+  return undefined;
+}
+
+function checkSavedSession(binding: WorkspaceRecordSnapshot): void {
+  const { record, session } = binding;
+  if (!session || session.truncated) {
+    throw new WorkspaceError(
+      `Cannot resume ${record.session}. Restore the file or select ${record.branch} in /ws for repair.`,
+    );
+  }
+  const urls = record.prUrls ?? [];
+  const prs = session.metadata?.prs ?? [];
+  if (urls.length !== prs.length || !prs.every((pr, i) => isPullRequest(pr) && sameUrl(pr.url, urls[i] ?? ""))) {
+    throw new WorkspaceError(
+      `The saved PR links do not match ${record.session}. Check the session and local Git config.`,
+    );
+  }
 }
 
 async function samePath(left: string, right: string): Promise<boolean> {
@@ -489,7 +516,7 @@ export class WorkspaceService {
     snapshot?: WorkspaceRecordSnapshot,
     listing?: ListingChecks,
   ): Promise<boolean> {
-    if (!(await this.recordMatchesRepository(record, state))) return false;
+    if ((snapshot && sessionProblem(snapshot)) || !(await this.recordMatchesRepository(record, state))) return false;
     const prs = record.prs ?? [];
     const prUrls = record.prUrls ?? [];
     if (
@@ -527,15 +554,31 @@ export class WorkspaceService {
     const metadata = stored?.metadata;
     if (
       !metadata ||
+      stored.truncated ||
+      !(await samePath(stored.header.cwd, record.cwd)) ||
       metadata.branch === record.branch ||
       (await canonicalPath(metadata.repository)) !== state.commonDir ||
       !(await samePath(metadata.cwd, record.cwd)) ||
       !samePullRequests(metadata.prs, record.prs) ||
-      (await this.git.localBranchOid(metadata.branch)) ||
       !(await this.git.localBranchOid(record.branch))
     )
       return false;
-    return true;
+    if (!(await this.git.localBranchOid(metadata.branch))) return true;
+    // A new branch can reuse the old name. Require evidence of the move, not just a copied config section.
+    const previous = await state.getConfig(state.sessionKey(metadata.branch));
+    if (previous && (await samePath(previous, record.session))) return false;
+    const history = await this.git.tryRun(["reflog", "show", "--format=%gs", `refs/heads/${record.branch}`]);
+    if (!history.ok) return false;
+    // Reflog entries run from newest to oldest. Follow only moves that end at the current name.
+    let name = record.branch;
+    for (const entry of history.stdout.split("\n")) {
+      const move = /^Branch: (renamed|copied) refs\/heads\/(\S+) to refs\/heads\/(\S+)$/.exec(entry);
+      if (!move) continue;
+      if (move[1] !== "renamed" || move[3] !== name || !move[2]) return false;
+      name = move[2];
+      if (name === metadata.branch) return true;
+    }
+    return false;
   }
 
   private async sessionMatches(
@@ -545,7 +588,12 @@ export class WorkspaceService {
   ): Promise<boolean> {
     if (await this.sessions.validate(record.session, metadata)) return true;
     if (state && (await this.isRenamedBranchBinding(record, state)) && this.sessions.rebind) {
-      return this.sessions.rebind(record.session, metadata);
+      if (!(await this.sessions.rebind(record.session, metadata))) {
+        throw new WorkspaceError(
+          `Could not update the branch in ${record.session}. Check the session before you retry.`,
+        );
+      }
+      return true;
     }
     return this.sessions.bind(record.session, metadata);
   }
@@ -581,11 +629,21 @@ export class WorkspaceService {
     for (const branch of new Set(bindings.sessionBranches)) {
       const session = bindings.get(state.sessionKey(branch));
       if (!session) continue;
-      const lease = await state.readLease(session);
+      let lease: LeaseRecord | undefined;
+      try {
+        lease = await state.readLease(session);
+      } catch (error) {
+        // Do not let one invalid lease block an independent checkout with a known binding.
+        const other = await state.getWorkspaceSnapshot(branch, bindings);
+        if (other?.session && !(await samePath(other.record.cwd, cwd))) continue;
+        throw error;
+      }
       if (!lease || !(await state.processIsLive(lease))) continue;
       if (lease.pid === ownerPid && lease.hostname === hostname()) continue;
       const snapshot = await state.getWorkspaceSnapshot(branch, bindings);
-      if (snapshot && (await samePath(snapshot.record.cwd, cwd))) return { record: snapshot.record, lease };
+      // A live owner with an unreadable transcript cannot prove which checkout is safe to change.
+      if (snapshot && (!snapshot.session || (await samePath(snapshot.record.cwd, cwd))))
+        return { record: snapshot.record, lease };
     }
     return undefined;
   }
@@ -634,7 +692,7 @@ export class WorkspaceService {
     const activePaths = new Set<string>();
     for (const status of statuses) {
       const lease = status.activeLease;
-      if (!lease || (lease.pid === ownerPid && lease.hostname === hostname())) continue;
+      if (!status.leaseError && (!lease || (lease.pid === ownerPid && lease.hostname === hostname()))) continue;
       activePaths.add(await canonicalPath(status.record.cwd));
     }
     const blocked = new Set<string>();
@@ -752,7 +810,14 @@ export class WorkspaceService {
     for (const snapshot of snapshots) {
       const { record } = snapshot;
       const stale = !(await this.recordIsValid(record, state, snapshot, checks));
-      const lease = await state.readLease(record.session);
+      let lease: LeaseRecord | undefined;
+      let leaseError: string | undefined;
+      try {
+        lease = await state.readLease(record.session);
+      } catch (error) {
+        if (!(error instanceof WorkspaceError)) throw error;
+        leaseError = error.message;
+      }
       const active = lease !== undefined && (await state.processIsLive(lease));
       result.push({
         record,
@@ -760,7 +825,9 @@ export class WorkspaceService {
         recency: await state.sessionRecency(record.session),
         dirty: false,
         stale,
+        sessionProblem: sessionProblem(snapshot),
         active,
+        ...(leaseError ? { leaseError } : {}),
         ...(active && lease ? { activeLease: lease } : {}),
       });
     }
@@ -769,11 +836,13 @@ export class WorkspaceService {
     if (options.forPicker) {
       const candidates = result.filter((status) => !status.active && !status.stale);
       const blocked = await this.activationBlockers(result, candidates, false, process.pid, paths);
-      visible = result.filter((status) => status.active || status.stale || !blocked.has(status.record.branch));
+      visible = result.filter(
+        (status) => status.leaseError || status.active || status.stale || !blocked.has(status.record.branch),
+      );
     }
     const dirtyByCheckout = new Map<string, boolean>();
     for (const status of visible) {
-      if (status.stale || (options.forPicker && status.active)) continue;
+      if (status.leaseError || status.stale || (options.forPicker && status.active)) continue;
       const cwd = status.record.cwd;
       let dirty = dirtyByCheckout.get(cwd);
       if (dirty === undefined) {
@@ -1032,10 +1101,10 @@ export class WorkspaceService {
   async registerCurrent(
     session: string | undefined,
     metadataAlreadyBound = false,
-    startup?: { state: WorkspaceState; metadata: WorkspaceMetadata },
+    startup?: { state: WorkspaceState; metadata: WorkspaceMetadata; reload: boolean },
   ): Promise<WorkspaceRecord | undefined> {
     if (!session) return undefined;
-    // Session start just wrote this metadata. Check the lease again before we reuse it.
+    // Recheck the binding and lease before the live session manager appends metadata.
     const state = startup?.state ?? (await this.state());
     const currentMetadata = startup?.metadata ?? (await this.currentMetadata(session));
     const config = await state.readWorkspaceConfig();
@@ -1055,7 +1124,37 @@ export class WorkspaceService {
       existingLease?.pid === process.pid &&
       existingLease.hostname === hostname() &&
       existingLease.session === currentRecord.session;
-    if (ownsExistingLease) return currentRecord;
+    if (
+      startup &&
+      (!ownsExistingLease || config.get(state.sessionKey(currentRecord.branch)) !== currentRecord.session)
+    ) {
+      throw new WorkspaceError("The workspace binding or lease changed during startup");
+    }
+    if (ownsExistingLease) {
+      if (existingLease.branch === currentRecord.branch) return currentRecord;
+      if (!startup?.reload) throw new WorkspaceError("The workspace lease does not match the current checkout");
+      // Git moves branch config on rename. Only the live manager can append the new binding to its transcript.
+      return state.withMutationLock(async () => {
+        const { branch, cwd } = currentRecord;
+        const binding = await state.getWorkspaceSnapshot(branch, await state.readWorkspaceConfig());
+        const lease = await state.readLease(session);
+        if (
+          lease?.pid !== process.pid ||
+          lease.hostname !== hostname() ||
+          lease.branch !== existingLease.branch ||
+          binding?.record.session !== session ||
+          binding.session?.metadata?.branch !== lease.branch ||
+          !(await samePath(binding.record.cwd, cwd)) ||
+          (await this.git.branch(cwd)) !== branch ||
+          !(await this.isRenamedBranchBinding(binding.record, state, binding.session))
+        ) {
+          throw new WorkspaceError("Cannot verify the workspace branch rename");
+        }
+        checkSavedSession(binding);
+        await state.acquireLeaseLocked(currentRecord);
+        return currentRecord;
+      });
+    }
     return state.withMutationLock(async () => {
       const metadata = await this.currentMetadata(session);
       const record: WorkspaceRecord = {
@@ -1085,7 +1184,9 @@ export class WorkspaceService {
     });
   }
 
-  async replaceCurrentSession(options: Pick<ActivationOptions, "switchSession" | "leasePid">): Promise<Activation> {
+  async replaceCurrentSession(
+    options: Pick<ActivationOptions, "switchSession" | "leasePid" | "validateIdle">,
+  ): Promise<Activation> {
     const state = await this.state();
     return state.withMutationLock(async () => {
       const paths = await this.git.paths();
@@ -1093,10 +1194,18 @@ export class WorkspaceService {
       const branch = await this.git.branch(cwd);
       const ownerPid = options.leasePid ?? process.pid;
       await this.assertCheckoutAvailable(state, cwd, ownerPid);
-      const stored = await state.getWorkspace(branch);
-      const existing =
-        stored?.branch === branch && (await this.recordMatchesRepository(stored, state)) ? stored : undefined;
-      const prs = existing && (await samePath(existing.cwd, cwd)) ? existing.prs?.filter(isPullRequest) : undefined;
+      const config = await state.readWorkspaceConfig();
+      const binding = await state.getWorkspaceSnapshot(branch, config);
+      if (binding) checkSavedSession(binding);
+      const existing = binding?.record;
+      if (
+        existing &&
+        (!(await this.recordMatchesRepository(existing, state)) || !(await samePath(existing.cwd, cwd)))
+      ) {
+        throw new WorkspaceError(`The saved workspace ${branch} belongs to another checkout`);
+      }
+      const prs = existing?.prs;
+      options.validateIdle?.();
       const rollback: Rollback = {};
       try {
         const record = await this.createRecord(state, branch, cwd, prs);
@@ -1117,41 +1226,90 @@ export class WorkspaceService {
     });
   }
 
-  async repair(branch: string): Promise<WorkspaceRecord> {
+  async repair(branch: string, selected?: WorkspaceStatus): Promise<WorkspaceRecord> {
     const state = await this.state();
     return state.withMutationLock(async () => {
-      const existing = await state.getWorkspace(branch);
-      const lease = existing ? await state.readLease(existing.session) : undefined;
+      const config = await state.readWorkspaceConfig();
+      const binding = await state.getWorkspaceSnapshot(branch, config);
+      if (!binding || !(await this.recordMatchesRepository(binding.record, state))) {
+        throw new WorkspaceError(`No workspace state exists for ${branch}`);
+      }
+      const { record: existing, session } = binding;
+      if (
+        selected &&
+        (selected.record.session !== existing.session ||
+          selected.sessionProblem !== sessionProblem(binding) ||
+          (await this.recordIsValid(existing, state, binding)))
+      ) {
+        throw new WorkspaceError(`Workspace ${branch} changed. Select it again.`);
+      }
+      const lease = await state.readLease(existing.session);
       if (lease && (await state.processIsLive(lease))) {
         throw new WorkspaceError(`Workspace ${branch} is active in another Pi session`);
       }
-      if (existing) await state.removeKnownStaleLease(existing.session);
-      if (!existing || !(await this.recordMatchesRepository(existing, state))) {
-        throw new WorkspaceError(`No workspace state exists for ${branch}`);
-      }
       const paths = await this.git.paths();
+      let cwd = existing.cwd;
+      let prs = existing.prs;
+      if (!session) {
+        // Never substitute an empty conversation for a file that might still contain recoverable history.
+        const present = await lstat(existing.session).catch((error: unknown) => {
+          if (error instanceof Error && "code" in error && error.code === "ENOENT") return undefined;
+          throw error;
+        });
+        if (present) throw new WorkspaceError(`Restore the damaged session at ${existing.session} before you retry.`);
+        cwd = paths.worktrees.find((entry) => entry.branch === branch)?.cwd ?? paths.primaryCwd;
+        // Git config stores URLs, not head identities. Only an explicit link can restore tracking.
+        prs = existing.prUrls?.map((url): PullRequestReference => {
+          const baseRepository = pullRequestBaseRepository(url);
+          if (!baseRepository || canonicalPullRequestUrl(url) !== url)
+            throw new WorkspaceError(`Invalid PR link: ${url}`);
+          return { number: Number(url.slice(url.lastIndexOf("/") + 1)), url, baseRepository, referenceOnly: true };
+        });
+      } else if (session.truncated) {
+        if (prs?.length !== existing.prUrls?.length || !samePullRequests(prs, session.metadata?.prs)) {
+          throw new WorkspaceError(`Check the PR links in ${existing.session} and local Git config before repair.`);
+        }
+      } else {
+        checkSavedSession(binding);
+      }
+      cwd = await canonicalPath(cwd);
       if (
-        !(await pathExists(existing.cwd)) ||
-        !(await this.git.localBranchOid(branch)) ||
-        (!(await samePath(existing.cwd, paths.primaryCwd)) && (await this.git.branch(existing.cwd)) !== branch)
+        cwd === state.commonDir ||
+        !paths.worktrees.some((entry) => entry.cwd === cwd && (cwd === paths.primaryCwd || entry.branch === branch)) ||
+        !(await pathExists(cwd)) ||
+        !(await this.git.localBranchOid(branch))
       ) {
         throw new WorkspaceError(`Workspace ${branch} has no usable checkout`);
       }
-      await this.assertCheckoutAvailable(state, existing.cwd, process.pid);
-      const prs = existing.prs?.filter(isPullRequest);
-      const record: WorkspaceRecord = {
-        version: 2,
-        repository: state.commonDir,
-        branch,
-        cwd: await canonicalPath(existing.cwd),
-        ...(await state.getWorkspaceLabels(branch)),
-        session: await this.sessions.create(workspaceMetadata(state.commonDir, branch, existing.cwd, prs)),
-        ...workspacePullRequestFields(prs),
-        updatedAt: now(),
-      };
-      await state.putWorkspace(record);
-      await state.putLast(record);
-      return record;
+      await this.assertCheckoutAvailable(state, cwd, process.pid, config);
+      if (existing.worktreeId) await workspacePmRoot(state, { ...existing, cwd });
+      const metadata = workspaceMetadata(state.commonDir, branch, cwd, prs);
+      let replacement: string;
+      if (!session) {
+        replacement = await this.sessions.create(metadata);
+      } else if (session.truncated) {
+        replacement = await recoverTruncatedSession(existing.session, metadata);
+      } else {
+        if (
+          !session.metadata ||
+          !(await samePath(session.header.cwd, cwd)) ||
+          !(await workspaceMetadataMatches(session.metadata, metadata))
+        ) {
+          throw new WorkspaceError(`Check the workspace binding for ${existing.session} before repair.`);
+        }
+        replacement = await this.sessions.fork(existing.session, metadata);
+      }
+      const record = { ...existing, cwd, session: replacement, ...workspacePullRequestFields(prs), updatedAt: now() };
+      try {
+        await state.putWorkspace(record);
+        await state.putLast(record);
+        await state.removeKnownStaleLease(existing.session);
+        return record;
+      } catch (error) {
+        await state.restore(config.snapshot(state.workspaceKeys(branch)));
+        await rm(replacement, { force: true });
+        throw error;
+      }
     });
   }
 
@@ -1184,11 +1342,22 @@ export class WorkspaceService {
         : undefined;
       const binding = options.preparedCandidate ? undefined : await state.getWorkspaceSnapshot(branch, config);
       const stored = binding?.record;
+      if (binding) checkSavedSession(binding);
       const existing = options.preparedCandidate
         ? preparedExisting
         : stored?.branch === branch && (await this.recordMatchesRepository(stored, state))
           ? stored
           : undefined;
+      if (stored && !existing)
+        throw new WorkspaceError(`The session at ${stored.session} belongs to another repository`);
+      if (
+        binding?.session?.metadata &&
+        stored &&
+        binding.session.metadata.branch !== branch &&
+        !(await this.isRenamedBranchBinding(stored, state, binding.session))
+      ) {
+        throw new WorkspaceError(`Cannot verify the branch rename for ${stored.session}. Check the workspace binding.`);
+      }
       const expected = options.expectedSession
         ? await this.requireExpectedSession(branch, options.expectedSession, existing, binding)
         : undefined;
@@ -1203,6 +1372,11 @@ export class WorkspaceService {
         throw new WorkspaceError(`Workspace ${branch} is active in another Pi session`);
       }
       const mutableCheckout = this.mutableCheckoutForActivation(paths, branch, options.parallel);
+      if (mutableCheckout === paths.commonDir) {
+        throw new WorkspaceError(
+          `Cannot locate the primary checkout for ${paths.commonDir}. Run from its source directory.`,
+        );
+      }
       // Pi can fork a missing-directory session to another path without its workspace lease.
       if (mutableCheckout && !(await pathExists(mutableCheckout))) {
         throw new WorkspaceError(
@@ -1210,16 +1384,34 @@ export class WorkspaceService {
         );
       }
       if (mutableCheckout) await this.assertCheckoutAvailable(state, mutableCheckout, ownerPid, config);
+      // Reuse the verified binding. A second session manager must not write to a live conversation.
+      const liveRename =
+        options.onCurrentRename &&
+        !options.parallel &&
+        !detail &&
+        ownLease &&
+        lease.branch !== branch &&
+        binding?.session?.metadata?.branch === lease.branch &&
+        existing?.session === options.currentSession &&
+        existing?.cwd === paths.currentCwd &&
+        worktrees.some((tree) => tree.cwd === existing.cwd && tree.branch === branch)
+          ? existing
+          : undefined;
       const rollback: Rollback = {
         primary: paths.primaryCwd,
-        previousPrimaryBranch: worktrees[0].branch ?? (await this.git.branch(paths.primaryCwd)),
+        previousPrimaryBranch:
+          mutableCheckout === paths.primaryCwd
+            ? (worktrees[0].branch ?? (await this.git.branch(paths.primaryCwd)))
+            : undefined,
       };
-      let activation: { result: Activation; rollback: Rollback } | undefined;
+      let acquired: WorkspaceRecord | undefined;
+      // The network or the mutation lock can outlast the idle check in the UI.
+      options.validateIdle?.();
       try {
         if (trustedPullRequest && detail && existing) {
           await this.resolvePullRequestDivergence(branch, detail, existing, options, rollback);
         }
-        activation = await this.prepareActivationBranch(
+        const activation = await this.prepareActivationBranch(
           state,
           branch,
           pr,
@@ -1229,14 +1421,23 @@ export class WorkspaceService {
           trustedPullRequest,
           rollback,
           { paths, config, binding },
-          expected,
+          expected ?? liveRename,
         );
-        await state.acquireLeaseLocked(activation.result.record, ownerPid);
-        const switched = await options.switchSession(activation.result.record.session);
+        const { record } = activation.result;
+        const retained = ownLease && lease.session === record.session;
+        // Switching to the same file would run session_shutdown and release the lease we still need.
+        if (retained && options.currentSession && resolve(options.currentSession) === resolve(record.session)) {
+          if (lease.branch !== record.branch) await state.acquireLeaseLocked(record, ownerPid);
+          if (liveRename) options.onCurrentRename?.(record);
+          return activation.result;
+        }
+        await state.acquireLeaseLocked(record, ownerPid);
+        if (!retained) acquired = record;
+        const switched = await options.switchSession(record.session);
         if (switched.cancelled) throw new WorkspaceError("Workspace switch was cancelled");
         return activation.result;
       } catch (error) {
-        if (activation) await state.releaseLease(activation.result.record, ownerPid);
+        if (acquired) await state.releaseLease(acquired, ownerPid);
         await this.rollback(state, rollback);
         throw error;
       }
@@ -1250,6 +1451,11 @@ export class WorkspaceService {
     const state = await this.state(paths);
     return state.withMutationLock(async () => {
       const primary = paths.primaryCwd;
+      if (!options.parallel && primary === paths.commonDir) {
+        throw new WorkspaceError(
+          `Cannot locate the primary checkout for ${paths.commonDir}. Run from its source directory.`,
+        );
+      }
       const from =
         options.from === undefined
           ? await this.git.assertRef("refs/heads/main")
@@ -1259,18 +1465,17 @@ export class WorkspaceService {
       const baseBranch =
         options.from === undefined
           ? "main"
-          : options.from === "current"
-            ? await this.git.branch(paths.currentCwd)
-            : await this.git.localBranchForRef(options.from);
+          : await this.git.localBranchForRef(options.from === "current" ? "HEAD" : options.from);
       await this.git.assertNewBranch(options.branch);
       const rollback: Rollback = {
         primary,
-        previousPrimaryBranch: await this.git.branch(primary),
+        previousPrimaryBranch: options.parallel ? undefined : await this.git.branch(primary),
         createdBranch: options.branch,
       };
       const ownerPid = activation.leasePid ?? process.pid;
       if (!options.parallel) await this.assertCheckoutAvailable(state, primary, ownerPid);
       let cwd: string;
+      activation.validateIdle?.();
       try {
         if (options.parallel) {
           cwd = await this.createManagedWorktree(state, options.branch, rollback, from, false, options.pm);

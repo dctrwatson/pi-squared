@@ -20,6 +20,7 @@ export interface SessionHeader {
 export interface WorkspaceSessionSnapshot {
   header: SessionHeader;
   metadata?: WorkspaceMetadata;
+  truncated?: true;
 }
 
 interface ParsedWorkspaceMetadata {
@@ -126,27 +127,79 @@ export async function workspaceMetadataMatches(left: WorkspaceMetadata, right: W
   );
 }
 
-export async function readWorkspaceSession(session: string): Promise<WorkspaceSessionSnapshot | undefined> {
-  try {
-    const content = await readFile(session, "utf8");
-    let header: SessionHeader | undefined;
-    let metadata: WorkspaceMetadata | undefined;
-    // Check every JSON line, but do not retain messages or tool output while we look for the last binding.
-    for (const line of content.split("\n")) {
-      if (!line) continue;
-      const entry: { type?: string; cwd?: unknown; customType?: unknown; data?: ParsedWorkspaceMetadata } =
-        JSON.parse(line);
-      if (!header) {
-        if (entry.type !== "session" || typeof entry.cwd !== "string") return undefined;
-        header = entry as SessionHeader;
-      } else if (entry.type === "custom" && entry.customType === WORKSPACE_SESSION_TYPE) {
-        metadata = toMetadata(entry.data ?? {}) ?? metadata;
-      }
+function parseSession(content: string): WorkspaceSessionSnapshot | undefined {
+  let header: SessionHeader | undefined;
+  let metadata: WorkspaceMetadata | undefined;
+  // Check every line. Retain only the header and the last binding, not messages or tool output.
+  const lines = content.trimEnd().split("\n");
+  for (const [index, line] of lines.entries()) {
+    if (!line) continue;
+    let entry: { type?: string; cwd?: unknown; id?: unknown; customType?: unknown; data?: ParsedWorkspaceMetadata };
+    try {
+      entry = JSON.parse(line);
+    } catch {
+      if (header && metadata && index === lines.length - 1) return { header, metadata, truncated: true };
+      return undefined;
     }
-    return header ? { header, ...(metadata ? { metadata } : {}) } : undefined;
+    if (!entry || typeof entry.type !== "string") return undefined;
+    if (!header) {
+      if (entry.type !== "session" || typeof entry.cwd !== "string" || typeof entry.id !== "string") return undefined;
+      header = entry as SessionHeader;
+    } else if (entry.type === "session") {
+      return undefined;
+    } else if (entry.type === "custom" && entry.customType === WORKSPACE_SESSION_TYPE) {
+      metadata = toMetadata(entry.data ?? {});
+      if (!metadata) return undefined;
+    }
+  }
+  return header ? { header, ...(metadata ? { metadata } : {}) } : undefined;
+}
+
+export async function readWorkspaceSession(
+  session: string,
+  includeTruncated = false,
+): Promise<WorkspaceSessionSnapshot | undefined> {
+  try {
+    const parsed = parseSession(await readFile(session, "utf8"));
+    if (!parsed || (parsed.truncated && !includeTruncated)) return undefined;
+    // A conflicting header cannot identify the checkout that a lease protects.
+    if (
+      parsed.metadata &&
+      parsed.header.cwd !== parsed.metadata.cwd &&
+      (await canonicalPath(parsed.header.cwd)) !== (await canonicalPath(parsed.metadata.cwd))
+    )
+      return undefined;
+    return parsed;
   } catch {
     return undefined;
   }
+}
+
+export async function recoverTruncatedSession(source: string, expected: WorkspaceMetadata): Promise<string> {
+  const content = (await readFile(source, "utf8")).trim();
+  const parsed = parseSession(content);
+  if (
+    !parsed?.truncated ||
+    !parsed.metadata ||
+    !(await workspaceMetadataMatches(parsed.metadata, expected)) ||
+    (await canonicalPath(parsed.header.cwd)) !== (await canonicalPath(expected.cwd))
+  ) {
+    throw new WorkspaceError(`Cannot verify the session prefix at ${source}`);
+  }
+  // Pi's forkFrom can append a newline to its input. Leave the damaged file byte-for-byte intact.
+  const { SessionManager } = await import("@earendil-works/pi-coding-agent");
+  const manager = SessionManager.create(expected.cwd, dirname(source));
+  const path = manager.getSessionFile();
+  if (!path) throw new WorkspaceError("Pi session storage is disabled");
+  const header = {
+    ...parsed.header,
+    id: manager.getSessionId(),
+    timestamp: new Date().toISOString(),
+    parentSession: source,
+  };
+  const entries = content.slice(content.indexOf("\n"), content.lastIndexOf("\n") + 1);
+  await writeFile(path, JSON.stringify(header) + entries, { flag: "wx", mode: 0o600 });
+  return path;
 }
 
 export function sessionHasAutomaticWorkspaceName(
@@ -252,7 +305,7 @@ export class PiSessionStore implements SessionStore {
   }
 
   async validateSnapshot(current: WorkspaceSessionSnapshot | undefined, expected: WorkspaceMetadata): Promise<boolean> {
-    if (!current?.metadata) return false;
+    if (!current?.metadata || current.truncated) return false;
     if ((await canonicalPath(current.header.cwd)) !== (await canonicalPath(expected.cwd))) return false;
     return workspaceMetadataMatches(current.metadata, expected);
   }

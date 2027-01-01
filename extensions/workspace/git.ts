@@ -1,6 +1,6 @@
 import { constants } from "node:fs";
 import { access, mkdir, realpath, symlink } from "node:fs/promises";
-import { basename, dirname, join, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { conciseProcessError, NodeProcessRunner, type ProcessRunner, WorkspaceError } from "./process.ts";
 import type { Worktree } from "./types.ts";
 
@@ -75,23 +75,59 @@ export class GitRepository {
     return (await this.tryRun(args)).ok;
   }
 
+  private async runPath(args: string[], cwd = this.cwd): Promise<string> {
+    const result = await this.runner.run("git", args, { cwd });
+    if (result.code !== 0) throw conciseProcessError("git", args, result);
+    return result.stdout.replace(/\n$/, "");
+  }
+
+  async absoluteGitDir(cwd = this.cwd): Promise<string> {
+    return realpath(await this.runPath(["rev-parse", "--absolute-git-dir"], cwd));
+  }
+
   async paths(): Promise<RepositoryPaths> {
+    return this.resolvePaths(this.listWorktrees());
+  }
+
+  private async resolvePaths(list: Promise<Worktree[]>): Promise<RepositoryPaths> {
     const [topLevel, formattedCommonDir, worktrees] = await Promise.all([
-      this.run(["rev-parse", "--show-toplevel"]),
+      this.runPath(["rev-parse", "--show-toplevel"]),
       this.tryRun(["rev-parse", "--path-format=absolute", "--git-common-dir"]),
-      this.worktrees(),
+      list,
     ]);
-    const commonDirValue = formattedCommonDir.ok
-      ? formattedCommonDir.stdout.trim()
-      : await this.run(["rev-parse", "--git-common-dir"]);
+    const formattedPath = formattedCommonDir.stdout.replace(/\n$/, "");
+    const commonDirValue =
+      formattedCommonDir.ok && isAbsolute(formattedPath)
+        ? formattedPath
+        : await this.runPath(["rev-parse", "--git-common-dir"]);
+    const [commonDir, currentCwd] = await Promise.all([
+      canonicalPath(resolve(this.cwd, commonDirValue)),
+      canonicalPath(topLevel),
+    ]);
     const primary = worktrees[0];
     if (!primary) throw new WorkspaceError("Git did not report a primary checkout");
-    return {
-      commonDir: await canonicalPath(resolve(topLevel, commonDirValue)),
-      primaryCwd: await canonicalPath(primary.cwd),
-      currentCwd: await canonicalPath(topLevel),
-      worktrees,
-    };
+    if (primary.cwd !== currentCwd) {
+      if (!worktrees.slice(1).some((worktree) => worktree.cwd === currentCwd)) {
+        // Git can list the main Git directory instead of the checkout that contains its gitfile.
+        const gitDir = await this.absoluteGitDir();
+        if (gitDir !== commonDir) throw new WorkspaceError(`Git did not report the checkout at ${currentCwd}`);
+        primary.cwd = currentCwd;
+      } else if (primary.cwd === commonDir) {
+        const worktree = await this.tryRun(["config", "--local", "--path", "--get", "core.worktree"]);
+        const configuredPath = worktree.stdout.replace(/\n$/, "");
+        // A separate Git directory can lack a reverse link. Keep the admin path as a sentinel for
+        // callers that only need the linked checkout. Never select it as a source directory.
+        if (!worktree.ok || !configuredPath) return { commonDir, primaryCwd: commonDir, currentCwd, worktrees };
+        const candidate = resolve(commonDir, configuredPath);
+        const verified = await this.tryRun(["rev-parse", "--absolute-git-dir", "--show-toplevel"], candidate);
+        const source = await canonicalPath(candidate);
+        if (!verified.ok || verified.stdout !== `${commonDir}\n${source}\n`) {
+          throw new WorkspaceError(`Cannot verify the primary checkout at ${candidate}`);
+        }
+        primary.cwd = source;
+      }
+    }
+    return { commonDir, primaryCwd: primary.cwd, currentCwd, worktrees };
   }
 
   async branch(cwd = this.cwd): Promise<string> {
@@ -164,7 +200,18 @@ export class GitRepository {
   }
 
   async worktrees(): Promise<Worktree[]> {
-    const output = await this.run(["worktree", "list", "--porcelain"]);
+    const worktrees = await this.listWorktrees();
+    const primary = worktrees[0];
+    // Keep a normal worktree refresh to one Git process.
+    if (!primary || !(await existingPath(join(primary.cwd, ".git")))) {
+      await this.resolvePaths(Promise.resolve(worktrees));
+    }
+    return worktrees;
+  }
+
+  private async listWorktrees(): Promise<Worktree[]> {
+    const nulOutput = await this.tryRun(["worktree", "list", "--porcelain", "-z"]);
+    const output = nulOutput.ok ? nulOutput.stdout : await this.run(["worktree", "list", "--porcelain"]);
     const records: Worktree[] = [];
     let cwd: string | undefined;
     let branch: string | undefined;
@@ -178,13 +225,15 @@ export class GitRepository {
       branch = undefined;
       detached = false;
     };
-    for (const line of output.split("\n")) {
+    for (const line of output.split(nulOutput.ok ? "\0" : "\n")) {
       if (!line) {
         flush();
         continue;
       }
-      if (line.startsWith("worktree ")) cwd = line.slice("worktree ".length);
-      else if (line.startsWith("branch refs/heads/")) branch = line.slice("branch refs/heads/".length);
+      if (line.startsWith("worktree ")) {
+        cwd = line.slice("worktree ".length);
+        if (!nulOutput.ok && cwd.startsWith('"')) throw new WorkspaceError("Git reported a quoted worktree path");
+      } else if (line.startsWith("branch refs/heads/")) branch = line.slice("branch refs/heads/".length);
       else if (line === "detached") detached = true;
       else if (line === "locked" || line.startsWith("locked ")) locked = true;
     }

@@ -13,13 +13,26 @@ import {
   parseWorkspaceTarget,
   WorkspaceService,
 } from "./core.ts";
+import { canonicalPath } from "./git.ts";
 import { normalizeWorkspaceLabels, workspaceLabelText } from "./labels.ts";
 import { registerLaunchPi } from "./launch-pi.ts";
 import { protectPlainCheckout, workspacePmRoot } from "./pm.ts";
 import { savedPullRequestLabels, savedPullRequestNumbers, savedPullRequestTarget } from "./pr-display.ts";
 import { WorkspaceError } from "./process.ts";
-import { sessionHasAutomaticWorkspaceName, WORKSPACE_SESSION_NAME_TYPE, WORKSPACE_SESSION_TYPE } from "./sessions.ts";
-import type { PullRequestDivergenceChoice, WorkspaceRecord, WorkspaceStatus } from "./types.ts";
+import {
+  sessionHasAutomaticWorkspaceName,
+  WORKSPACE_SESSION_NAME_TYPE,
+  WORKSPACE_SESSION_TYPE,
+  workspaceMetadata,
+} from "./sessions.ts";
+import type { WorkspaceState } from "./state.ts";
+import type {
+  LeaseRecord,
+  PullRequestDivergenceChoice,
+  WorkspaceMetadata,
+  WorkspaceRecord,
+  WorkspaceStatus,
+} from "./types.ts";
 
 export const WORKSPACE_PM_SKILL_PATH = join(
   dirname(fileURLToPath(import.meta.url)),
@@ -428,12 +441,26 @@ async function choosePullRequestDivergence(
   return confirmed ? "reset" : "cancel";
 }
 
-function switchWorkspaceSession(ctx: ExtensionCommandContext, session: string): Promise<{ cancelled: boolean }> {
-  return ctx.switchSession(session, {
-    withSession: async (replacement) => {
-      replacement.ui.notify("Workspace ready", "info");
-    },
-  });
+async function waitForWorkspaceIdle(ctx: ExtensionCommandContext) {
+  const session = ctx.sessionManager.getSessionFile();
+  const validate = () => {
+    if (ctx.sessionManager.getSessionFile() !== session) throw new WorkspaceError("The active Pi session changed");
+    if (!ctx.isIdle()) throw new WorkspaceError("Pi is no longer idle. Retry the workspace command after the turn.");
+  };
+  await ctx.waitForIdle();
+  validate();
+  return { validate, session };
+}
+
+function workspaceSessionSwitcher(ctx: ExtensionCommandContext, validate: () => void) {
+  return (session: string) => {
+    validate();
+    return ctx.switchSession(session, {
+      withSession: async (replacement) => {
+        replacement.ui.notify("Workspace ready", "info");
+      },
+    });
+  };
 }
 
 async function switchWorkspace(
@@ -441,18 +468,36 @@ async function switchWorkspace(
   ctx: ExtensionCommandContext,
   target: NonNullable<ReturnType<typeof parseWorkspaceTarget>>,
   parallel: boolean,
+  idle: Awaited<ReturnType<typeof waitForWorkspaceIdle>>,
+  onCurrentRename?: (record: WorkspaceRecord) => void,
 ): Promise<void> {
+  idle.validate();
   await service.activate(target, {
     parallel,
-    resolvePullRequestDivergence: (divergence) =>
-      choosePullRequestDivergence(ctx, divergence.branch, divergence.canFastForward),
-    switchSession: (session) => switchWorkspaceSession(ctx, session),
+    currentSession: idle.session,
+    onCurrentRename,
+    validateIdle: idle.validate,
+    resolvePullRequestDivergence: async (divergence) => {
+      idle.validate();
+      const choice = await choosePullRequestDivergence(ctx, divergence.branch, divergence.canFastForward);
+      idle.validate();
+      return choice;
+    },
+    switchSession: workspaceSessionSwitcher(ctx, idle.validate),
   });
 }
 
-async function replaceCurrentWorkspaceSession(service: WorkspaceService, ctx: ExtensionCommandContext): Promise<void> {
-  await service.replaceCurrentSession({
-    switchSession: (session) => switchWorkspaceSession(ctx, session),
+async function createWorkspace(
+  service: WorkspaceService,
+  ctx: ExtensionCommandContext,
+  options: ReturnType<typeof parseNewWorkspace>,
+): Promise<void> {
+  const { validate } = await waitForWorkspaceIdle(ctx);
+  validate();
+  await service.create(options, {
+    parallel: options.parallel,
+    validateIdle: validate,
+    switchSession: workspaceSessionSwitcher(ctx, validate),
   });
 }
 
@@ -468,7 +513,10 @@ export function staleWorkspaceTarget(status: WorkspaceStatus): NonNullable<Retur
 export async function picker(service: WorkspaceService, ctx: ExtensionCommandContext): Promise<void> {
   const statuses = await service.list({ forPicker: true });
   const active = statuses.filter((status) => status.active);
-  const selectable = statuses.filter((status) => !status.active);
+  const selectable = statuses.filter((status) => !status.active && !status.leaseError);
+  for (const status of statuses) {
+    if (status.leaseError) ctx.ui.notify(`${status.record.branch}: ${status.leaseError}`, "warning");
+  }
   if (active.length > 0) ctx.ui.notify(`Active workspaces: ${activeWorkspaceText(active)}`, "info");
   const newAction = "New workspace…";
   const promoteAction = "Promote current workspace…";
@@ -479,21 +527,25 @@ export async function picker(service: WorkspaceService, ctx: ExtensionCommandCon
   if (selected === newAction) {
     const branch = await ctx.ui.input("New workspace branch", "feature/name");
     if (!branch?.trim()) return;
-    const options = parseNewWorkspace([branch.trim()]);
-    await service.create(options, {
-      parallel: options.parallel,
-      switchSession: (session) => ctx.switchSession(session),
-    });
+    await createWorkspace(service, ctx, parseNewWorkspace([branch.trim()]));
     return;
   }
   if (selected === promoteAction) {
+    const idle = await waitForWorkspaceIdle(ctx);
     const branch = await service.git.branch(ctx.cwd);
-    await switchWorkspace(service, ctx, { type: "branch", branch }, true);
+    await switchWorkspace(service, ctx, { type: "branch", branch }, true, idle);
     return;
   }
   const status = labeledStatuses.find((candidate) => candidate.label === selected)?.status;
   if (!status) return;
-  if (status.stale) {
+  if (status.sessionProblem) {
+    const { branch, session } = status.record;
+    const message =
+      status.sessionProblem === "truncated"
+        ? `Copy the complete entries for ${branch} to a new session? The last line is damaged. Keep the original at ${session}.`
+        : `Cannot read ${session}. If it is missing, start a new session for ${branch}? Saved PRs become references until you link them again.`;
+    if (!(await ctx.ui.confirm("Repair workspace", message))) return;
+  } else if (status.stale) {
     const pullRequests = savedPullRequestNumbers(status.record);
     if (pullRequests.length > 0) {
       const numbers = pullRequests.map((number) => `#${number}`);
@@ -514,11 +566,16 @@ export async function picker(service: WorkspaceService, ctx: ExtensionCommandCon
       );
       return;
     }
-    const repair = await ctx.ui.confirm("Repair workspace", `Create a new session for ${status.record.branch}?`);
+    const repair = await ctx.ui.confirm(
+      "Repair workspace",
+      `Verify and copy the saved conversation for ${status.record.branch}? Keep the original at ${status.record.session}.`,
+    );
     if (!repair) return;
-    await service.repair(status.record.branch);
   }
-  await switchWorkspace(service, ctx, { type: "branch", branch: status.record.branch }, false);
+  const idle = await waitForWorkspaceIdle(ctx);
+  idle.validate();
+  if (status.stale) await service.repair(status.record.branch, status);
+  await switchWorkspace(service, ctx, { type: "branch", branch: status.record.branch }, false, idle);
 }
 
 export async function handleWorkspace(
@@ -526,7 +583,7 @@ export async function handleWorkspace(
   ctx: ExtensionCommandContext,
   service = new WorkspaceService(ctx.cwd),
   adopt?: () => Promise<void>,
-  onRename?: (record: WorkspaceRecord) => void,
+  onRename?: (record: WorkspaceRecord, change: "label" | "branch") => void,
 ): Promise<void> {
   if (!isTui(ctx)) return;
   try {
@@ -538,7 +595,7 @@ export async function handleWorkspace(
     if (words[0] === "describe") {
       const options = parseWorkspaceDescribe(words.slice(1));
       const record = await service.describe(options);
-      if (options.name !== undefined) onRename?.(record);
+      if (options.name !== undefined) onRename?.(record, "label");
       ctx.ui.notify(`Workspace labels updated for ${record.branch}.`, "info");
       return;
     }
@@ -553,19 +610,15 @@ export async function handleWorkspace(
     if (words[0] === "new") {
       const withoutCommand = words.slice(1);
       if (withoutCommand.length === 0) {
-        await replaceCurrentWorkspaceSession(service, ctx);
+        const { validate } = await waitForWorkspaceIdle(ctx);
+        validate();
+        await service.replaceCurrentSession({
+          validateIdle: validate,
+          switchSession: workspaceSessionSwitcher(ctx, validate),
+        });
         return;
       }
-      const options = parseNewWorkspace(withoutCommand);
-      await service.create(options, {
-        parallel: options.parallel,
-        switchSession: (session) =>
-          ctx.switchSession(session, {
-            withSession: async (replacement) => {
-              replacement.ui.notify("Workspace ready", "info");
-            },
-          }),
-      });
+      await createWorkspace(service, ctx, parseNewWorkspace(withoutCommand));
       return;
     }
     let parallel = false;
@@ -581,13 +634,21 @@ export async function handleWorkspace(
         await picker(service, ctx);
         return;
       }
+      const idle = await waitForWorkspaceIdle(ctx);
       const branch = await service.git.branch(ctx.cwd);
-      await switchWorkspace(service, ctx, { type: "branch", branch }, true);
+      await switchWorkspace(service, ctx, { type: "branch", branch }, true, idle);
       return;
     }
     const target = parseWorkspaceTarget(targets[0] ?? "");
     if (!target) throw new WorkspaceError("A workspace target is required");
-    await switchWorkspace(service, ctx, target, parallel);
+    await switchWorkspace(
+      service,
+      ctx,
+      target,
+      parallel,
+      await waitForWorkspaceIdle(ctx),
+      onRename && ((record) => onRename(record, "branch")),
+    );
   } catch (error) {
     ctx.ui.notify(errorText(error), "error");
   }
@@ -599,6 +660,7 @@ export default function workspaceExtension(pi: ExtensionAPI, options: WorkspaceE
   let workspaceCwd: string | undefined;
   let completionCandidates: Promise<WorkspaceCompletionCandidates> | undefined;
   let owned: { branch: string; cwd: string; session: string } | undefined;
+  let heldLease: { state: WorkspaceState; lease: LeaseRecord } | undefined;
   let adoptedSkill: Skill | undefined;
   let initialTitle: (() => void) | undefined;
   let releasePlainCheckout: (() => Promise<void>) | undefined;
@@ -736,8 +798,7 @@ export default function workspaceExtension(pi: ExtensionAPI, options: WorkspaceE
       const manager = ctx.sessionManager;
       const session = manager.getSessionFile();
       if (!session) throw new WorkspaceError("Adoption requires a saved Pi session");
-      await ctx.waitForIdle();
-      if (manager.getSessionFile() !== session) throw new WorkspaceError("The active Pi session changed");
+      const idle = await waitForWorkspaceIdle(ctx);
       // Pi discovers extension skills at session start. Add this skill to the next prompt without reloading extensions.
       const { getAgentDir, loadSkills } = await import("@earendil-works/pi-coding-agent");
       const { skills } = loadSkills({
@@ -746,11 +807,15 @@ export default function workspaceExtension(pi: ExtensionAPI, options: WorkspaceE
         skillPaths: [WORKSPACE_PM_SKILL_PATH],
         includeDefaults: false,
       });
+      idle.validate();
       const { record, pm } = await service.adopt(session, manager.getSessionId(), (metadata) => {
-        if (manager.getSessionFile() !== session) throw new WorkspaceError("The active Pi session changed");
+        idle.validate();
         pi.appendEntry(WORKSPACE_SESSION_TYPE, metadata);
       });
       owned = { branch: record.branch, cwd: record.cwd, session: record.session };
+      // The lease now protects this checkout, including across a reload.
+      await releasePlainCheckout?.();
+      releasePlainCheckout = undefined;
       pmRoot = pm;
       adoptedSkill = skills[0];
       completionCandidates = undefined;
@@ -762,8 +827,16 @@ export default function workspaceExtension(pi: ExtensionAPI, options: WorkspaceE
       setWorkspaceTitle(ctx, record);
       ctx.ui.notify(`Workspace ${record.branch} is active. PM repository: ${pm.root}`, "info");
     };
-    await handleWorkspace(args, ctx, service, adopt, (record) => {
-      if (owned?.session === record.session) setWorkspaceTitle(ctx, record);
+    await handleWorkspace(args, ctx, service, adopt, (record, change) => {
+      if (owned?.session !== record.session) return;
+      if (change === "branch") {
+        pi.appendEntry(
+          WORKSPACE_SESSION_TYPE,
+          workspaceMetadata(record.repository, record.branch, record.cwd, record.prs),
+        );
+        owned = { branch: record.branch, cwd: record.cwd, session: record.session };
+      }
+      setWorkspaceTitle(ctx, record);
     });
   };
 
@@ -795,27 +868,28 @@ export default function workspaceExtension(pi: ExtensionAPI, options: WorkspaceE
     }
     event.systemPromptOptions.sections.workspace = `${WORKSPACE_PROMPT_GUIDANCE}${pmGuidance}`;
   });
-  pi.on("session_start", async (_event, ctx) => {
+  pi.on("session_start", async (event, ctx) => {
     owned = undefined;
+    heldLease = undefined;
+    initialTitle = undefined;
     registerPrLinkTool(false);
     workspaceCwd = ctx.cwd;
     adoptedSkill = undefined;
     pmRoot = undefined;
-    const service = createService(ctx.cwd);
+    let needsProtection = false;
     try {
+      const service = createService(ctx.cwd);
       const session = ctx.sessionManager.getSessionFile();
       const worktree = await service.git.tryRun(["rev-parse", "--is-inside-work-tree"]);
       if (!worktree.ok || worktree.stdout.trim() !== "true") return;
       const state = await service.state();
+      // An invalid lease for this exact file is not permission to open it as an unprotected session.
+      needsProtection = Boolean(session);
       const lease = session ? await state.readLease(session) : undefined;
-      if (
-        !session ||
-        !lease ||
-        lease.pid !== process.pid ||
-        lease.hostname !== hostname() ||
-        lease.session !== session
-      ) {
-        releasePlainCheckout = await protectPlainCheckout(state);
+      if (!session || !lease || lease.pid !== process.pid || lease.hostname !== hostname()) {
+        needsProtection = state.currentCwd !== state.primaryCwd;
+        releasePlainCheckout = await protectPlainCheckout(state, ctx.sessionManager.getSessionId?.() ?? session);
+        needsProtection = false;
         if (hasWorkspaceMetadata(ctx.sessionManager.getEntries?.())) {
           ctx.ui.notify(
             "Workspace activation skipped: this Pi process does not own the workspace lease. Run piw --current to activate workspace features.",
@@ -824,25 +898,55 @@ export default function workspaceExtension(pi: ExtensionAPI, options: WorkspaceE
         }
         return;
       }
-      const metadata = await service.currentMetadata(session);
-      const name = ctx.sessionManager.getSessionName();
-      if (!name || sessionHasAutomaticWorkspaceName(ctx.sessionManager.getEntries(), name)) {
-        pi.setSessionName(metadata.branch);
-        pi.appendEntry(WORKSPACE_SESSION_NAME_TYPE, { branch: metadata.branch });
+      heldLease = { state, lease };
+
+      let metadata: WorkspaceMetadata | undefined;
+      try {
+        metadata = await service.currentMetadata(session);
+      } catch (error) {
+        if (event.reason !== "reload") throw error;
+        const result = await service.git.tryRun(["symbolic-ref", "--quiet", "HEAD"]);
+        if (result.ok || result.stderr) throw error;
       }
-      pi.appendEntry(WORKSPACE_SESSION_TYPE, metadata);
-      const record = await service.registerCurrent(session, true, { state, metadata });
-      if (!record) return;
+      let record: WorkspaceRecord | undefined;
+      if (metadata) {
+        if (metadata.repository !== lease.repository) {
+          throw new WorkspaceError("The workspace lease does not match the current repository");
+        }
+        record = await service.registerCurrent(session, true, { state, metadata, reload: event.reason === "reload" });
+        if (!record || record.branch !== metadata.branch || record.session !== session) {
+          throw new WorkspaceError("The workspace session does not match its lease");
+        }
+        const name = ctx.sessionManager.getSessionName();
+        if (!name || sessionHasAutomaticWorkspaceName(ctx.sessionManager.getEntries(), name)) {
+          pi.setSessionName(metadata.branch);
+          pi.appendEntry(WORKSPACE_SESSION_NAME_TYPE, { branch: metadata.branch });
+        }
+        pi.appendEntry(WORKSPACE_SESSION_TYPE, metadata);
+      } else {
+        // A reload replaces the extension, not the session. Do not rewrite a binding for detached HEAD.
+        record = await state.getWorkspace(lease.branch);
+        if (
+          !record ||
+          record.session !== session ||
+          record.repository !== lease.repository ||
+          (await canonicalPath(record.cwd)) !== state.currentCwd ||
+          (await service.git.branchOid()) !== (await service.git.localBranchOid(lease.branch))
+        ) {
+          throw new WorkspaceError("Detached HEAD does not match the leased workspace");
+        }
+      }
       owned = { branch: record.branch, cwd: record.cwd, session: record.session };
-      registerPrLinkTool(true);
+      registerPrLinkTool(metadata !== undefined);
       if (ctx.mode === "tui") initialTitle = () => setWorkspaceTitle(ctx, record);
       if (record.worktreeId !== undefined || (await service.git.isManagedWorktree(record.cwd, state))) {
         pmRoot = await workspacePmRoot(state, record).catch(() => undefined);
         if (!pmRoot) ctx.ui.notify("Workspace PM repository is unavailable; PM guidance is disabled.", "warning");
       }
     } catch (error) {
-      ctx.ui.notify(`Workspace unavailable: ${errorText(error)}`, "error");
-      ctx.shutdown();
+      const fatal = needsProtection && event.reason !== "reload";
+      ctx.ui.notify(`Workspace unavailable: ${errorText(error)}`, fatal ? "error" : "warning");
+      if (fatal) ctx.shutdown();
     }
   });
   pi.on("session_shutdown", async (event, ctx) => {
@@ -850,15 +954,15 @@ export default function workspaceExtension(pi: ExtensionAPI, options: WorkspaceE
     pmRoot = undefined;
     registerPrLinkTool(false);
     adoptedSkill = undefined;
-    await releasePlainCheckout?.();
-    releasePlainCheckout = undefined;
-    if (!owned) return;
     try {
       if (event.reason !== "reload") {
-        const state = await createService(ctx.cwd).state();
-        await state.releaseLease(owned);
+        await releasePlainCheckout?.();
+        releasePlainCheckout = undefined;
+        if (heldLease) await heldLease.state.releaseLease(heldLease.lease);
+        else if (owned) await (await createService(ctx.cwd).state()).releaseLease(owned);
       }
     } finally {
+      heldLease = undefined;
       owned = undefined;
     }
   });

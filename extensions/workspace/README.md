@@ -35,7 +35,9 @@ Adoption requires a saved conversation on a local branch. It refuses a primary o
 - `create_workspace` creates an inactive managed workspace for a new local branch. It returns the source directory for `launch_pi`.
 - `launch_pi` starts interactive Pi for a workspace in a new Ghostty tab. It runs `piw` in the selected directory with the supplied initial prompt.
 
-The picker's `New workspace…` action creates a managed worktree.
+The picker's `New workspace…` action creates a managed worktree. New primary-checkout workspaces, including `--no-worktree`, have no PM repository or PM skill. Promote the workspace to add them. Recovery can reuse a retained PM repository.
+
+Pi waits for the current turn to finish before it changes a checkout or session. If you select the workspace you already own, Pi keeps the current session and lease. An explicit PR target can still prompt for an update.
 
 Workspace names and descriptions identify purpose. They do not change branch identity or the Pi session name. The picker shows labels with the branch name so that each choice remains identifiable. Labels must be single-line text without control characters. The extension trims surrounding spaces.
 
@@ -47,7 +49,7 @@ Without `--from`, `/ws new <branch>` and `piw new <branch>` use only `refs/heads
 
 `/ws merge` and `/ws prune` are retired. Pi does not merge branches or remove worktrees on exit. Use GitHub for merges and `piw prune` for cleanup.
 
-The picker reads local Git, session, and lease state only. It does not call `gh`. Active workspaces appear in a status message and are not choices. Picker rows and `piw` lists show PR numbers for tracked links and full URLs for references. When you select a stale workspace with tracked links, the picker shows a `/ws #N` repair command for each tracked link. These explicit commands can contact GitHub.
+The picker reads local Git, session, and lease state only. It does not call `gh`. Active workspaces appear in a status message and are not choices. Picker rows and `piw` lists show PR numbers for tracked links and full URLs for references. For a damaged or missing session, select the stale row to review the [recovery options](#session-recovery). For other stale workspaces with tracked links, the picker shows explicit `/ws #N` commands. Only explicit PR commands can contact GitHub during activation.
 
 ## Tools
 
@@ -178,13 +180,27 @@ The extension stores workspace bindings and labels in shared local Git config:
 
 Session headers and `pi-workspace` custom session metadata contain the detailed workspace validation data. Labels are branch config, not branch identity. Git branch rename moves branch-scoped config, including labels. Clearing a label removes its config value. `piw describe` and `/ws describe` update labels only; they do not launch or switch Pi, change a session name, or alter leases or sessions. Lease names use the central session path, so a rename keeps its live lease. New managed worktrees are at `<git-common-dir>/pi-workspaces/<12-character-branch-hash>/src`. The extension initializes an empty Git repository at the sibling `pm` path for temporary working notes. When `create_workspace` gets `pm`, that sibling path is a symlink to the specified existing PM worktree. While its workspace is active, the `workspace-pm` skill is available for plans, tasks, decisions, and related records. New workspaces need no Git exclude entry. Lease files remain below `<git-common-dir>/pi-workspaces/.state`. A private Git ref provides the operation lock.
 
-Adoption puts PM in `<git-common-dir>/pi-workspaces/pm/<workspace-id>`. It does not use or change a sibling `pm` directory. Pi records the ID in the worktree's Git administration directory and in branch config. A replacement worktree at the same path does not inherit the ID. A plain Pi session with this extension in an existing workspace protects the checkout from pruning without taking its session lease.
+Adoption puts PM in `<git-common-dir>/pi-workspaces/pm/<workspace-id>`. It does not use or change a sibling `pm` directory. Pi records the ID in the worktree's Git administration directory and in branch config. A replacement worktree at the same path does not inherit the ID. Plain Pi with this extension records a guard in the Git administration directory of a linked checkout. This prevents pruning even if another session adopts the checkout later. The guard does not create a binding or take a workspace lease. If Pi identifies a linked checkout but cannot install its guard, it stops at startup.
 
 In a normal checkout, the Git common directory is `<repo>/.git`. Search tools that skip `.git` do not show managed workspaces when run from the primary checkout. Options such as `rg --hidden` can include these files. Search from the workspace's `src` directory to include its source files. `git clean -ffdx` from the primary checkout does not remove these workspaces.
 
 Existing `<repo>/.ws/<12-character-branch-hash>/src` workspaces remain supported at their recorded paths. The extension does not move them or change their session paths. It preserves existing `/.ws/` exclude entries. `git clean -ffdx` can still remove these older workspaces. Do not run it when you need them.
 
-The extension validates session cwd and workspace metadata before reuse. It adds workspace metadata to active Pi sessions before it maps them. A live lease prevents another process from changing the same checkout, including serial primary workspaces. It can repair a stale branch session mapping when its checkout is usable.
+The extension checks the session's working directory and workspace metadata before reuse. A live lease blocks other Pi workspace operations that would change the same checkout, including serial primary workspaces. Operations retry brief lock conflicts with another local process. If a lease is invalid, the list and picker identify the file. You can still open an independent checkout when the saved session identifies the affected checkout. Do not remove a lease until you verify that no process owns the session.
+
+After `git branch -m`, run `/reload` or `/ws <new-branch>` to update the live workspace. If a different branch uses the old name, Pi checks the reflog for the rename. If Pi cannot verify the change, check the branch binding before you resume.
+
+A detached primary HEAD does not block independent worktrees. Commands that change the primary checkout still require a branch. If you reload Pi during a rebase, Pi keeps the lease. PR linking is unavailable while HEAD is detached. If the checkout no longer matches the leased tip, Pi also suspends workspace guidance and PM. Reload after you finish the rebase.
+
+### Session recovery
+
+Normal resume and `--expect-session` do not replace a damaged or missing transcript. Restore the file, or open `/ws` and select its stale row:
+
+- If only the final JSON line is incomplete and the binding matches, confirm to copy the complete entries into a new session beside the original. The original file and verified PR links stay intact.
+- If the file is missing, you can confirm a fresh session. Pi keeps the saved URLs as references because local Git config has no PR head identities. Link the PRs again to restore tracking.
+- For other damage or inconsistent PR metadata, restore the original file and check the branch's local Git config. Pi does not discard unreadable history.
+
+The picker does not contact GitHub for these repairs.
 
 Activation rejects a registered checkout whose directory is missing before it changes bindings or leases or switches sessions. It does not use Pi's missing-directory `Continue` or `Fork` choices. Restore the directory, or inspect `git worktree list` and use `git worktree prune` to remove stale registrations. Then run `/ws <branch>` without `--worktree` to recover into the primary checkout. This recovery forks the saved session before the switch and preserves the original session file. It does not remove the old workspace's PM directory.
 

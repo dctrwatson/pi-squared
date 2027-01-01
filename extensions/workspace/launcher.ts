@@ -127,6 +127,7 @@ function recency(timestamp: number | undefined): string {
 }
 
 function workspaceState(status: WorkspaceStatus): string {
+  if (status.leaseError) return "invalid lease";
   const state = [status.active ? `active (PID ${status.activeLease?.pid ?? "unknown"})` : "inactive"];
   if (status.dirty) state.push("dirty");
   if (status.stale) state.push("stale");
@@ -166,6 +167,9 @@ export function formatWorkspaceList(statuses: WorkspaceStatus[], includeReposito
   const widths = headings.map((heading, index) =>
     Math.max(heading.length, ...rows.map((row) => row[index]?.length ?? 0)),
   );
+  const diagnostics = statuses.flatMap((status) =>
+    status.leaseError ? [`${status.record.branch}: ${status.leaseError}\n`] : [],
+  );
   return `${[headings, ...rows]
     .map((row) =>
       row
@@ -173,7 +177,7 @@ export function formatWorkspaceList(statuses: WorkspaceStatus[], includeReposito
         .join("  ")
         .trimEnd(),
     )
-    .join("\n")}\n`;
+    .join("\n")}\n${diagnostics.join("")}`;
 }
 
 async function listWorkspaces(service: WorkspaceService, scope?: "global" | "local"): Promise<ListPlan> {

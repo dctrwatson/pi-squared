@@ -4,12 +4,12 @@ import { hostname } from "node:os";
 import { dirname, join } from "node:path";
 import type { WorkspacePmRoot } from "../shared/workspace-pm.ts";
 import { WorkspaceError } from "./process.ts";
-import type { WorkspaceState } from "./state.ts";
+import { publishWorkspaceFile, stableHash, type WorkspaceState } from "./state.ts";
 import type { WorkspaceRecord } from "./types.ts";
 
 // Git removes this directory with the worktree. A new checkout at the same path must not inherit ownership.
 async function markerPath(state: WorkspaceState, cwd: string): Promise<string> {
-  const directory = await realpath(await state.git.run(["rev-parse", "--absolute-git-dir"], cwd));
+  const directory = await state.git.absoluteGitDir(cwd);
   if (dirname(directory) !== join(state.commonDir, "worktrees")) {
     throw new WorkspaceError("The checkout is not a linked worktree of this repository");
   }
@@ -18,30 +18,37 @@ async function markerPath(state: WorkspaceState, cwd: string): Promise<string> {
 
 const OPEN_PREFIX = "pi-workspace-open-";
 
-// Plain Pi does not own a session lease. Protect an existing workspace checkout without granting workspace tools.
-export async function protectPlainCheckout(state: WorkspaceState): Promise<(() => Promise<void>) | undefined> {
+// A peer can adopt a linked checkout after plain Pi starts. The guard does not grant workspace tools.
+export async function protectPlainCheckout(
+  state: WorkspaceState,
+  sessionId?: string,
+): Promise<(() => Promise<void>) | undefined> {
   if (state.currentCwd === state.primaryCwd) return undefined;
-  const marker = await markerPath(state, state.currentCwd);
-  if (!(await state.git.isManagedWorktree(state.currentCwd, state))) {
-    try {
-      await lstat(marker);
-    } catch (error) {
-      if (error instanceof Error && "code" in error && error.code === "ENOENT") return undefined;
-      throw error;
-    }
-  }
-  const path = join(dirname(marker), OPEN_PREFIX + randomUUID());
-  await state.withMutationLock(() =>
-    writeFile(path, JSON.stringify({ pid: process.pid, hostname: hostname() }), { flag: "wx" }),
-  );
-  return () => unlink(path).catch(() => undefined);
+  // Reload replaces the extension instance. The new instance must find the same guard without a gap.
+  const owner = JSON.stringify({ pid: process.pid, hostname: hostname() });
+  const id = sessionId ? stableHash(`${owner}:${sessionId}`, 32) : randomUUID();
+  return state.withMutationLock(async () => {
+    const directory = dirname(await markerPath(state, state.currentCwd));
+    const path = join(directory, OPEN_PREFIX + id);
+    await publishWorkspaceFile(path, owner, true);
+    return () => unlink(path).catch(() => undefined);
+  });
 }
 
 export async function assertNoPlainSession(state: WorkspaceState, cwd: string): Promise<void> {
   const directory = dirname(await markerPath(state, cwd));
   for (const name of await readdir(directory)) {
     if (!name.startsWith(OPEN_PREFIX)) continue;
-    const owner: unknown = JSON.parse(await readFile(join(directory, name), "utf8"));
+    const path = join(directory, name);
+    let owner: unknown;
+    try {
+      if (!(await lstat(path)).isFile()) throw new WorkspaceError("Not a regular file");
+      owner = JSON.parse(await readFile(path, "utf8"));
+    } catch (error) {
+      // The Pi process can close after readdir().
+      if (error instanceof Error && "code" in error && error.code === "ENOENT") continue;
+      throw new WorkspaceError(`Cannot verify the checkout guard at ${path}`);
+    }
     if (
       !owner ||
       typeof owner !== "object" ||

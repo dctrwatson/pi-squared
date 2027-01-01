@@ -299,8 +299,8 @@ test("an active lease blocks a second live workspace session", async () => {
       version: 1,
       repository: record.repository,
       branch: "feature",
-      session: "another-session",
-      pid: process.pid,
+      session: record.session,
+      pid: process.ppid,
       hostname: hostname(),
       startedAt: new Date().toISOString(),
       updatedAt: new Date().toISOString(),
@@ -313,6 +313,47 @@ test("an active lease blocks a second live workspace session", async () => {
   } finally {
     await removeRepository(root);
   }
+});
+
+test("a workspace keeps its lease on reselection and if a switch to its session is cancelled", async (t) => {
+  for (const parallel of [true, false]) {
+    const root = await repository();
+    t.after(() => removeRepository(root));
+    const service = new WorkspaceService(root);
+    const { record } = await service.create({ branch: "topic", parallel }, { parallel, switchSession: switcher([]) });
+    const state = await service.state();
+    const target = { type: "branch", branch: record.branch };
+    const calls = [];
+    const lease = await state.readLease(record.session);
+    await service.activate(target, { parallel: false, currentSession: record.session, switchSession: switcher(calls) });
+    assert.deepEqual(calls, []);
+    assert.deepEqual(await state.readLease(record.session), lease);
+    await assert.rejects(service.activate(target, { parallel: false, switchSession: switcher(calls, true) }));
+    assert.deepEqual(calls, [record.session]);
+    assert.equal((await state.readLease(record.session)).pid, process.pid);
+    await assert.rejects(service.activate(target, { parallel: false, leasePid: process.ppid, switchSession: switcher([]) }));
+  }
+});
+
+test("a detached primary HEAD does not block independent checkout creation, resume or rollback", async (t) => {
+  const root = await repository();
+  t.after(() => removeRepository(root));
+  git(root, "checkout", "--detach");
+  const head = git(root, "rev-parse", "HEAD");
+  const service = new WorkspaceService(root);
+  const state = await service.state();
+  const created = await resolveLaunch(["new", "feature", "--from", "current"], root);
+  await state.releaseLease(created);
+  assert.equal((await resolveLaunch(["--current"], created.cwd)).session, created.session);
+  await state.releaseLease(created);
+  assert.equal((await resolveLaunch(["feature"], root)).session, created.session);
+  await assert.rejects(service.create({ branch: "cancelled", parallel: true }, {
+    parallel: true, switchSession: switcher([], true),
+  }));
+  assert.equal(gitSucceeds(root, "rev-parse", "--verify", "refs/heads/cancelled"), false);
+  await assert.rejects(resolveLaunch(["new", "serial", "--no-worktree"], root));
+  assert.equal(git(root, "branch", "--show-current"), "");
+  assert.equal(git(root, "rev-parse", "HEAD"), head);
 });
 
 test("workspace checkout refuses dirty primary state", async () => {

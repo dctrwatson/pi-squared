@@ -233,7 +233,7 @@ test("session start skips workspace activation outside a Git worktree", async ()
   }
 });
 
-test("session start stops Pi when workspace state fails inside a Git worktree", async () => {
+test("session start warns without stopping plain Pi when workspace state is unavailable", async () => {
   const root = await repository();
   try {
     let sessionStart;
@@ -257,8 +257,8 @@ test("session start stops Pi when workspace state fails inside a Git worktree", 
       ui: { notify: (...args) => notifications.push(args) },
       shutdown() { shutdowns++; },
     });
-    assert.equal(shutdowns, 1);
-    assert.deepEqual(notifications, [["Workspace unavailable: Cannot read workspace state", "error"]]);
+    assert.equal(shutdowns, 0);
+    assert.deepEqual(notifications.map(([, level]) => level), ["warning"]);
   } finally {
     await removeRepository(root);
   }
@@ -507,7 +507,7 @@ test("stale claims and Git mutation locks admit one concurrent owner", async () 
       version: 1,
       repository: record.repository,
       branch: "main",
-      session: "stale",
+      session: record.session,
       pid: 99999999,
       hostname: hostname(),
       startedAt: new Date().toISOString(),
@@ -1003,6 +1003,9 @@ test("the local picker selects a cached workspace without calling gh", async () 
     await picker(service, {
       mode: "tui",
       cwd: root,
+      sessionManager: { getSessionFile: () => undefined },
+      waitForIdle: async () => {},
+      isIdle: () => true,
       ui: {
         select: async (_title, values) => values.find((value) => value.startsWith("feature")),
         notify() {},
@@ -1250,7 +1253,7 @@ test("the local picker shares checkout checks and skips status for blocked or ac
   }
 });
 
-test("the local picker tells users to repair stale PR workspaces explicitly", async () => {
+test("the local picker asks before it repairs a missing PR session and keeps unverified links as references", async () => {
   const root = await repository();
   try {
     git(root, "branch", "pr-branch");
@@ -1277,20 +1280,34 @@ test("the local picker tells users to repair stale PR workspaces explicitly", as
       headRef: "pr-branch",
       headOid: git(root, "rev-parse", "pr-branch"),
     };
-    const { record } = await mapWorkspace(service, sessions, "pr-branch", root, [pr]);
+    const { record, state } = await mapWorkspace(service, sessions, "pr-branch", root, [pr]);
     await rm(record.session);
-    const notifications = [];
-    await picker(service, {
+    const switched = [];
+    let confirmed = false;
+    const ctx = {
       mode: "tui",
       cwd: root,
+      sessionManager: { getSessionFile: () => undefined },
+      waitForIdle: async () => {},
+      isIdle: () => true,
+      switchSession: switcher(switched),
       ui: {
         select: async (_title, values) => values.find((value) => value.startsWith("pr-branch")),
-        notify: (...args) => notifications.push(args),
+        confirm: async () => confirmed,
+        notify() {},
       },
-    });
-
+    };
+    await picker(service, ctx);
+    assert.equal((await state.getWorkspace(record.branch)).session, record.session);
+    assert.deepEqual(switched, []);
+    confirmed = true;
+    await picker(service, ctx);
+    const repaired = await state.getWorkspace(record.branch);
+    assert.notEqual(repaired.session, record.session);
+    assert.deepEqual(switched, [repaired.session]);
+    assert.deepEqual(repaired.prUrls, [pr.url]);
+    assert.equal(repaired.prs[0].referenceOnly, true);
     assert.equal(ghCalls, 0);
-    assert.ok(notifications.at(-1)[0].includes(`/ws ${pr.url}`));
   } finally {
     await removeRepository(root);
   }

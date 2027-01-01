@@ -79,8 +79,10 @@ export interface WorkspaceStatus {
   recency: number | undefined;
   dirty: boolean;
   stale: boolean;
+  sessionProblem?: "truncated" | "unreadable";
   active: boolean;
   activeLease?: LeaseRecord;
+  leaseError?: string;
 }
 
 export interface Activation {

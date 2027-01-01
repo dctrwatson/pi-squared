@@ -420,6 +420,15 @@ test("workspace completions escape ambiguous branch targets", async () => {
   ]);
 });
 
+function commandContext() {
+  return {
+    mode: "tui",
+    sessionManager: { getSessionFile: () => undefined },
+    isIdle: () => true,
+    waitForIdle: async () => {},
+  };
+}
+
 test("retired workspace command names require a prefix when used as branches", async () => {
   const targets = [];
   const notifications = [];
@@ -429,7 +438,7 @@ test("retired workspace command names require a prefix when used as branches", a
     async prune() { pruneCalls++; },
   };
   const context = {
-    mode: "tui",
+    ...commandContext(),
     cwd: "/repo",
     ui: { notify: (_message, level) => notifications.push(level) },
   };
@@ -481,7 +490,7 @@ test("/ws new defaults to a managed worktree based on local main", async () => {
 
     await writeFile(join(root, "dirty.txt"), "keep primary changes\n");
     await handleWorkspace("new feature", {
-      mode: "tui",
+      ...commandContext(),
       cwd: root,
       ui: { notify(message, level) { assert.notEqual(level, "error", message); } },
       switchSession: switcher(calls),
@@ -508,7 +517,7 @@ test("/ws new creates a branch in a managed worktree", async () => {
     const calls = [];
 
     await handleWorkspace("new feature --worktree", {
-      mode: "tui",
+      ...commandContext(),
       cwd: root,
       ui: { notify() {} },
       switchSession: switcher(calls),
@@ -532,7 +541,7 @@ test("/ws new --no-worktree creates a branch in the primary checkout", async (t)
   const calls = [];
 
   await handleWorkspace("new feature --no-worktree", {
-    mode: "tui",
+    ...commandContext(),
     cwd: root,
     ui: { notify(message, level) { assert.notEqual(level, "error", message); } },
     switchSession: switcher(calls),
@@ -553,7 +562,7 @@ test("the picker creates new workspaces in managed worktrees by default", async 
   const calls = [];
 
   await picker(service, {
-    mode: "tui",
+    ...commandContext(),
     cwd: root,
     ui: {
       notify() {},
@@ -585,7 +594,7 @@ test("/ws new replaces the current branch session without creating a branch", as
     const calls = [];
 
     await handleWorkspace("new", {
-      mode: "tui",
+      ...commandContext(),
       cwd: root,
       ui: { notify() {} },
       switchSession: async (session) => {

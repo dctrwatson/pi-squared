@@ -38,6 +38,8 @@ test("workspace guidance composes with later Pi prompt sections", async (t) => {
             pid: process.pid,
             hostname: hostname(),
             session,
+            branch: "feature/prompt",
+            repository: root,
           };
         },
       };
