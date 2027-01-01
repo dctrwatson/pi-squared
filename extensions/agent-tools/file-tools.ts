@@ -1,4 +1,5 @@
-import { relative } from "node:path";
+import { realpath } from "node:fs/promises";
+import { relative, resolve } from "node:path";
 import { validateToolArguments } from "@earendil-works/pi-ai";
 import {
   type AgentToolResult,
@@ -6,6 +7,7 @@ import {
   createWriteToolDefinition,
   type EditToolDetails,
   type ExtensionAPI,
+  type ExtensionContext,
   generateUnifiedPatch,
   type Theme,
   type ToolDefinition,
@@ -194,6 +196,19 @@ function batchOutput<Name extends string, Result extends WriteResult | EditResul
   };
 }
 
+// Core Pi resolves a single-file path literally. Never let a batch alias overwrite an unrelated sibling.
+async function checkSingleFilePmPath(path: string, events: ExtensionAPI["events"] | undefined, ctx: ExtensionContext) {
+  if (!path.replace(/^@/, "").startsWith(WORKSPACE_PM_PREFIX)) return;
+  const pm = requestWorkspacePm(events, ctx);
+  if (!pm) return;
+  const sibling = resolve(ctx.cwd, WORKSPACE_PM_PREFIX);
+  if ((await realpath(ctx.cwd)) !== pm.source || (await realpath(sibling).catch(() => undefined)) !== pm.root) {
+    throw new Error(
+      "Use the absolute Active workspace PM path for a single-file call, or use a batch from the source root.",
+    );
+  }
+}
+
 function keepLegacyOutput<T>(result: AgentToolResult<T>): AgentToolResult<T> {
   // Codemode received core write/edit's text before the batch output schemas were added.
   return { ...result, structuredContent: textContent(result) };
@@ -327,7 +342,7 @@ export function createAgentWriteTool(
     // These overrides follow Pi's built-in selection. Do not activate a disabled tool.
     defaultActive: false,
     description:
-      "Write path and content (can overwrite), or use files with relative paths. For files, set overwrite: true to replace, use ../pm/ for workspace PM files, and check ok in Codemode.",
+      "Write path and content (can overwrite), or use files with relative paths. For files, set overwrite: true to replace and check ok in Codemode. Use ../pm/ only in batches from the workspace source root.",
     parameters: writeParameters,
     constrainedSampling: false,
     outputSchema: Type.Union([Type.String(), writeResult, writeError]),
@@ -349,6 +364,7 @@ export function createAgentWriteTool(
     },
     async execute(id, args, signal, _onUpdate, ctx) {
       if (Check(writeParameters, args) && args.files === undefined && Check(coreWrite.parameters, args)) {
+        await checkSingleFilePmPath(args.path, events, ctx);
         return keepLegacyOutput(await coreWrite.execute(id, args, signal, undefined, ctx));
       }
       if (!Check(writeBatch, args))
@@ -421,7 +437,7 @@ export function createAgentEditTool(
     ...coreEdit,
     defaultActive: false,
     description:
-      "Replace literal text in one or more files by relative path. Use ../pm/ for workspace PM files. In Codemode, check ok.",
+      "Replace literal text by relative path. Use ../pm/ only in batches from the workspace source root. In Codemode, check ok.",
     promptSnippet: "Replace text in files",
     promptGuidelines: [
       "Use edit for disjoint matches in the original file. Each match must be unique unless match_at selects its 1-based start line and optional column.",
@@ -471,12 +487,14 @@ export function createAgentEditTool(
           return failure("edit", new FileMutationError("invalid_input", EDIT_INPUT_GUIDANCE));
         }
         const edits = args.edits.map(({ old_text, new_text }) => ({ oldText: old_text, newText: new_text }));
+        await checkSingleFilePmPath(path, events, ctx);
         return keepLegacyOutput(await coreEdit.execute(id, { path, edits }, signal, undefined, ctx));
       }
       if (!Check(editBatch, args)) {
         // Direct calls can still pass the original core input.
         const legacy = Check(coreEdit.parameters, args) ? prepareLegacyEdit(args) : undefined;
         if (Check(coreEdit.parameters, legacy)) {
+          await checkSingleFilePmPath(legacy.path, events, ctx);
           return keepLegacyOutput(await coreEdit.execute(id, legacy, signal, undefined, ctx));
         }
         return failure("edit", new FileMutationError("invalid_input", EDIT_INPUT_GUIDANCE));

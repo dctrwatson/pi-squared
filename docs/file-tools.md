@@ -132,7 +132,7 @@ These are tool rules for trusted local use, not a sandbox. Other tools and proce
 
 ## Existing single-file calls
 
-Existing callers can still use `write({ path, content })` or `edit({ path, edits: [{ oldText, newText }] })`. These calls use core Pi, including its absolute path support, matching rules, and text results. A core write can overwrite an existing file. The workspace batch rules do not apply to these calls. Do not mix input forms.
+Existing callers can still use `write({ path, content })` or `edit({ path, edits: [{ oldText, newText }] })`. These calls use core Pi, including its absolute path support, matching rules, and text results. A core write can overwrite an existing file. In an active workspace with PM, a single-file call rejects `../pm/` if the working directory is not the source root or the sibling does not resolve to the active PM repository. Use the absolute `Active workspace PM` path instead. For a one-file batch, use `files` or `edits` without a top-level `path`. Do not mix input forms.
 
 ## Codemode results and errors
 

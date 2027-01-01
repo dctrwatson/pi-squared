@@ -3,7 +3,7 @@ import { InMemoryCredentialStore } from "@earendil-works/pi-ai";
 import {
   createAgentSession, DefaultResourceLoader, ModelRuntime, SessionManager, SettingsManager,
 } from "@earendil-works/pi-coding-agent";
-import { createAgentWriteTool } from "../../extensions/agent-tools/file-tools.ts";
+import { createAgentEditTool, createAgentWriteTool } from "../../extensions/agent-tools/file-tools.ts";
 import { requestWorkspacePm } from "../../extensions/shared/workspace-pm.ts";
 import { WORKSPACE_LINK_PR_TOOL } from "../../extensions/workspace/index.ts";
 import { workspacePmRoot } from "../../extensions/workspace/pm.ts";
@@ -96,7 +96,17 @@ test("/ws adopt binds a live Pi conversation without switching sessions, changin
   const options = await prompt();
   assert.ok(options.sections.workspace.includes(pm.root)); // The prompt must supply the actual path for reads and Git.
   assert.deepEqual(options.skills.map((skill) => skill.filePath), [WORKSPACE_PM_SKILL_PATH]);
-  const update = await createAgentWriteTool(events).execute("pm", {
+  const write = createAgentWriteTool(events);
+  const edit = createAgentEditTool(events);
+  const path = "../pm/task.md";
+  await assert.rejects(write.execute("single", { path, content: "wrong" }, undefined, undefined, ctx));
+  const legacy = { path, edits: [{ oldText: "unrelated", newText: "wrong" }] };
+  for (const input of [legacy, edit.prepareArguments(legacy)]) {
+    await assert.rejects(edit.execute("single", input, undefined, undefined, ctx));
+  }
+  await write.execute("single", { path: join(pm.root, "other.md"), content: "owned" }, undefined, undefined, ctx);
+  assert.equal(await readFile(join(pm.root, "other.md"), "utf8"), "owned");
+  const update = await write.execute("pm", {
     files: [{ path: "../pm/task.md", content: "durable" }],
   }, undefined, undefined, ctx);
   assert.equal(update.structuredContent.ok, true);
