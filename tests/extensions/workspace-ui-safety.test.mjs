@@ -175,6 +175,58 @@ test("checkout setup errors do not stop a plain session or activate workspace fe
   }
 });
 
+test("completion loads only the required candidates and refreshes after a command or external changes", async (t) => {
+  let now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  let branches = ["main"];
+  const reads = [];
+  const { commands } = register(() => ({
+    git: {
+      async localBranches() { reads.push("branches"); return branches; },
+      async localRefs() { reads.push("refs"); return ["tag"]; },
+    },
+    async state() {
+      return {
+        prKey: (branch) => branch,
+        async readWorkspaceConfig() {
+          reads.push("config");
+          return {
+            sessionBranches: ["main", "with-pr"],
+            getAll: (branch) => branch === "with-pr" ? ["https://github.com/org/repo/pull/42"] : [],
+          };
+        },
+        async getWorkspaceSnapshot(branch) {
+          reads.push(branch);
+          return { record: { prs: [{ number: 42 }] } };
+        },
+      };
+    },
+    async create() { branches = [...branches, "topic"]; },
+  }));
+  const list = async (prefix, alias = "ws") =>
+    (await commands.get(alias).getArgumentCompletions(prefix))?.map(({ value }) => value) ?? [];
+  assert.deepEqual(await list("describe --na"), ["describe --name"]);
+  assert.deepEqual(await list("new topic --name "), []);
+  assert.deepEqual(reads, []);
+  assert.deepEqual(await list("describe m"), ["describe main"]);
+  assert.deepEqual(await list("branch:m", "workspace"), ["branch:main"]);
+  assert.deepEqual(reads, ["branches"]);
+  assert.deepEqual(await list("new topic --from t"), ["new topic --from tag"]);
+  assert.deepEqual(reads, ["branches", "refs"]);
+  assert.deepEqual(await list("#4"), ["#42"]);
+  assert.deepEqual(await list("#42 "), ["#42 --worktree"]);
+  assert.deepEqual(reads, ["branches", "refs", "config", "with-pr"]);
+  await commands.get("ws").handler("new topic", {
+    mode: "tui", cwd: "/repo", sessionManager: { getSessionFile: () => undefined },
+    isIdle: () => true, waitForIdle: async () => {}, ui: { notify: assert.fail },
+  });
+  assert.deepEqual(await list("top"), ["topic"]);
+  assert.deepEqual(reads, ["branches", "refs", "config", "with-pr", "branches"]);
+  branches = ["other"];
+  now += 60_000;
+  assert.deepEqual(await list("oth"), ["other"]);
+});
+
 async function managedWorkspace(t) {
   const root = await realpath(await repository());
   t.after(() => removeRepository(root));

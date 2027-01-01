@@ -56,9 +56,9 @@ export interface WorkspaceExtensionOptions {
 }
 
 interface WorkspaceCompletionCandidates {
-  branches: readonly string[];
-  refs: readonly string[];
-  pullRequests: readonly number[];
+  branches: () => Promise<readonly string[]>;
+  refs: () => Promise<readonly string[]>;
+  pullRequests: () => Promise<readonly number[]>;
 }
 
 function errorText(error: unknown): string {
@@ -188,12 +188,18 @@ function branchCompletionValue(branch: string, prefix: string): string {
   return branchTargetValue(branch);
 }
 
-function workspaceTargetCompletions(
+async function workspaceTargetCompletions(
   words: readonly string[],
   prefix: string,
   candidates: WorkspaceCompletionCandidates,
-): AutocompleteItem[] {
-  const branches = candidates.branches.flatMap((branch) => {
+  includePullRequests = true,
+): Promise<AutocompleteItem[]> {
+  if (prefix.startsWith("-")) return [];
+  const [localBranches, knownPullRequests] = await Promise.all([
+    candidates.branches(),
+    includePullRequests && /^#?\d*$/.test(prefix) ? candidates.pullRequests() : [],
+  ]);
+  const branches = localBranches.flatMap((branch) => {
     const value = branchCompletionValue(branch, prefix);
     if (!branch.startsWith(prefix) && !value.startsWith(prefix)) return [];
     return [
@@ -204,7 +210,7 @@ function workspaceTargetCompletions(
       },
     ];
   });
-  const pullRequests = candidates.pullRequests
+  const pullRequests = knownPullRequests
     .filter((number) => {
       const value = String(number);
       return value.startsWith(prefix) || `#${value}`.startsWith(prefix);
@@ -217,21 +223,21 @@ function workspaceTargetCompletions(
   return [...branches, ...pullRequests];
 }
 
-function isKnownWorkspaceTarget(value: string, candidates: WorkspaceCompletionCandidates): boolean {
+async function isKnownWorkspaceTarget(value: string, candidates: WorkspaceCompletionCandidates): Promise<boolean> {
   let target: ReturnType<typeof parseWorkspaceTarget>;
   try {
     target = parseWorkspaceTarget(value);
   } catch {
     return false;
   }
-  if (!target) return false;
+  if (!target || value.startsWith("-")) return false;
   if (target.type === "branch") {
     return (
-      candidates.branches.includes(target.branch) &&
-      (value.startsWith("branch:") || !requiresBranchTargetPrefix(target.branch))
+      (value.startsWith("branch:") || !requiresBranchTargetPrefix(target.branch)) &&
+      (await candidates.branches()).includes(target.branch)
     );
   }
-  return candidates.pullRequests.includes(target.number);
+  return (await candidates.pullRequests()).includes(target.number);
 }
 
 function completionTokens(argumentPrefix: string): { words: string[]; prefix: string } | undefined {
@@ -293,17 +299,17 @@ function newCompletionState(words: readonly string[]):
   return { awaitingValue, hasFrom, hasPlacement, hasName, hasDescription };
 }
 
-function newWorkspaceCompletions(
+async function newWorkspaceCompletions(
   words: readonly string[],
   prefix: string,
   candidates: WorkspaceCompletionCandidates,
-): AutocompleteItem[] {
+): Promise<AutocompleteItem[]> {
   const state = newCompletionState(words.slice(1));
   if (!state) return [];
   if (state.awaitingValue === "from") {
     const refs: AutocompleteItem[] = [
       { value: "current", label: "current", description: "Current checkout" },
-      ...candidates.refs
+      ...(await candidates.refs())
         .filter((ref) => ref !== "current")
         .map((ref) => ({ value: ref, label: ref, description: "Local Git ref" })),
     ];
@@ -322,11 +328,11 @@ function newWorkspaceCompletions(
   return prefixedCompletions(words, prefix, options);
 }
 
-function describeWorkspaceCompletions(
+async function describeWorkspaceCompletions(
   words: readonly string[],
   prefix: string,
   candidates: WorkspaceCompletionCandidates,
-): AutocompleteItem[] {
+): Promise<AutocompleteItem[]> {
   let awaitingLabel = false;
   let hasBranch = false;
   let hasName = false;
@@ -355,7 +361,7 @@ function describeWorkspaceCompletions(
 
   const branchOptions =
     !hasBranch && !hasName && !hasDescription && !prefix.startsWith("--")
-      ? workspaceTargetCompletions(words, prefix, { ...candidates, pullRequests: [] })
+      ? await workspaceTargetCompletions(words, prefix, candidates, false)
       : [];
   const labelOptions =
     !prefix || prefix.startsWith("--")
@@ -371,10 +377,10 @@ function describeWorkspaceCompletions(
   return [...branchOptions, ...labelOptions];
 }
 
-function getWorkspaceArgumentCompletions(
+async function getWorkspaceArgumentCompletions(
   argumentPrefix: string,
   candidates: WorkspaceCompletionCandidates,
-): AutocompleteItem[] | null {
+): Promise<AutocompleteItem[] | null> {
   const tokens = completionTokens(argumentPrefix);
   if (!tokens) return null;
   const { words, prefix } = tokens;
@@ -382,15 +388,19 @@ function getWorkspaceArgumentCompletions(
   if (words.length === 0) {
     completions = [
       ...prefixedCompletions(words, prefix, WORKSPACE_TOP_LEVEL_COMPLETIONS),
-      ...workspaceTargetCompletions(words, prefix, candidates),
+      ...(await workspaceTargetCompletions(words, prefix, candidates)),
     ];
   } else if (words[0] === "new") {
-    completions = newWorkspaceCompletions(words, prefix, candidates);
+    completions = await newWorkspaceCompletions(words, prefix, candidates);
   } else if (words[0] === "describe") {
-    completions = describeWorkspaceCompletions(words, prefix, candidates);
+    completions = await describeWorkspaceCompletions(words, prefix, candidates);
   } else if (words.length === 1 && words[0] === "--worktree") {
-    completions = workspaceTargetCompletions(words, prefix, candidates);
-  } else if (words.length === 1 && isKnownWorkspaceTarget(words[0]!, candidates)) {
+    completions = await workspaceTargetCompletions(words, prefix, candidates);
+  } else if (
+    words.length === 1 &&
+    (!prefix || "--worktree".startsWith(prefix)) &&
+    (await isKnownWorkspaceTarget(words[0]!, candidates))
+  ) {
     completions = prefixedCompletions(words, prefix, WORKSPACE_WORKTREE_COMPLETION);
   } else {
     completions = [];
@@ -398,17 +408,19 @@ function getWorkspaceArgumentCompletions(
   return completions.length > 0 ? completions : null;
 }
 
-async function discoverWorkspaceCompletionCandidates(
-  service: WorkspaceService,
-): Promise<WorkspaceCompletionCandidates> {
-  const [state, branches, refs] = await Promise.all([
-    service.state(),
-    service.git.localBranches(),
-    service.git.localRefs(),
-  ]);
-  const records = await state.listWorkspaces();
-  const pullRequests = [...new Set(records.flatMap(savedPullRequestNumbers))].sort((left, right) => left - right);
-  return { branches, refs, pullRequests };
+function cacheCompletionList<T>(load: () => Promise<readonly T[]>): () => Promise<readonly T[]> {
+  let cached: Promise<readonly T[]> | undefined;
+  let expires = 0;
+  return () => {
+    // Share reads across keystrokes, but pick up changes from Git and other Pi sessions.
+    if (!cached || Date.now() >= expires) {
+      expires = Date.now() + 2_000;
+      cached = Promise.resolve()
+        .then(load)
+        .catch(() => []);
+    }
+    return cached;
+  };
 }
 
 function isTui(ctx: ExtensionCommandContext): boolean {
@@ -663,7 +675,7 @@ export default function workspaceExtension(pi: ExtensionAPI, options: WorkspaceE
       sessions: ctx?.sessionManager ? PiSessionStore.forSession(ctx.sessionManager) : undefined,
     });
   let workspaceCwd: string | undefined;
-  let completionCandidates: Promise<WorkspaceCompletionCandidates> | undefined;
+  let completionCache: { cwd: string; candidates: WorkspaceCompletionCandidates } | undefined;
   let owned: { branch: string; cwd: string; session: string } | undefined;
   let heldLease: { state: WorkspaceState; lease: LeaseRecord } | undefined;
   let adoptedSkill: Skill | undefined;
@@ -703,7 +715,7 @@ export default function workspaceExtension(pi: ExtensionAPI, options: WorkspaceE
           }
           pi.appendEntry(WORKSPACE_SESSION_TYPE, metadata);
         });
-        completionCandidates = undefined;
+        completionCache = undefined;
         const label = pr.referenceOnly ? `${pr.baseRepository}#${pr.number}` : `#${pr.number}`;
         const kind = pr.referenceOnly ? " as a reference" : "";
         return {
@@ -763,6 +775,7 @@ export default function workspaceExtension(pi: ExtensionAPI, options: WorkspaceE
             switchSession: async () => ({ cancelled: false }),
           },
         );
+        completionCache = undefined;
         await (await service.state()).releaseLease(activation.record);
         const workspacePm = join(dirname(activation.record.cwd), "pm");
         return {
@@ -785,18 +798,39 @@ export default function workspaceExtension(pi: ExtensionAPI, options: WorkspaceE
     });
   }
 
-  const loadCompletionCandidates = (): Promise<WorkspaceCompletionCandidates> => {
-    if (!completionCandidates) {
-      completionCandidates = Promise.resolve().then(() =>
-        discoverWorkspaceCompletionCandidates(
-          createService(options.completionCwd?.() ?? workspaceCwd ?? process.cwd()),
-        ),
-      );
-    }
-    return completionCandidates;
+  const completionCandidates = (): WorkspaceCompletionCandidates => {
+    const cwd = options.completionCwd?.() ?? workspaceCwd ?? process.cwd();
+    if (completionCache?.cwd === cwd) return completionCache.candidates;
+    let service: WorkspaceService | undefined;
+    const getService = () => {
+      service ??= createService(cwd);
+      return service;
+    };
+    const candidates: WorkspaceCompletionCandidates = {
+      branches: cacheCompletionList(() => getService().git.localBranches()),
+      refs: cacheCompletionList(() => getService().git.localRefs()),
+      pullRequests: cacheCompletionList(async () => {
+        const state = await getService().state();
+        const config = await state.readWorkspaceConfig();
+        const numbers = new Set<number>();
+        // Config identifies candidates. A saved PR counts only if the session records it as tracked.
+        for (const branch of new Set(config.sessionBranches)) {
+          if (!config.getAll(state.prKey(branch)).some(savedPullRequestTarget)) continue;
+          const snapshot = await state.getWorkspaceSnapshot(branch, config);
+          if (snapshot) for (const number of savedPullRequestNumbers(snapshot.record)) numbers.add(number);
+        }
+        return [...numbers].sort((left, right) => left - right);
+      }),
+    };
+    completionCache = { cwd, candidates };
+    return candidates;
   };
-  const getArgumentCompletions = async (argumentPrefix: string): Promise<AutocompleteItem[] | null> =>
-    getWorkspaceArgumentCompletions(argumentPrefix, await loadCompletionCandidates());
+  const getArgumentCompletions = (argumentPrefix: string): Promise<AutocompleteItem[] | null> =>
+    getWorkspaceArgumentCompletions(argumentPrefix, {
+      branches: () => completionCandidates().branches(),
+      refs: () => completionCandidates().refs(),
+      pullRequests: () => completionCandidates().pullRequests(),
+    });
   const handleCommand = async (args: string, ctx: ExtensionCommandContext): Promise<void> => {
     const service = createService(ctx.cwd, ctx);
     const adopt = async () => {
@@ -823,7 +857,6 @@ export default function workspaceExtension(pi: ExtensionAPI, options: WorkspaceE
       releasePlainCheckout = undefined;
       pmRoot = pm;
       adoptedSkill = skills[0];
-      completionCandidates = undefined;
       registerPrLinkTool(true);
       if (!manager.getSessionName()) {
         pi.setSessionName(record.branch);
@@ -832,17 +865,21 @@ export default function workspaceExtension(pi: ExtensionAPI, options: WorkspaceE
       setWorkspaceTitle(ctx, record);
       ctx.ui.notify(`Workspace ${record.branch} is active. PM repository: ${pm.root}`, "info");
     };
-    await handleWorkspace(args, ctx, service, adopt, (record, change) => {
-      if (owned?.session !== record.session) return;
-      if (change === "branch") {
-        pi.appendEntry(
-          WORKSPACE_SESSION_TYPE,
-          workspaceMetadata(record.repository, record.branch, record.cwd, record.prs),
-        );
-        owned = { branch: record.branch, cwd: record.cwd, session: record.session };
-      }
-      setWorkspaceTitle(ctx, record);
-    });
+    try {
+      await handleWorkspace(args, ctx, service, adopt, (record, change) => {
+        if (owned?.session !== record.session) return;
+        if (change === "branch") {
+          pi.appendEntry(
+            WORKSPACE_SESSION_TYPE,
+            workspaceMetadata(record.repository, record.branch, record.cwd, record.prs),
+          );
+          owned = { branch: record.branch, cwd: record.cwd, session: record.session };
+        }
+        setWorkspaceTitle(ctx, record);
+      });
+    } finally {
+      completionCache = undefined;
+    }
   };
 
   registerArgumentCommand(pi, "workspace", {
@@ -879,6 +916,7 @@ export default function workspaceExtension(pi: ExtensionAPI, options: WorkspaceE
     initialTitle = undefined;
     registerPrLinkTool(false);
     workspaceCwd = ctx.cwd;
+    completionCache = undefined;
     adoptedSkill = undefined;
     pmRoot = undefined;
     let needsProtection = false;

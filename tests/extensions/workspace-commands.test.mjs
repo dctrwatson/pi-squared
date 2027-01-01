@@ -221,6 +221,14 @@ test("workspace aliases share local completion discovery and side-effect-free he
     const completions = await command.getArgumentCompletions(prefix);
     return completions ? completions.map((item) => item.value) : null;
   };
+  assert.deepEqual(await values(workspaceCommand, "new feature/new --na"), ["new feature/new --name"]);
+  assert.equal(await values(wsCommand, "new feature/new --name "), null);
+  assert.deepEqual(await values(wsCommand, "describe --desc"), ["describe --description"]);
+  assert.deepEqual(await values(wsCommand, "--h"), ["--help"]);
+  assert.equal(serviceCreations, 0);
+  const beforeBranches = gitCalls;
+  assert.deepEqual(await values(wsCommand, "feat"), ["feature/auth"]);
+  assert.equal(gitCalls - beforeBranches, 1, "branch completion only reads local branches");
   assert.deepEqual(await values(workspaceCommand, ""), [
     "--help", "-h", "new", "adopt", "describe", "--worktree", "feature/auth", "main", "#42",
   ]);
@@ -298,8 +306,8 @@ test("workspace aliases share local completion discovery and side-effect-free he
     },
   });
   const failedCommand = failedCommands.get("workspace");
-  assert.equal(await values(failedCommand, ""), null);
-  assert.equal(await values(failedCommand, "new "), null);
+  assert.deepEqual(await values(failedCommand, ""), ["--help", "-h", "new", "adopt", "describe", "--worktree"]);
+  assert.deepEqual(await values(failedCommand, "new feature --na"), ["new feature --name"]);
   assert.equal(failureDiscoveries, 1);
 });
 
